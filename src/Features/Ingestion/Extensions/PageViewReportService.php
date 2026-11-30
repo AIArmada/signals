@@ -48,12 +48,12 @@ final class PageViewReportService implements ReportInterface
                 fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
             )
             ->when(
-                $from instanceof CarbonImmutable,
-                fn (Builder $query): Builder => $query->where('occurred_at', '>=', $from->startOfDay())
+                $from,
+                fn (Builder $query, CarbonImmutable $date): Builder => $query->where('occurred_at', '>=', $date->startOfDay())
             )
             ->when(
-                $until instanceof CarbonImmutable,
-                fn (Builder $query): Builder => $query->where('occurred_at', '<', $until->startOfDay()->addDay())
+                $until,
+                fn (Builder $query, CarbonImmutable $date): Builder => $query->where('occurred_at', '<', $date->startOfDay()->addDay())
             )
             ->with('trackedProperty')
             ->groupBy('tracked_property_id')

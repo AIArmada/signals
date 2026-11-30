@@ -199,7 +199,7 @@ final readonly class ResolveSession
         }
     }
 
-    private function syncOwnerFromProperty(object $model, TrackedProperty $trackedProperty): void
+    private function syncOwnerFromProperty(SignalSession $model, TrackedProperty $trackedProperty): void
     {
         $model->owner_type = $trackedProperty->owner_type;
         $model->owner_id = $trackedProperty->owner_id;

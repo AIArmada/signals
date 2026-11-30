@@ -28,11 +28,18 @@ final class SignalsBrowserContextResolver implements BrowserContextResolverInter
 
         return [
             'write_key' => $writeKey,
-            'external_id' => $this->request->cookie('external_id'),
-            'anonymous_id' => $this->request->cookie('anonymous_id'),
-            'email' => $this->request->cookie('email'),
+            'external_id' => $this->stringCookie('external_id'),
+            'anonymous_id' => $this->stringCookie('anonymous_id'),
+            'email' => $this->stringCookie('email'),
             'session_identifier' => $this->getSessionIdentifier(),
         ];
+    }
+
+    private function stringCookie(string $name): ?string
+    {
+        $value = $this->request->cookie($name);
+
+        return is_string($value) ? $value : null;
     }
 
     public function getWriteKey(): ?string

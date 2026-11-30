@@ -65,7 +65,7 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
             ->selectRaw('MIN(CAST(id AS text)) as id')
             ->selectRaw('MIN(entry_path) as journey_entry_path')
             ->selectRaw('MIN(exit_path) as journey_exit_path')
-            ->selectRaw("'{$this->escapeSqlLiteral($this->getBreakdownLabel($savedReportId))}' as journey_breakdown_label")
+            ->selectRaw('? as journey_breakdown_label', [$this->getBreakdownLabel($savedReportId)])
             ->selectRaw($this->breakdownValueExpression($dimension) . ' as journey_breakdown_value')
             ->selectRaw('COUNT(*) as sessions')
             ->selectRaw('COUNT(bounced_at) as bounced_sessions')
@@ -122,6 +122,7 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
         ];
     }
 
+    /** @return literal-string */
     private function breakdownValueExpression(string $dimension): string
     {
         return match ($dimension) {
@@ -138,6 +139,7 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
         };
     }
 
+    /** @return literal-string */
     private function groupByExpression(string $dimension): string
     {
         return match ($dimension) {
@@ -152,10 +154,5 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
             'utm_campaign' => 'utm_campaign',
             default => 'entry_path, exit_path',
         };
-    }
-
-    private function escapeSqlLiteral(string $value): string
-    {
-        return str_replace("'", "''", $value);
     }
 }

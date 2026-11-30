@@ -9,6 +9,7 @@ use AIArmada\Signals\Support\SignalIdentifier;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
+use InvalidArgumentException;
 use Symfony\Component\HttpFoundation\Cookie;
 use Symfony\Component\HttpFoundation\Response;
 
@@ -119,6 +120,10 @@ final class SignalsBrowserContextManager
 
     private function makeCookie(string $name, string $value, int $minutes): Cookie
     {
+        if ($name === '') {
+            throw new InvalidArgumentException('Signals cookie name must not be empty.');
+        }
+
         /** @var Cookie $cookie */
         $cookie = cookie(
             name: $name,

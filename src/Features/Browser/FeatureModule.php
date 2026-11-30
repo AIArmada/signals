@@ -60,7 +60,7 @@ final class FeatureModule implements FeatureModuleContract
             return;
         }
 
-        $app['router']->aliasMiddleware('signals.browser', BootstrapSignalsBrowserContext::class);
+        $app->make('router')->aliasMiddleware('signals.browser', BootstrapSignalsBrowserContext::class);
 
         if (! (bool) config('signals.integrations.browser.enabled', false)) {
             return;

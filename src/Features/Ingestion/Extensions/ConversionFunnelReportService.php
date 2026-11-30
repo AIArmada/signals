@@ -221,7 +221,7 @@ final class ConversionFunnelReportService implements ConversionFunnelReportRead,
         $eventsByActor = $events->groupBy(fn (SignalEvent $event): string => $this->actorKey($event));
 
         foreach ($eventsByActor as $actorEvents) {
-            $this->applyActorProgression($actorEvents->values()->all(), $steps, $stepWindowMinutes, $counts, $revenues);
+            $this->applyActorProgression(array_values($actorEvents->all()), $steps, $stepWindowMinutes, $counts, $revenues);
         }
 
         return array_map(

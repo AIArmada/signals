@@ -100,7 +100,7 @@ final readonly class ReadReportConfiguration implements ReportConfiguration, Seg
     private function definitions(Collection $goals): array
     {
         $ids = $goals->pluck('tracked_property_id')->filter(static fn ($id): bool => is_string($id) && $id !== '')->unique()->values()->all();
-        $properties = $this->telemetry->propertyDetails($ids);
+        $properties = $this->telemetry->propertyDetails(array_values($ids));
         $result = [];
 
         foreach ($goals as $goal) {

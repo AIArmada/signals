@@ -447,7 +447,7 @@ final class SavedSignalReportDefinition
 
                 $key = mb_trim((string) ($setting['key'] ?? ''));
 
-                if ($key === '') {
+                if ($key === '' || is_int(array_key_first([$key => true]))) {
                     continue;
                 }
 
@@ -457,7 +457,7 @@ final class SavedSignalReportDefinition
             return $mappedSettings;
         }
 
-        return $settings;
+        return array_filter($settings, 'is_string', ARRAY_FILTER_USE_KEY);
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Extensions;
 
 use AIArmada\CommerceSupport\Support\ConnectionDriver;
+use AIArmada\CommerceSupport\Support\IdentifierExpression;
 use AIArmada\CommerceSupport\Support\LikeSearch;
 use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Features\Ingestion\Api\AcquisitionReportRead;
@@ -14,7 +15,6 @@ use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use AIArmada\Signals\Support\SignalReportRevenue;
 use Illuminate\Database\Eloquent\Builder;
-use Illuminate\Support\Facades\DB;
 
 final class AcquisitionReportService implements AcquisitionReportRead, ReportInterface
 {
@@ -54,9 +54,9 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             'visitors' => $this->distinctActorCount(clone $query),
             'conversions' => (int) (clone $query)->where('event_category', 'conversion')->count(),
             'campaigns' => (int) (clone $query)
-                ->whereRaw("{$campaignExpression} IS NOT NULL")
-                ->distinct(DB::raw($campaignExpression))
-                ->count(DB::raw($campaignExpression)),
+                ->whereRaw(new IdentifierExpression('%s IS NOT NULL', [$campaignExpression]))
+                ->distinct($campaignExpression)
+                ->count($campaignExpression),
             ...SignalReportRevenue::shape($context['tracked_property_id'], SignalReportRevenue::byCurrency(clone $query)),
         ];
     }
@@ -72,7 +72,7 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
         $operator = ConnectionDriver::name($query->getConnection()) === 'pgsql' ? 'ILIKE' : 'LIKE';
 
         return $query->whereRaw(
-            "({$expression}) {$operator} ? " . LikeSearch::escapeClause($query),
+            new IdentifierExpression("(%s) {$operator} ? " . LikeSearch::escapeClause($query), [$expression]),
             [LikeSearch::contains($search)],
         );
     }
@@ -101,25 +101,25 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
         return $query
             ->select('tracked_property_id')
             ->selectRaw('MIN(CAST(id AS text)) as id')
-            ->selectRaw("COALESCE({$sourceExpression}, 'direct') as acquisition_source")
-            ->selectRaw("COALESCE({$mediumExpression}, 'direct') as acquisition_medium")
-            ->selectRaw("COALESCE({$campaignExpression}, '(none)') as acquisition_campaign")
-            ->selectRaw("COALESCE({$contentExpression}, '(none)') as acquisition_content")
-            ->selectRaw("COALESCE({$termExpression}, '(none)') as acquisition_term")
-            ->selectRaw("COALESCE({$referrerExpression}, '(direct)') as acquisition_referrer")
+            ->addSelect(new IdentifierExpression("COALESCE(%s, 'direct') as acquisition_source", [$sourceExpression]))
+            ->addSelect(new IdentifierExpression("COALESCE(%s, 'direct') as acquisition_medium", [$mediumExpression]))
+            ->addSelect(new IdentifierExpression("COALESCE(%s, '(none)') as acquisition_campaign", [$campaignExpression]))
+            ->addSelect(new IdentifierExpression("COALESCE(%s, '(none)') as acquisition_content", [$contentExpression]))
+            ->addSelect(new IdentifierExpression("COALESCE(%s, '(none)') as acquisition_term", [$termExpression]))
+            ->addSelect(new IdentifierExpression("COALESCE(%s, '(direct)') as acquisition_referrer", [$referrerExpression]))
             ->selectRaw('COUNT(*) as events')
             ->selectRaw('COUNT(DISTINCT COALESCE(signal_identity_id, signal_session_id, id)) as visitors')
             ->selectRaw("SUM(CASE WHEN event_category = 'conversion' THEN 1 ELSE 0 END) as conversions")
-            ->selectRaw(SignalReportRevenue::conditionalRevenueExpression() . ' as revenue_minor')
+            ->addSelect(new IdentifierExpression('%s as revenue_minor', [SignalReportRevenue::conditionalRevenueExpression()]))
             ->selectRaw('MAX(occurred_at) as last_seen_at')
             ->with('trackedProperty')
             ->groupBy('tracked_property_id')
-            ->groupByRaw($sourceExpression)
-            ->groupByRaw($mediumExpression)
-            ->groupByRaw($campaignExpression)
-            ->groupByRaw($contentExpression)
-            ->groupByRaw($termExpression)
-            ->groupByRaw($referrerExpression);
+            ->groupBy($sourceExpression)
+            ->groupBy($mediumExpression)
+            ->groupBy($campaignExpression)
+            ->groupBy($contentExpression)
+            ->groupBy($termExpression)
+            ->groupBy($referrerExpression);
     }
 
     /**
@@ -156,32 +156,35 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             );
     }
 
-    private function dimensionExpression(Builder $query, string $field, string $attributionModel, string $conversionEventName): string
+    private function dimensionExpression(Builder $query, string $field, string $attributionModel, string $conversionEventName): IdentifierExpression
     {
         if ($attributionModel === SavedSignalReportDefinition::ATTRIBUTION_MODEL_EVENT) {
-            return $field;
+            return new IdentifierExpression('%s', [$field]);
         }
 
         $table = $query->getModel()->getTable();
-        $subqueryTable = $table . ' as attribution_events';
         $direction = $attributionModel === SavedSignalReportDefinition::ATTRIBUTION_MODEL_FIRST_TOUCH ? 'asc' : 'desc';
-        $outerActorExpression = $this->actorExpression($table);
-        $innerActorExpression = $this->actorExpression('attribution_events');
 
-        return sprintf(
-            '(select attribution_events.%1$s from %2$s where attribution_events.tracked_property_id = %3$s.tracked_property_id and %4$s = %5$s and attribution_events.occurred_at <= %3$s.occurred_at and attribution_events.%1$s is not null order by attribution_events.occurred_at %6$s, attribution_events.id %6$s limit 1)',
-            $field,
-            $subqueryTable,
-            $table,
-            $innerActorExpression,
-            $outerActorExpression,
-            $direction,
+        return new IdentifierExpression(
+            '(select %1$s from %2$s where %3$s = %4$s and %5$s = %6$s and %7$s <= %8$s and %1$s is not null order by %7$s ' . $direction . ', %9$s ' . $direction . ' limit 1)',
+            [
+                'attribution_events.' . $field,
+                $table . ' as attribution_events',
+                'attribution_events.tracked_property_id',
+                $table . '.tracked_property_id',
+                $this->actorExpression('attribution_events'),
+                $this->actorExpression($table),
+                'attribution_events.occurred_at',
+                $table . '.occurred_at',
+                'attribution_events.id',
+            ],
+            [1],
         );
     }
 
-    private function actorExpression(string $table): string
+    private function actorExpression(string $table): IdentifierExpression
     {
-        return sprintf('COALESCE(%1$s.signal_identity_id, %1$s.signal_session_id, %1$s.id)', $table);
+        return new IdentifierExpression('COALESCE(%s, %s, %s)', [$table . '.signal_identity_id', $table . '.signal_session_id', $table . '.id']);
     }
 
     /**

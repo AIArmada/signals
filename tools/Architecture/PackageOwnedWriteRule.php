@@ -196,7 +196,7 @@ final class PackageOwnedWriteRule implements Rule
         while ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\NullsafeMethodCall || $node instanceof Node\Expr\StaticCall) {
             if ($node->name instanceof Node\Identifier
                 && in_array(mb_strtolower($node->name->toString()), ['table', 'from'], true)
-                && isset($node->args[0])
+                && ($node->args[0] ?? null) instanceof Node\Arg
                 && $node->args[0]->value instanceof Node\Scalar\String_) {
                 return 'table:' . $node->args[0]->value->value;
             }
@@ -214,7 +214,7 @@ final class PackageOwnedWriteRule implements Rule
         while ($node instanceof Node\Expr\MethodCall || $node instanceof Node\Expr\NullsafeMethodCall || $node instanceof Node\Expr\StaticCall) {
             if ($node->name instanceof Node\Identifier
                 && in_array(mb_strtolower($node->name->toString()), ['disk', 'store', 'connection'], true)
-                && isset($node->args[0])
+                && ($node->args[0] ?? null) instanceof Node\Arg
                 && $node->args[0]->value instanceof Node\Scalar\String_) {
                 return 'store:' . $node->args[0]->value->value;
             }

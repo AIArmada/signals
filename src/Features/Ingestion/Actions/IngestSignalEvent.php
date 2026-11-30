@@ -199,7 +199,7 @@ final readonly class IngestSignalEvent
         }
     }
 
-    private function syncOwnerFromProperty(object $model, TrackedProperty $trackedProperty): void
+    private function syncOwnerFromProperty(SignalEvent $model, TrackedProperty $trackedProperty): void
     {
         $model->owner_type = $trackedProperty->owner_type;
         $model->owner_id = $trackedProperty->owner_id;

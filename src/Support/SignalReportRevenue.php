@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Support;
 
+use AIArmada\CommerceSupport\Support\IdentifierExpression;
 use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
@@ -81,17 +82,17 @@ final class SignalReportRevenue
      * foreign-currency rows contribute zero instead of silently merging
      * into the property total.
      */
-    public static function conditionalRevenueExpression(): string
+    public static function conditionalRevenueExpression(): IdentifierExpression
     {
         $tables = config('signals.database.tables', []);
         $prefix = config('signals.database.table_prefix', 'signal_');
         $events = $tables['events'] ?? $prefix . 'events';
         $properties = $tables['tracked_properties'] ?? $prefix . 'tracked_properties';
 
-        return sprintf(
-            "SUM(CASE WHEN UPPER(%1\$s.currency) = COALESCE((SELECT UPPER(%2\$s.currency) FROM %2\$s WHERE %2\$s.id = %1\$s.tracked_property_id), '') THEN %1\$s.revenue_minor ELSE 0 END)",
-            $events,
-            $properties,
+        return new IdentifierExpression(
+            "SUM(CASE WHEN UPPER(%s) = COALESCE((SELECT UPPER(%s) FROM %s WHERE %s = %s), '') THEN %s ELSE 0 END)",
+            [$events . '.currency', $properties . '.currency', $properties, $properties . '.id', $events . '.tracked_property_id', $events . '.revenue_minor'],
+            [2],
         );
     }
 

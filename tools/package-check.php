@@ -40,7 +40,8 @@ if ($unknownOptions !== []) {
 }
 
 $options = getopt('', ['root:', 'json', 'diff-base:']);
-$root = realpath($options['root'] ?? dirname(__DIR__));
+$rootPath = $options['root'] ?? dirname(__DIR__);
+$root = is_string($rootPath) ? realpath($rootPath) : false;
 if ($root === false) {
     fwrite(STDERR, "Unable to resolve the package root.\n");
     exit(2);

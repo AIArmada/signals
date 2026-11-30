@@ -302,23 +302,23 @@ final class SignalCondition
     private static function applyProperty(Builder $query, array $propertySegments, string $operator, string $value, array $inValues): bool
     {
         $escapedLikeValue = LikeSearch::escape($value);
-        $textExpression = self::jsonTextExpression($query, 'properties', $propertySegments);
+        [$textExpression, $pathBindings] = self::jsonTextExpression($query, 'properties', $propertySegments);
         $likeOperator = ConnectionDriver::name($query->getConnection()) === 'pgsql'
             ? 'ILIKE'
             : 'LIKE';
         $escapeClause = LikeSearch::escapeClause($query);
 
         match ($operator) {
-            'equals' => $query->whereRaw("{$textExpression} = ?", [$value]),
-            'not_equals' => $query->whereRaw("{$textExpression} IS NOT NULL")->whereRaw("{$textExpression} <> ?", [$value]),
-            'contains' => $query->whereRaw("{$textExpression} {$likeOperator} ? {$escapeClause}", ['%' . $escapedLikeValue . '%']),
-            'starts_with' => $query->whereRaw("{$textExpression} {$likeOperator} ? {$escapeClause}", [$escapedLikeValue . '%']),
-            'ends_with' => $query->whereRaw("{$textExpression} {$likeOperator} ? {$escapeClause}", ['%' . $escapedLikeValue]),
+            'equals' => $query->whereRaw("{$textExpression} = ?", [...$pathBindings, $value]),
+            'not_equals' => $query->whereRaw("{$textExpression} IS NOT NULL", $pathBindings)->whereRaw("{$textExpression} <> ?", [...$pathBindings, $value]),
+            'contains' => $query->whereRaw("{$textExpression} {$likeOperator} ? {$escapeClause}", [...$pathBindings, '%' . $escapedLikeValue . '%']),
+            'starts_with' => $query->whereRaw("{$textExpression} {$likeOperator} ? {$escapeClause}", [...$pathBindings, $escapedLikeValue . '%']),
+            'ends_with' => $query->whereRaw("{$textExpression} {$likeOperator} ? {$escapeClause}", [...$pathBindings, '%' . $escapedLikeValue]),
             'greater_than' => self::applyNumericProperty($query, $propertySegments, '>', $value),
             'greater_than_or_equal' => self::applyNumericProperty($query, $propertySegments, '>=', $value),
             'less_than' => self::applyNumericProperty($query, $propertySegments, '<', $value),
             'less_than_or_equal' => self::applyNumericProperty($query, $propertySegments, '<=', $value),
-            'in' => self::applyPropertyIn($query, $textExpression, $inValues),
+            'in' => self::applyPropertyIn($query, $textExpression, $pathBindings, $inValues),
             default => throw new RuntimeException("Unsupported signal event condition operator [{$operator}]."),
         };
 
@@ -327,6 +327,7 @@ final class SignalCondition
 
     /**
      * @param  list<string>  $propertySegments
+     * @param  literal-string  $sqlOperator
      */
     private static function applyNumericProperty(Builder $query, array $propertySegments, string $sqlOperator, string $value): void
     {
@@ -336,36 +337,54 @@ final class SignalCondition
             return;
         }
 
-        $typeExpression = self::jsonTextExpression($query, 'property_types', $propertySegments);
-        $numericExpression = self::castNumericExpression($query, self::jsonTextExpression($query, 'properties', $propertySegments));
+        [$typeExpression, $typeBindings] = self::jsonTextExpression($query, 'property_types', $propertySegments);
+        [$textExpression, $pathBindings] = self::jsonTextExpression($query, 'properties', $propertySegments);
+        $numericExpression = self::castNumericExpression($query, $textExpression);
 
         $query
-            ->whereRaw("{$typeExpression} = ?", ['number'])
-            ->whereRaw("{$numericExpression} {$sqlOperator} ?", [$value]);
+            ->whereRaw("{$typeExpression} = ?", [...$typeBindings, 'number'])
+            ->whereRaw("{$numericExpression} {$sqlOperator} ?", [...$pathBindings, $value]);
     }
 
-    /** @param list<string> $values */
-    private static function applyPropertyIn(Builder $query, string $expression, array $values): void
+    /**
+     * @param  literal-string  $expression
+     * @param  list<string>  $pathBindings
+     * @param  list<string>  $values
+     */
+    private static function applyPropertyIn(Builder $query, string $expression, array $pathBindings, array $values): void
     {
-        $placeholders = implode(', ', array_fill(0, count($values), '?'));
+        if ($values === []) {
+            self::failClosed($query);
 
-        $query->whereRaw("{$expression} IN ({$placeholders})", $values);
+            return;
+        }
+
+        $placeholders = str_repeat('?, ', count($values) - 1) . '?';
+        $query->whereRaw("{$expression} IN ({$placeholders})", [...$pathBindings, ...$values]);
     }
 
-    /** @param list<string> $propertySegments */
-    private static function jsonTextExpression(Builder $query, string $column, array $propertySegments): string
+    /**
+     * @param  literal-string  $column
+     * @param  list<string>  $propertySegments
+     * @return array{literal-string, list<string>}
+     */
+    private static function jsonTextExpression(Builder $query, string $column, array $propertySegments): array
     {
         $driver = ConnectionDriver::name($query->getConnection());
         $jsonPath = '$.' . implode('.', $propertySegments);
         $postgresPath = '{' . implode(',', $propertySegments) . '}';
 
         return match ($driver) {
-            'pgsql' => "{$column} #>> '{$postgresPath}'",
-            'sqlite' => "CASE json_type({$column}, '{$jsonPath}') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(json_extract({$column}, '{$jsonPath}') AS TEXT) END",
+            'pgsql' => ["{$column} #>> CAST(? AS text[])", [$postgresPath]],
+            'sqlite' => ["CASE json_type({$column}, ?) WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' ELSE CAST(json_extract({$column}, ?) AS TEXT) END", [$jsonPath, $jsonPath]],
             default => throw new RuntimeException("Unsupported database driver [{$driver}] for Signals property queries."),
         };
     }
 
+    /**
+     * @param  literal-string  $expression
+     * @return literal-string
+     */
     private static function castNumericExpression(Builder $query, string $expression): string
     {
         $driver = ConnectionDriver::name($query->getConnection());

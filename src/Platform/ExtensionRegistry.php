@@ -9,13 +9,13 @@ use RuntimeException;
 
 final class ExtensionRegistry
 {
-    /** @param array<string, list<class-string>> $slots */
+    /** @param array<string, list<string>> $slots */
     public function __construct(
         private readonly Container $container,
         private readonly array $slots,
     ) {}
 
-    /** @return list<class-string> */
+    /** @return list<string> */
     public function classesFor(string $slot): array
     {
         return $this->slots[$slot] ?? [];
@@ -25,13 +25,17 @@ final class ExtensionRegistry
      * @template T of object
      *
      * @param  class-string<T>|null  $expectedInterface
-     * @return list<T|object>
+     * @return ($expectedInterface is null ? list<object> : list<T>)
      */
     public function resolve(string $slot, ?string $expectedInterface = null): array
     {
         $resolved = [];
         foreach ($this->classesFor($slot) as $class) {
             $instance = $this->container->make($class);
+            if (! is_object($instance)) {
+                throw new RuntimeException("Extension {$class} in slot '{$slot}' must resolve to an object.");
+            }
+
             if ($expectedInterface !== null && ! $instance instanceof $expectedInterface) {
                 throw new RuntimeException("Extension {$class} in slot '{$slot}' must implement {$expectedInterface}.");
             }

@@ -75,7 +75,7 @@ final readonly class EvaluateAlertRules
                 ->unique()
                 ->values()
                 ->all();
-            $currencies = $this->telemetry->propertyDetails($currencyIds);
+            $currencies = $this->telemetry->propertyDetails(array_values($currencyIds));
 
             foreach ($rules as $rule) {
                 if ($rule->isInCooldown()) {

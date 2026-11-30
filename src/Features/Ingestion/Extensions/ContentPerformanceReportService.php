@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Extensions;
 
+use AIArmada\CommerceSupport\Support\IdentifierExpression;
 use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Features\Ingestion\Api\ContentPerformanceReportRead;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
@@ -67,11 +68,11 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             ->selectRaw('MIN(CAST(id AS text)) as id')
             ->selectRaw('MIN(path) as content_path')
             ->selectRaw('MAX(url) as content_url')
-            ->selectRaw("'{$this->escapeSqlLiteral($this->getBreakdownLabel($savedReportId))}' as content_breakdown_label")
+            ->selectRaw('? as content_breakdown_label', [$this->getBreakdownLabel($savedReportId)])
             ->selectRaw($this->breakdownValueExpression($dimension) . ' as content_breakdown_value')
             ->selectRaw("SUM(CASE WHEN event_category = 'page_view' THEN 1 ELSE 0 END) as views")
             ->selectRaw("SUM(CASE WHEN event_category = 'conversion' THEN 1 ELSE 0 END) as conversions")
-            ->selectRaw(SignalReportRevenue::conditionalRevenueExpression() . ' as revenue_minor')
+            ->addSelect(new IdentifierExpression('%s as revenue_minor', [SignalReportRevenue::conditionalRevenueExpression()]))
             ->selectRaw('COUNT(DISTINCT COALESCE(signal_identity_id, signal_session_id, id)) as visitors')
             ->selectRaw('MAX(occurred_at) as last_seen_at')
             ->with('trackedProperty')
@@ -85,7 +86,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
      */
     public function rows(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null, ?string $savedReportId = null): array
     {
-        return $this->getTableQuery($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId)
+        return array_values($this->getTableQuery($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId)
             ->get()
             ->map(function (SignalEvent $row): array {
                 $views = (int) ($row->views ?? 0);
@@ -103,8 +104,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
                 ];
             })
             ->sortByDesc('views')
-            ->values()
-            ->all();
+            ->all());
     }
 
     public function getBreakdownLabel(?string $savedReportId = null): string
@@ -162,6 +162,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
         return $this->configuration->savedReport('content_performance', $savedReportId)?->trackedPropertyId;
     }
 
+    /** @return literal-string */
     private function breakdownValueExpression(string $dimension): string
     {
         return match ($dimension) {
@@ -173,6 +174,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
         };
     }
 
+    /** @return literal-string */
     private function groupByExpression(string $dimension): string
     {
         return match ($dimension) {
@@ -182,10 +184,5 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             'referrer' => 'referrer',
             default => 'path',
         };
-    }
-
-    private function escapeSqlLiteral(string $value): string
-    {
-        return str_replace("'", "''", $value);
     }
 }
