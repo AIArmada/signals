@@ -50,12 +50,12 @@ final class SignalsIngestionRequestValidator
         }
 
         $this->assertRateLimit(
-            key: 'signals:browser:property:' . hash('sha256', $writeKey),
-            attempts: max(1, (int) config('signals.ingestion.browser.property_rate_limit_per_minute', 120)),
-        );
-        $this->assertRateLimit(
             key: 'signals:browser:ip:' . ($request->ip() ?? 'unknown'),
             attempts: max(1, (int) config('signals.ingestion.browser.rate_limit_per_minute', 120)),
+        );
+        $this->assertRateLimit(
+            key: 'signals:browser:property:' . hash('sha256', $writeKey),
+            attempts: max(1, (int) config('signals.ingestion.browser.property_rate_limit_per_minute', 120)),
         );
     }
 
@@ -104,11 +104,9 @@ final class SignalsIngestionRequestValidator
 
     private function assertRateLimit(string $key, int $attempts): void
     {
-        if ($this->rateLimiter->tooManyAttempts($key, $attempts)) {
+        if ($this->rateLimiter->increment($key, 60) > $attempts) {
             throw new HttpException(429, 'Signals ingestion rate limit exceeded.');
         }
-
-        $this->rateLimiter->hit($key, 60);
     }
 
     private function assertRequestMatchesTrackedPropertyDomain(Request $request, TrackedProperty $trackedProperty): void

@@ -99,8 +99,23 @@ final class GoalsReportService implements GoalsReportRead, ReportInterface
         return array_values(collect($this->configuration->goals($trackedPropertyId))
             ->map(function (GoalDefinition $goal) use ($from, $until, $signalSegmentId): array {
                 $query = $this->goalEventQuery($goal, $from, $until, $signalSegmentId);
-                $goalHits = (int) (clone $query)->count();
-                $visitors = $this->distinctActorCount(clone $query);
+                $ranked = $query->toBase()
+                    ->select(['occurred_at', 'revenue_minor'])
+                    ->selectRaw('UPPER(currency) as currency')
+                    ->selectRaw('ROW_NUMBER() OVER (PARTITION BY COALESCE(signal_identity_id, signal_session_id, id) ORDER BY id) as actor_rank');
+
+                $metrics = $ranked->newQuery()
+                    ->fromSub($ranked, 'goal_events')
+                    ->select('currency')
+                    ->selectRaw('COUNT(*) as goal_hits')
+                    ->selectRaw('SUM(CASE WHEN actor_rank = 1 THEN 1 ELSE 0 END) as visitors')
+                    ->selectRaw('MAX(occurred_at) as last_hit_at')
+                    ->selectRaw('COALESCE(SUM(revenue_minor), 0) as revenue_minor')
+                    ->groupBy('currency')
+                    ->get();
+
+                $goalHits = (int) $metrics->sum('goal_hits');
+                $visitors = (int) $metrics->sum('visitors');
                 $propertyCurrency = filled($goal->trackedPropertyId)
                     ? SignalCurrency::code($goal->currency)
                     : null;
@@ -114,9 +129,9 @@ final class GoalsReportService implements GoalsReportRead, ReportInterface
                     'tracked_property_name' => $goal->trackedPropertyName,
                     'goal_hits' => $goalHits,
                     'visitors' => $visitors,
-                    ...SignalReportRevenue::shape($goal->trackedPropertyId, SignalReportRevenue::byCurrency(clone $query), $propertyCurrency),
+                    ...SignalReportRevenue::shape($goal->trackedPropertyId, SignalReportRevenue::fromCurrencyRows($metrics->all()), $propertyCurrency),
                     'goal_rate' => $visitors > 0 ? round(($goalHits / $visitors) * 100, 2) : 0.0,
-                    'last_hit_at' => (clone $query)->max('occurred_at'),
+                    'last_hit_at' => $metrics->max('last_hit_at'),
                 ];
             })
             ->all());
@@ -147,15 +162,5 @@ final class GoalsReportService implements GoalsReportRead, ReportInterface
             );
 
         return $this->conditionQueryService->apply($query, $goal->conditions, 'all');
-    }
-
-    /**
-     * @param  Builder<SignalEvent>  $query
-     */
-    private function distinctActorCount(Builder $query): int
-    {
-        return (int) $query
-            ->selectRaw('COUNT(DISTINCT COALESCE(signal_identity_id, signal_session_id, id)) as aggregate')
-            ->value('aggregate');
     }
 }

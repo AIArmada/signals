@@ -18,6 +18,8 @@ use Illuminate\Database\Eloquent\Builder;
 
 final class AcquisitionReportService implements AcquisitionReportRead, ReportInterface
 {
+    private const array DIMENSIONS = ['source', 'medium', 'campaign', 'content', 'term', 'referrer'];
+
     public function type(): string
     {
         return 'acquisition';
@@ -47,16 +49,20 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             $context['attribution_model'],
             $context['conversion_event_name'],
         );
-        $campaignExpression = $this->dimensionExpression($query, 'campaign', $context['attribution_model'], $context['conversion_event_name']);
+        $campaignExpression = $this->dimensionExpression('campaign', $context['attribution_model']);
+
+        $totals = (clone $query)->toBase()
+            ->selectRaw('COUNT(*) as attributed_events')
+            ->selectRaw('COUNT(DISTINCT COALESCE(signal_identity_id, signal_session_id, id)) as visitors')
+            ->selectRaw("SUM(CASE WHEN event_category = 'conversion' THEN 1 ELSE 0 END) as conversions")
+            ->addSelect(new IdentifierExpression('COUNT(DISTINCT %s) as campaigns', [$campaignExpression]))
+            ->first();
 
         return [
-            'attributed_events' => (int) (clone $query)->count(),
-            'visitors' => $this->distinctActorCount(clone $query),
-            'conversions' => (int) (clone $query)->where('event_category', 'conversion')->count(),
-            'campaigns' => (int) (clone $query)
-                ->whereRaw(new IdentifierExpression('%s IS NOT NULL', [$campaignExpression]))
-                ->distinct($campaignExpression)
-                ->count($campaignExpression),
+            'attributed_events' => (int) ($totals->attributed_events ?? 0),
+            'visitors' => (int) ($totals->visitors ?? 0),
+            'conversions' => (int) ($totals->conversions ?? 0),
+            'campaigns' => (int) ($totals->campaigns ?? 0),
             ...SignalReportRevenue::shape($context['tracked_property_id'], SignalReportRevenue::byCurrency(clone $query)),
         ];
     }
@@ -68,7 +74,7 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
     public function applyCampaignSearch(Builder $query, string $search, ?string $attributionModel = null, ?string $savedReportId = null): Builder
     {
         $context = $this->resolveReportContext(null, null, null, null, $attributionModel, $savedReportId);
-        $expression = $this->dimensionExpression($query, 'campaign', $context['attribution_model'], $context['conversion_event_name']);
+        $expression = $this->dimensionExpression('campaign', $context['attribution_model']);
         $operator = ConnectionDriver::name($query->getConnection()) === 'pgsql' ? 'ILIKE' : 'LIKE';
 
         return $query->whereRaw(
@@ -91,12 +97,12 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             $context['attribution_model'],
             $context['conversion_event_name'],
         );
-        $sourceExpression = $this->dimensionExpression($query, 'source', $context['attribution_model'], $context['conversion_event_name']);
-        $mediumExpression = $this->dimensionExpression($query, 'medium', $context['attribution_model'], $context['conversion_event_name']);
-        $campaignExpression = $this->dimensionExpression($query, 'campaign', $context['attribution_model'], $context['conversion_event_name']);
-        $contentExpression = $this->dimensionExpression($query, 'content', $context['attribution_model'], $context['conversion_event_name']);
-        $termExpression = $this->dimensionExpression($query, 'term', $context['attribution_model'], $context['conversion_event_name']);
-        $referrerExpression = $this->dimensionExpression($query, 'referrer', $context['attribution_model'], $context['conversion_event_name']);
+        $sourceExpression = $this->dimensionExpression('source', $context['attribution_model']);
+        $mediumExpression = $this->dimensionExpression('medium', $context['attribution_model']);
+        $campaignExpression = $this->dimensionExpression('campaign', $context['attribution_model']);
+        $contentExpression = $this->dimensionExpression('content', $context['attribution_model']);
+        $termExpression = $this->dimensionExpression('term', $context['attribution_model']);
+        $referrerExpression = $this->dimensionExpression('referrer', $context['attribution_model']);
 
         return $query
             ->select('tracked_property_id')
@@ -127,7 +133,13 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
      */
     private function baseQuery(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId, string $attributionModel, string $conversionEventName): Builder
     {
-        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId)
+        $query = SignalEvent::query();
+
+        if ($attributionModel !== SavedSignalReportDefinition::ATTRIBUTION_MODEL_EVENT) {
+            $query = $this->withAttributionDimensions($query, $trackedPropertyId, $until, $attributionModel);
+        }
+
+        return $this->segmentReportFilter->applyToEventQuery($query, $signalSegmentId)
             ->when(
                 $attributionModel !== SavedSignalReportDefinition::ATTRIBUTION_MODEL_EVENT,
                 fn (Builder $query): Builder => $query->where('event_name', $conversionEventName)
@@ -156,35 +168,55 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             );
     }
 
-    private function dimensionExpression(Builder $query, string $field, string $attributionModel, string $conversionEventName): IdentifierExpression
+    /**
+     * @param  Builder<SignalEvent>  $query
+     * @return Builder<SignalEvent>
+     */
+    private function withAttributionDimensions(Builder $query, ?string $trackedPropertyId, ?string $until, string $attributionModel): Builder
     {
-        if ($attributionModel === SavedSignalReportDefinition::ATTRIBUTION_MODEL_EVENT) {
-            return new IdentifierExpression('%s', [$field]);
+        $table = $query->getModel()->getTable();
+        $partition = 'tracked_property_id, owner_type, owner_id, COALESCE(signal_identity_id, signal_session_id, id)';
+        $history = SignalEvent::query()
+            ->when(filled($trackedPropertyId), fn (Builder $history): Builder => $history->where('tracked_property_id', $trackedPropertyId))
+            ->when(filled($until), fn (Builder $history): Builder => $history->whereDate('occurred_at', '<=', (string) $until))
+            ->select($table . '.*')
+            ->toBase();
+
+        if ($attributionModel === SavedSignalReportDefinition::ATTRIBUTION_MODEL_FIRST_TOUCH) {
+            foreach (self::DIMENSIONS as $field) {
+                $history->addSelect(new IdentifierExpression(
+                    'CASE WHEN MIN(CASE WHEN %1$s IS NOT NULL THEN occurred_at END) OVER (PARTITION BY ' . $partition . ') <= occurred_at THEN FIRST_VALUE(%1$s) OVER (PARTITION BY ' . $partition . ' ORDER BY CASE WHEN %1$s IS NULL THEN 1 ELSE 0 END, occurred_at, id) END AS %2$s',
+                    [$field, 'attributed_' . $field],
+                ));
+            }
+
+            return $query->fromSub($history, $table);
         }
 
-        $table = $query->getModel()->getTable();
-        $direction = $attributionModel === SavedSignalReportDefinition::ATTRIBUTION_MODEL_FIRST_TOUCH ? 'asc' : 'desc';
+        foreach (self::DIMENSIONS as $field) {
+            $history->addSelect(new IdentifierExpression(
+                'COUNT(%1$s) OVER (PARTITION BY ' . $partition . ' ORDER BY occurred_at RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS %2$s',
+                [$field, 'touch_group_' . $field],
+            ));
+        }
 
-        return new IdentifierExpression(
-            '(select %1$s from %2$s where %3$s = %4$s and %5$s = %6$s and %7$s <= %8$s and %1$s is not null order by %7$s ' . $direction . ', %9$s ' . $direction . ' limit 1)',
-            [
-                'attribution_events.' . $field,
-                $table . ' as attribution_events',
-                'attribution_events.tracked_property_id',
-                $table . '.tracked_property_id',
-                $this->actorExpression('attribution_events'),
-                $this->actorExpression($table),
-                'attribution_events.occurred_at',
-                $table . '.occurred_at',
-                'attribution_events.id',
-            ],
-            [1],
-        );
+        $attributed = $history->newQuery()->fromSub($history, 'attribution_history')->select('attribution_history.*');
+
+        foreach (self::DIMENSIONS as $field) {
+            $attributed->addSelect(new IdentifierExpression(
+                'FIRST_VALUE(%1$s) OVER (PARTITION BY ' . $partition . ', %2$s ORDER BY CASE WHEN %1$s IS NULL THEN 1 ELSE 0 END, occurred_at DESC, id DESC) AS %3$s',
+                [$field, 'touch_group_' . $field, 'attributed_' . $field],
+            ));
+        }
+
+        return $query->fromSub($attributed, $table);
     }
 
-    private function actorExpression(string $table): IdentifierExpression
+    private function dimensionExpression(string $field, string $attributionModel): string
     {
-        return new IdentifierExpression('COALESCE(%s, %s, %s)', [$table . '.signal_identity_id', $table . '.signal_session_id', $table . '.id']);
+        return $attributionModel === SavedSignalReportDefinition::ATTRIBUTION_MODEL_EVENT
+            ? $field
+            : 'attributed_' . $field;
     }
 
     /**
@@ -206,15 +238,5 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
                 : SavedSignalReportDefinition::attributionModel($settings),
             'conversion_event_name' => SavedSignalReportDefinition::conversionEventName($settings),
         ];
-    }
-
-    /**
-     * @param  Builder<SignalEvent>  $query
-     */
-    private function distinctActorCount(Builder $query): int
-    {
-        return (int) $query
-            ->selectRaw('COUNT(DISTINCT COALESCE(signal_identity_id, signal_session_id, id)) as aggregate')
-            ->value('aggregate');
     }
 }
