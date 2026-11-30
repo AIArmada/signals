@@ -538,9 +538,9 @@ final class SavedSignalReportDefinition
 
     /**
      * @param  array<string, mixed>  $settings
-     * @return array<string, mixed>|null
+     * @return array<string, mixed>
      */
-    private static function normalizeAcquisitionSettings(array $settings): ?array
+    private static function normalizeAcquisitionSettings(array $settings): array
     {
         $attributionModel = self::attributionModel($settings);
         $conversionEventName = self::conversionEventName($settings);
@@ -553,9 +553,9 @@ final class SavedSignalReportDefinition
 
     /**
      * @param  array<string, mixed>  $settings
-     * @return array<string, mixed>|null
+     * @return array<string, mixed>
      */
-    private static function normalizeJourneySettings(array $settings): ?array
+    private static function normalizeJourneySettings(array $settings): array
     {
         $dimension = self::journeyBreakdownDimension($settings);
 
@@ -566,9 +566,9 @@ final class SavedSignalReportDefinition
 
     /**
      * @param  array<string, mixed>  $settings
-     * @return array<string, mixed>|null
+     * @return array<string, mixed>
      */
-    private static function normalizeContentPerformanceSettings(array $settings): ?array
+    private static function normalizeContentPerformanceSettings(array $settings): array
     {
         $dimension = self::contentBreakdownDimension($settings);
 

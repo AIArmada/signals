@@ -26,6 +26,7 @@ final class SignalRecorderSupport
         private readonly IngestSignalEvent $ingestSignalEvent,
     ) {}
 
+    /** @param array<string, mixed> $payload */
     public function ingest(TrackedProperty $trackedProperty, array $payload): SignalEvent
     {
         return $this->ingestSignalEvent->handle($trackedProperty, $payload, trusted: true);

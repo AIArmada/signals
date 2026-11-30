@@ -29,7 +29,7 @@ final readonly class DefaultAlertTransport implements AlertTransport
     }
 
     /** @param array<string, mixed> $destination */
-    private function sendEmail(array $destination, AlertDeliveryMessage $log): ?int
+    private function sendEmail(array $destination, AlertDeliveryMessage $log): null
     {
         $to = $destination['to'] ?? null;
 

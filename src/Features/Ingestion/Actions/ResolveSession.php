@@ -153,7 +153,7 @@ final readonly class ResolveSession
         bool $storeRaw,
     ): void {
         $session->fill([
-            'signal_identity_id' => $identity?->id ?? $session->signal_identity_id,
+            'signal_identity_id' => $identity->id ?? $session->signal_identity_id,
             'entry_path' => $session->entry_path ?? ($payload['path'] ?? null),
             'country_code' => $session->country_code ?? $this->resolveCountryCode($request, $payload),
             'country_source' => $session->country_source ?? $this->resolveCountrySource($request, $payload),
@@ -205,11 +205,13 @@ final readonly class ResolveSession
         $model->owner_id = $trackedProperty->owner_id;
     }
 
+    /** @param array<string, mixed> $payload */
     private function resolveCountryCode(?Request $request, array $payload): ?string
     {
         return $this->resolveCountry($request, $payload)['code'];
     }
 
+    /** @param array<string, mixed> $payload */
     private function resolveCountrySource(?Request $request, array $payload): ?string
     {
         return $this->resolveCountry($request, $payload)['source'];

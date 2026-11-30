@@ -78,7 +78,7 @@ final class CrossTenantQuery
     }
 
     /**
-     * @param  Builder<SignalEvent|SignalSession|SignalIdentity>  $query
+     * @param  Builder<covariant SignalEvent|SignalSession|SignalIdentity>  $query
      */
     private static function applyPropertyOwnerTuple(Builder $query, TrackedProperty $trackedProperty): void
     {

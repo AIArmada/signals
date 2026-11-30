@@ -110,8 +110,8 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
     private function resolveReportContext(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId, ?string $savedReportId): array
     {
         $savedReport = $this->configuration->savedReport('journeys', $savedReportId);
-        $filters = $savedReport?->filters ?? [];
-        $settings = $savedReport?->settings ?? [];
+        $filters = $savedReport->filters ?? [];
+        $settings = $savedReport->settings ?? [];
 
         return [
             'tracked_property_id' => $trackedPropertyId ?? $savedReport?->trackedPropertyId,

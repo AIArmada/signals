@@ -190,8 +190,8 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
     private function resolveReportContext(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId, ?string $attributionModel, ?string $savedReportId): array
     {
         $savedReport = $this->configuration->savedReport('acquisition', $savedReportId);
-        $filters = $savedReport?->filters ?? [];
-        $settings = $savedReport?->settings ?? [];
+        $filters = $savedReport->filters ?? [];
+        $settings = $savedReport->settings ?? [];
 
         return [
             'tracked_property_id' => $trackedPropertyId ?? $savedReport?->trackedPropertyId,

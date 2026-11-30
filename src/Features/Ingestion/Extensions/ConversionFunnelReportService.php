@@ -191,7 +191,7 @@ final class ConversionFunnelReportService implements ConversionFunnelReportRead,
     private function resolveReportContext(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId, ?string $savedReportId): array
     {
         $savedReport = $this->configuration->savedReport('conversion_funnel', $savedReportId);
-        $filters = $savedReport?->filters ?? [];
+        $filters = $savedReport->filters ?? [];
 
         return [
             'tracked_property_id' => $trackedPropertyId ?? $savedReport?->trackedPropertyId,

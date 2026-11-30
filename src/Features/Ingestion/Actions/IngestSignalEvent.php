@@ -183,6 +183,7 @@ final readonly class IngestSignalEvent
         return app(IdentifySignalIdentity::class)->handle($trackedProperty, $payload, $observedAt);
     }
 
+    /** @param array<string, mixed> $payload */
     private function resolveOccurredAt(array $payload): CarbonImmutable
     {
         $occurredAt = $payload['occurred_at'] ?? null;
