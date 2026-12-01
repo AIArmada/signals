@@ -100,8 +100,6 @@ final class CommerceSignalRecordingFailed extends RuntimeException
         try {
             report($failure);
         } catch (Throwable) {
-            // Reporting must never turn a recoverable analytics failure
-            // into a dispatch failure.
         }
     }
 

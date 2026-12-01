@@ -25,7 +25,6 @@ final readonly class GeolocationController
             'accuracy' => ['nullable', 'numeric', 'min:0', 'max:2147483647'],
         ]);
 
-        // Validate write key resolves to a tracked property (raises 403 on failure)
         $this->requestValidator->assertPublicPayload(
             request: $request,
             writeKey: (string) $payload['write_key'],

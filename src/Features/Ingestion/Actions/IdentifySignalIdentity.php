@@ -55,10 +55,6 @@ final readonly class IdentifySignalIdentity
                 $identity = $this->resolveIdentity($trackedProperty, $payload);
 
                 if ($identity->exists) {
-                    // Locking re-read: the unlocked probe may predate a
-                    // concurrent commit, and the merge must use the latest
-                    // committed bounds. Nested callers own retry when their
-                    // snapshot cannot be rescued.
                     $locked = CrossTenantQuery::identitiesForProperty($trackedProperty)
                         ->whereKey($identity->getKey())
                         ->lockForUpdate()
@@ -101,8 +97,6 @@ final readonly class IdentifySignalIdentity
             $authUserType,
             $authUserId
         ): SignalIdentity {
-            // Locking read: sees the currently committed winner even when the
-            // surrounding transaction runs under repeatable read.
             $winner = CrossTenantQuery::identityQuery($trackedProperty, $externalId)
                 ->lockForUpdate()
                 ->first();
@@ -186,7 +180,6 @@ final readonly class IdentifySignalIdentity
             try {
                 return CarbonImmutable::parse($seenAt);
             } catch (InvalidFormatException) {
-                // Fall through to the caller-provided observation time.
             }
         }
 

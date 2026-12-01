@@ -77,8 +77,6 @@ final readonly class ResolveSession
                 $isBot,
                 $storeRaw
             ): SignalSession {
-                // Non-locking existence probe first: locking a missing row
-                // would take a gap lock and deadlock concurrent creators.
                 $knownId = CrossTenantQuery::sessionQuery($trackedProperty, $sessionIdentifier)->value('id');
 
                 if ($knownId !== null) {

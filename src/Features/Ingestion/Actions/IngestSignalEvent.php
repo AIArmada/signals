@@ -125,9 +125,6 @@ final readonly class IngestSignalEvent
                             $fresh->duration_milliseconds = max(0, (int) ($fresh->started_at?->diffInMilliseconds($occurredAt) ?? 0));
                         }
 
-                        // Shared-locking read: after waiting on the session row lock, a
-                        // plain read could still see the pre-commit snapshot and
-                        // wrongly keep bounced_at on a multi-event session.
                         $hasOtherEvents = $fresh->events()->whereKeyNot($event->id)->sharedLock()->value('id') !== null;
                         $fresh->bounced_at = $hasOtherEvents ? null : $fresh->bounced_at ?? CarbonImmutable::now();
                         $fresh->save();
@@ -135,8 +132,6 @@ final readonly class IngestSignalEvent
                 }
 
                 return $event;
-                // Bounded top-level retries: simultaneous duplicate inserts
-                // can deadlock on InnoDB; the retry then hits the winner path.
             }, 5));
         } catch (QueryException $e) {
             $existing = $idempotencyKey !== null && DuplicateKeyViolation::is($e)
@@ -154,8 +149,6 @@ final readonly class IngestSignalEvent
             try {
                 $this->evaluateAlertsAfterIngest($event);
             } catch (Throwable $e) {
-                // The event is already persisted; a failing optional alert
-                // evaluation must not fail ingestion or the outer commit.
                 CommerceSignalRecordingFailed::reportSafely(
                     CommerceSignalRecordingFailed::forAlertEvaluation(
                         (string) $event->getKey(),

@@ -68,13 +68,8 @@ final class RecordCommerceSignal
 
             return;
         } catch (CommerceSignalTransactionControlFailed $e) {
-            // Recording-owned transaction machinery failed: propagate
-            // unreported. Matching bookkeeping cannot make an
-            // infrastructure failure recoverable.
             throw $e;
         } catch (Throwable $e) {
-            // No outer transaction owns recovery, and the ingestor already
-            // exhausted its bounded retries, so report and continue.
             $this->reportUnclassified($event, $mapping, $e);
             $this->assertTransactionStateRestored($event, $mapping, $entryLevel, $entryServerTransaction, $entryPdo, $e);
 
@@ -290,7 +285,6 @@ final class RecordCommerceSignal
                 ], static fn (mixed $value): bool => $value !== null);
             }
         } catch (Throwable) {
-            // Context assembly must never fail the report.
         }
 
         return [];

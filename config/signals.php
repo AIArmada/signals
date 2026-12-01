@@ -5,7 +5,6 @@ declare(strict_types=1);
 $tablePrefix = 'signal_';
 
 return [
-    /* Database */
     'database' => [
         'table_prefix' => $tablePrefix,
         'json_column_type' => env('SIGNALS_JSON_COLUMN_TYPE', 'jsonb'),
@@ -25,7 +24,6 @@ return [
         ],
     ],
 
-    /* Defaults */
     'defaults' => [
         'currency' => 'MYR',
         'timezone' => 'UTC',
@@ -52,13 +50,11 @@ return [
         'session_duration_seconds' => 1800,
     ],
 
-    /* Browser cookies used by request-side context resolution */
     'cookie' => [
         'write_key_name' => env('SIGNALS_WRITE_KEY_COOKIE', 'swk'),
         'session_key' => env('SIGNALS_SESSION_COOKIE', 'ssid'),
     ],
 
-    /* Recording toggles */
     'recording' => [
         'events' => [
             'checkout.started' => env('SIGNALS_RECORDING_EVENT_CHECKOUT_STARTED', true),
@@ -68,14 +64,12 @@ return [
         ],
     ],
 
-    /* Owner */
     'owner' => [
         'enabled' => env('SIGNALS_OWNER_ENABLED'),
         'include_global' => env('SIGNALS_OWNER_INCLUDE_GLOBAL'),
         'auto_assign_on_create' => env('SIGNALS_OWNER_AUTO_ASSIGN_ON_CREATE'),
     ],
 
-    /* Features / Behavior */
     'features' => [
         'ua_parsing' => [
             'enabled' => true,
@@ -174,7 +168,6 @@ return [
         ],
     ],
 
-    /* Integrations */
     'integrations' => [
         'browser' => [
             'enabled' => false,
@@ -306,7 +299,6 @@ return [
         ],
     ],
 
-    /* Reporting bounds and row caps */
     'reporting' => [
         'funnel' => [
             'default_window_days' => 90,
@@ -318,7 +310,6 @@ return [
         ],
     ],
 
-    /* Public ingestion limits and event policy */
     'ingestion' => [
         'browser' => [
             'event_allowlist' => [
@@ -346,7 +337,6 @@ return [
         ],
     ],
 
-    /* HTTP */
     'http' => [
         'prefix' => 'api/signals',
         'middleware' => ['api'],
