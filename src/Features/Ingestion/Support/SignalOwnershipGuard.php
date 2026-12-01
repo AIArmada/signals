@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Support;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\CommerceSupport\Support\OwnerScopeConfigFactory;
 use AIArmada\CommerceSupport\Support\OwnerWriteGuard;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
@@ -27,7 +28,7 @@ final class SignalOwnershipGuard
 {
     public static function ownerScopingEnabled(): bool
     {
-        return (bool) config('signals.owner.enabled', false);
+        return OwnerScopeConfigFactory::fromConfig('signals.owner')->enabled;
     }
 
     public static function resolveOwnerOrFail(string $operation): ?Model

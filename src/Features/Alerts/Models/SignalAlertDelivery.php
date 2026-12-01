@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Alerts\Models;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\CommerceSupport\Support\OwnerScopeConfigFactory;
 use AIArmada\CommerceSupport\Support\OwnerWriteGuard;
 use AIArmada\CommerceSupport\Traits\HasOwner;
 use AIArmada\CommerceSupport\Traits\HasOwnerScopeConfig;
@@ -67,7 +68,7 @@ final class SignalAlertDelivery extends Model
     protected static function booted(): void
     {
         static::saving(function (SignalAlertDelivery $delivery): void {
-            if ((bool) config('signals.owner.enabled', false)) {
+            if (OwnerScopeConfigFactory::fromConfig('signals.owner')->enabled) {
                 $owner = OwnerContext::resolve();
                 OwnerContext::assertResolvedOrExplicitGlobal($owner, 'Owner context is required to save signal alert deliveries.');
                 OwnerWriteGuard::findOrFailForOwner(SignalAlertLog::class, (string) $delivery->signal_alert_log_id, $owner, includeGlobal: false);

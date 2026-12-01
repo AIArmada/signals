@@ -52,7 +52,7 @@ final readonly class EvaluateAlertRules
             return $this->handle(dryRun: $dryRun, ruleId: $ruleId);
         }
 
-        $runner = new OwnerBatchRunner(SignalAlertRule::class, ['enabled' => 'signals.owner.enabled']);
+        $runner = new OwnerBatchRunner(SignalAlertRule::class, 'signals.owner');
 
         return $runner->run(fn (): array => $this->handle(dryRun: $dryRun, ruleId: $ruleId))
             ?? ['processed' => 0, 'skipped' => 0, 'dispatched' => 0];

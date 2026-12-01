@@ -43,7 +43,7 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
             return $callback();
         }
 
-        return (int) (new OwnerBatchRunner(TrackedProperty::class, ['enabled' => 'signals.owner.enabled']))->run($callback);
+        return (int) (new OwnerBatchRunner(TrackedProperty::class, 'signals.owner'))->run($callback);
     }
 
     /**

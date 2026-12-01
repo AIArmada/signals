@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\CommerceSupport\Support\OwnerScopeConfigFactory;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserProperty;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserPropertyResolver;
 use Illuminate\Database\Eloquent\Model;
@@ -17,7 +18,7 @@ final readonly class ResolveBrowserProperty implements BrowserPropertyResolver
     {
         $owner = OwnerContext::resolve();
 
-        if ((bool) config('signals.owner.enabled', false) && ! $owner instanceof Model && ! OwnerContext::isExplicitGlobal()) {
+        if (OwnerScopeConfigFactory::fromConfig('signals.owner')->enabled && ! $owner instanceof Model && ! OwnerContext::isExplicitGlobal()) {
             return null;
         }
 
