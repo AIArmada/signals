@@ -10,6 +10,7 @@ use AIArmada\Signals\Features\Alerts\Models\SignalAlertLog;
 use AIArmada\Signals\Features\Alerts\Models\SignalAlertRule;
 use AIArmada\Signals\Features\Alerts\Support\AlertDestinationPolicy;
 use Carbon\CarbonImmutable;
+use RuntimeException;
 
 final readonly class SignalAlertDispatcher
 {
@@ -20,10 +21,14 @@ final readonly class SignalAlertDispatcher
      */
     public function dispatch(SignalAlertRule $rule, float $metricValue, array $context = []): ?SignalAlertLog
     {
+        if (! is_finite($metricValue)) {
+            return null;
+        }
+
         $deliveries = [];
 
         $log = $rule->getConnection()->transaction(function () use ($rule, $metricValue, $context, &$deliveries): ?SignalAlertLog {
-            $current = SignalAlertRule::query()->forOwner()->whereKey($rule->getKey())->lockForUpdate()->first();
+            $current = $rule->newQuery()->forOwner()->whereKey($rule->getKey())->lockForUpdate()->first();
 
             if ($current === null || ! $current->is_active || $current->isInCooldown()) {
                 return null;
@@ -52,6 +57,10 @@ final readonly class SignalAlertDispatcher
                 'delivery_results' => ['database' => ['status' => 'created']],
             ]);
 
+            if (! $log->exists) {
+                throw new RuntimeException('Signal alert log persistence was cancelled.');
+            }
+
             foreach ($this->channelsFor($rule) as $channel) {
                 if ($channel === 'database') {
                     continue;
@@ -73,12 +82,18 @@ final readonly class SignalAlertDispatcher
                             'owner_id' => $log->owner_id,
                         ],
                     );
-                    $deliveries[] = $delivery;
+                    if (! $delivery->exists) {
+                        throw new RuntimeException('Signal alert delivery persistence was cancelled.');
+                    }
+
+                    $deliveries[(string) $delivery->getKey()] = $delivery;
                 }
             }
 
             $this->refreshLogSummary($log);
-            $rule->update(['last_triggered_at' => CarbonImmutable::now()]);
+            if (! $rule->update(['last_triggered_at' => CarbonImmutable::now()])) {
+                throw new RuntimeException('Signal alert cooldown persistence was cancelled.');
+            }
 
             return $log;
         });
@@ -102,7 +117,7 @@ final readonly class SignalAlertDispatcher
     public function refreshLogSummary(SignalAlertLog $log): void
     {
         $log->getConnection()->transaction(function () use ($log): void {
-            $lockedLog = SignalAlertLog::query()->whereKey($log->id)->lockForUpdate()->firstOrFail();
+            $lockedLog = $log->newQuery()->whereKey($log->id)->lockForUpdate()->firstOrFail();
             $this->writeLogSummary($lockedLog);
         });
     }
@@ -143,10 +158,12 @@ final readonly class SignalAlertDispatcher
             }
         }
 
-        $log->forceFill([
+        if (! $log->forceFill([
             'channels_notified' => array_values(array_unique($notified)),
             'delivery_results' => $results,
-        ])->save();
+        ])->save()) {
+            throw new RuntimeException('Signal alert summary persistence was cancelled.');
+        }
     }
 
     /** @return list<string> */

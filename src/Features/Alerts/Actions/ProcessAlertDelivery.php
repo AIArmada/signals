@@ -69,12 +69,14 @@ final readonly class ProcessAlertDelivery
 
             $errorCode = $this->safeErrorCode($exception);
 
-            $delivery->forceFill([
+            if (! $delivery->forceFill([
                 'status' => 'dead',
                 'dead_at' => $now,
                 'leased_at' => null,
                 'last_error_code' => $errorCode === 'transport_error' ? ($delivery->last_error_code ?? $errorCode) : $errorCode,
-            ])->save();
+            ])->save()) {
+                throw new RuntimeException('Signal alert delivery persistence was cancelled.');
+            }
             $this->refreshLog($delivery);
         });
     }
@@ -110,19 +112,23 @@ final readonly class ProcessAlertDelivery
             }
 
             if ($error instanceof Throwable) {
-                $delivery->forceFill([
+                if (! $delivery->forceFill([
                     'status' => 'failed',
                     'leased_at' => null,
                     'last_error_code' => $this->safeErrorCode($error),
-                ])->save();
+                ])->save()) {
+                    throw new RuntimeException('Signal alert delivery persistence was cancelled.');
+                }
             } else {
-                $delivery->forceFill([
+                if (! $delivery->forceFill([
                     'status' => 'sent',
                     'sent_at' => $delivery->sent_at ?? CarbonImmutable::now(),
                     'leased_at' => null,
                     'response_status' => $status,
                     'last_error_code' => null,
-                ])->save();
+                ])->save()) {
+                    throw new RuntimeException('Signal alert delivery persistence was cancelled.');
+                }
             }
 
             $this->refreshLog($delivery);
@@ -155,18 +161,22 @@ final readonly class ProcessAlertDelivery
             }
 
             if ($delivery->attempt_count >= $delivery->max_attempts) {
-                $delivery->forceFill(['status' => 'dead', 'dead_at' => $now, 'leased_at' => null])->save();
+                if (! $delivery->forceFill(['status' => 'dead', 'dead_at' => $now, 'leased_at' => null])->save()) {
+                    throw new RuntimeException('Signal alert delivery persistence was cancelled.');
+                }
                 $this->refreshLog($delivery);
 
                 return ['delivery' => null, 'retry_after' => null];
             }
 
-            $delivery->forceFill([
+            if (! $delivery->forceFill([
                 'status' => 'processing',
                 'attempt_count' => $delivery->attempt_count + 1,
                 'leased_at' => $now,
                 'last_attempt_at' => $now,
-            ])->save();
+            ])->save()) {
+                throw new RuntimeException('Signal alert delivery persistence was cancelled.');
+            }
 
             return ['delivery' => $delivery, 'retry_after' => null];
         });

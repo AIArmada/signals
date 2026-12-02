@@ -22,10 +22,17 @@ final class VerifyTrustedSignalSignature
             throw new HttpException(503, 'Trusted Signals ingestion is not configured.');
         }
 
-        $timestampHeader = $request->headers->get('X-Signals-Timestamp');
-        $signatureHeader = $request->headers->get('X-Signals-Signature');
+        $timestamps = $request->headers->all('X-Signals-Timestamp');
+        $signatures = $request->headers->all('X-Signals-Signature');
 
-        if (! is_string($timestampHeader) || preg_match('/^\d{10}$/', $timestampHeader) !== 1) {
+        if (count($timestamps) !== 1 || count($signatures) !== 1) {
+            throw new HttpException(401, 'Exactly one Signals timestamp and signature are required.');
+        }
+
+        $timestampHeader = $timestamps[0];
+        $signatureHeader = $signatures[0];
+
+        if (! is_string($timestampHeader) || preg_match('/^\d{10}$/D', $timestampHeader) !== 1) {
             throw new HttpException(401, 'A valid Signals timestamp is required.');
         }
 
@@ -48,7 +55,7 @@ final class VerifyTrustedSignalSignature
             $providedSignature = mb_substr($providedSignature, 7);
         }
 
-        if (preg_match('/^[a-f0-9]{64}$/', $providedSignature) !== 1) {
+        if (preg_match('/^[a-f0-9]{64}$/D', $providedSignature) !== 1) {
             throw new HttpException(401, 'The Signals signature format is invalid.');
         }
 
