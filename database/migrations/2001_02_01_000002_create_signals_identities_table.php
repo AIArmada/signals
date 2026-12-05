@@ -11,15 +11,13 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create(config('signals.database.tables.identities', 'signal_identities'), function (Blueprint $table): void {
-            $jsonColumnType = commerce_json_column_type('signals', 'jsonb');
-
             $table->uuid('id')->primary();
             $table->foreignUuid('tracked_property_id');
             $table->nullableUuidMorphs('owner');
             $table->string('external_id')->nullable();
             $table->string('anonymous_id')->nullable();
             $table->string('email')->nullable();
-            $table->{$jsonColumnType}('traits')->nullable();
+            $table->jsonb('traits')->nullable();
             $table->timestampTz('first_seen_at')->nullable();
             $table->timestampTz('last_seen_at')->nullable();
             $table->string('auth_user_type')->nullable();

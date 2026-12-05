@@ -11,8 +11,6 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create(config('signals.database.tables.tracked_properties', 'signal_tracked_properties'), function (Blueprint $table): void {
-            $jsonColumnType = commerce_json_column_type('signals', 'jsonb');
-
             $table->uuid('id')->primary();
             $table->nullableUuidMorphs('owner');
             $table->string('owner_scope')->default('global');
@@ -24,7 +22,7 @@ return new class extends Migration
             $table->string('timezone')->default(config('signals.defaults.timezone', 'UTC'));
             $table->string('currency', 3)->default(config('signals.defaults.currency', 'MYR'));
             $table->boolean('is_active')->default(true);
-            $table->{$jsonColumnType}('settings')->nullable();
+            $table->jsonb('settings')->nullable();
             $table->timestampsTz();
 
             $table->unique(['owner_scope', 'slug']);

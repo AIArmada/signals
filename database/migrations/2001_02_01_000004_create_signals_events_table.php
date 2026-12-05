@@ -11,8 +11,6 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create(config('signals.database.tables.events', 'signal_events'), function (Blueprint $table): void {
-            $jsonColumnType = commerce_json_column_type('signals', 'jsonb');
-
             $table->uuid('id')->primary();
             $table->foreignUuid('tracked_property_id');
             $table->foreignUuid('signal_session_id')->nullable();
@@ -34,8 +32,8 @@ return new class extends Migration
             $table->string('term')->nullable();
             $table->unsignedBigInteger('revenue_minor')->default(0);
             $table->string('currency', 3)->default(config('signals.defaults.currency', 'MYR'));
-            $table->{$jsonColumnType}('properties')->nullable();
-            $table->{$jsonColumnType}('property_types')->nullable();
+            $table->jsonb('properties')->nullable();
+            $table->jsonb('property_types')->nullable();
             $table->timestampsTz();
 
             $table->index(['tracked_property_id', 'occurred_at', 'id']);

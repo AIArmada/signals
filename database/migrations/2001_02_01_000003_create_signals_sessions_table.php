@@ -10,9 +10,7 @@ return new class extends Migration
 {
     public function up(): void
     {
-        $jsonColumnType = commerce_json_column_type('signals', 'jsonb');
-
-        Schema::create(config('signals.database.tables.sessions', 'signal_sessions'), function (Blueprint $table) use ($jsonColumnType): void {
+        Schema::create(config('signals.database.tables.sessions', 'signal_sessions'), function (Blueprint $table): void {
             $table->uuid('id')->primary();
             $table->foreignUuid('tracked_property_id');
             $table->foreignUuid('signal_identity_id')->nullable();
@@ -38,7 +36,7 @@ return new class extends Migration
             $table->text('resolved_formatted_address')->nullable();
             $table->string('reverse_geocode_provider', 50)->nullable();
             $table->timestampTz('reverse_geocoded_at')->nullable();
-            $table->{$jsonColumnType}('raw_reverse_geocode_payload')->nullable();
+            $table->jsonb('raw_reverse_geocode_payload')->nullable();
             $table->string('device_type')->nullable();
             $table->string('device_brand', 100)->nullable();
             $table->string('device_model', 100)->nullable();

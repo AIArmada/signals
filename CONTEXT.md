@@ -43,7 +43,7 @@ keywords:
 ## Key surfaces
 - Models: `SavedSignalReport`, `SignalAlertDelivery`, `SignalAlertLog`, `SignalAlertRule`, `SignalDailyMetric`, `SignalEvent`, `SignalGoal`, `SignalIdentity`, `SignalInteractionRule`, `SignalSegment`, `SignalSession`, `TrackedProperty`
 - Feature boundaries: `Features/Ingestion`, `Features/Reporting`, `Features/Alerts`, `Features/Browser`. Use each feature's `Api` for cross-feature calls; mutations belong in `Actions`.
-- Config `signals.php`: `database`, `table_prefix`, `json_column_type`, `tables`, `tracked_properties`, `identities`, `sessions`, `events`, `interaction_rules`, `daily_metrics`
+- Config `signals.php`: `database`, `table_prefix`, `tables`, `tracked_properties`, `identities`, `sessions`, `events`, `interaction_rules`, `daily_metrics`
 
 ## Docs map
 - Start: `01-overview` → `03-configuration` → `04-usage` → `99-troubleshooting`

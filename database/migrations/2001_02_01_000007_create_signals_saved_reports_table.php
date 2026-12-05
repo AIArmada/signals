@@ -11,8 +11,6 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create(config('signals.database.tables.saved_reports', 'signal_saved_reports'), function (Blueprint $table): void {
-            $jsonColumnType = commerce_json_column_type('signals', 'jsonb');
-
             $table->uuid('id')->primary();
             $table->nullableUuidMorphs('owner');
             $table->string('owner_scope', 64)->default('global');
@@ -22,8 +20,8 @@ return new class extends Migration
             $table->string('slug');
             $table->string('report_type');
             $table->text('description')->nullable();
-            $table->{$jsonColumnType}('filters')->nullable();
-            $table->{$jsonColumnType}('settings')->nullable();
+            $table->jsonb('filters')->nullable();
+            $table->jsonb('settings')->nullable();
             $table->boolean('is_shared')->default(false);
             $table->boolean('is_active')->default(true);
             $table->timestampsTz();

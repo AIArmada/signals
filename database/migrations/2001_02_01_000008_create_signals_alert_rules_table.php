@@ -11,8 +11,6 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create(config('signals.database.tables.alert_rules', 'signal_alert_rules'), function (Blueprint $table): void {
-            $jsonColumnType = commerce_json_column_type('signals', 'jsonb');
-
             $table->uuid('id')->primary();
             $table->nullableUuidMorphs('owner');
             $table->string('owner_scope')->default('global');
@@ -23,9 +21,9 @@ return new class extends Migration
             $table->string('metric_key');
             $table->string('operator', 16);
             $table->decimal('threshold', 20, 4)->default(0);
-            $table->{$jsonColumnType}('event_filters')->nullable();
-            $table->{$jsonColumnType}('channels')->nullable();
-            $table->{$jsonColumnType}('destination_keys')->nullable();
+            $table->jsonb('event_filters')->nullable();
+            $table->jsonb('channels')->nullable();
+            $table->jsonb('destination_keys')->nullable();
             $table->text('inline_destinations')->nullable();
             $table->unsignedInteger('timeframe_minutes')->default(60);
             $table->unsignedInteger('cooldown_minutes')->default(60);

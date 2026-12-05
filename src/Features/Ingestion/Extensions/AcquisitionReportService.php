@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Extensions;
 
-use AIArmada\CommerceSupport\Support\ConnectionDriver;
 use AIArmada\CommerceSupport\Support\IdentifierExpression;
 use AIArmada\CommerceSupport\Support\LikeSearch;
 use AIArmada\Signals\Contracts\ReportInterface;
@@ -75,10 +74,9 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
     {
         $context = $this->resolveReportContext(null, null, null, null, $attributionModel, $savedReportId);
         $expression = $this->dimensionExpression('campaign', $context['attribution_model']);
-        $operator = ConnectionDriver::name($query->getConnection()) === 'pgsql' ? 'ILIKE' : 'LIKE';
 
         return $query->whereRaw(
-            new IdentifierExpression("(%s) {$operator} ? " . LikeSearch::escapeClause($query), [$expression]),
+            new IdentifierExpression('(%s) ILIKE ? ' . LikeSearch::escapeClause(), [$expression]),
             [LikeSearch::contains($search)],
         );
     }

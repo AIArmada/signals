@@ -11,7 +11,6 @@ Signals configuration lives in `config/signals.php`.
 ```php
 'database' => [
     'table_prefix' => 'signal_',
-    'json_column_type' => env('SIGNALS_JSON_COLUMN_TYPE', 'jsonb'),
     'tables' => [
         'tracked_properties' => 'signal_tracked_properties',
         'identities'         => 'signal_identities',
@@ -29,9 +28,9 @@ Signals configuration lives in `config/signals.php`.
 ],
 ```
 
-Table names can be overridden individually in `database.tables`. All tables default to the `signal_` prefix. Migrations resolve the JSON column type through `commerce_json_column_type('signals', 'jsonb')`, which prefers `SIGNALS_JSON_COLUMN_TYPE`, then the shared `COMMERCE_JSON_COLUMN_TYPE`, then this config value.
+Table names can be overridden individually in `database.tables`. All tables default to the `signal_` prefix. All database JSON columns use PostgreSQL JSONB.
 
-Alert destination columns are the exception: `signal_alert_rules.inline_destinations` and `signal_alert_deliveries.destination` store encrypted payloads, so they use `text` rather than `json_column_type`.
+Alert destination columns are the exception: `signal_alert_rules.inline_destinations` and `signal_alert_deliveries.destination` store encrypted payloads, so they use `text` rather than JSONB.
 
 ## Defaults
 

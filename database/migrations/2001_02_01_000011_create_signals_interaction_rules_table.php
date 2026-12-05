@@ -11,8 +11,6 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create(config('signals.database.tables.interaction_rules', 'signal_interaction_rules'), function (Blueprint $table): void {
-            $jsonColumnType = commerce_json_column_type('signals', 'jsonb');
-
             $table->uuid('id')->primary();
             $table->nullableUuidMorphs('owner');
             $table->string('owner_scope')->default('global');
@@ -25,7 +23,7 @@ return new class extends Migration
             $table->string('event_category')->nullable();
             $table->string('selector')->nullable();
             $table->string('page_pattern')->nullable();
-            $table->{$jsonColumnType}('settings')->nullable();
+            $table->jsonb('settings')->nullable();
             $table->unsignedInteger('sort_order')->default(0);
             $table->boolean('is_active')->default(true);
             $table->timestampsTz();

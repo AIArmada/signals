@@ -11,8 +11,6 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create(config('signals.database.tables.alert_logs', 'signal_alert_logs'), function (Blueprint $table): void {
-            $jsonColumnType = commerce_json_column_type('signals', 'jsonb');
-
             $table->uuid('id')->primary();
             $table->nullableUuidMorphs('owner');
             $table->foreignUuid('signal_alert_rule_id');
@@ -24,9 +22,9 @@ return new class extends Migration
             $table->string('severity')->default('warning');
             $table->string('title');
             $table->text('message')->nullable();
-            $table->{$jsonColumnType}('context')->nullable();
-            $table->{$jsonColumnType}('channels_notified')->nullable();
-            $table->{$jsonColumnType}('delivery_results')->nullable();
+            $table->jsonb('context')->nullable();
+            $table->jsonb('channels_notified')->nullable();
+            $table->jsonb('delivery_results')->nullable();
             $table->timestampTz('read_at')->nullable();
             $table->timestampsTz();
 

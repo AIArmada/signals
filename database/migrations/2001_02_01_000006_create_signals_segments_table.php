@@ -11,8 +11,6 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create(config('signals.database.tables.segments', 'signal_segments'), function (Blueprint $table): void {
-            $jsonColumnType = commerce_json_column_type('signals', 'jsonb');
-
             $table->uuid('id')->primary();
             $table->nullableUuidMorphs('owner');
             $table->string('owner_scope', 64)->default('global');
@@ -20,7 +18,7 @@ return new class extends Migration
             $table->string('slug');
             $table->text('description')->nullable();
             $table->string('match_type')->default('all');
-            $table->{$jsonColumnType}('conditions')->nullable();
+            $table->jsonb('conditions')->nullable();
             $table->boolean('is_active')->default(true);
             $table->timestampsTz();
 
