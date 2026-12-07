@@ -22,7 +22,7 @@ final readonly class ResolveBrowserProperty implements BrowserPropertyResolver
             return null;
         }
 
-        $property = $this->properties->resolveForOwner($owner, integration: 'browser');
+        $property = $this->properties->resolveConfiguredForOwner($owner, 'browser');
 
         return $property === null ? null : new BrowserProperty((string) $property->getKey(), $property->write_key);
     }

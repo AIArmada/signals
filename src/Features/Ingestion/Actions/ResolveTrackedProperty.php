@@ -6,6 +6,7 @@ namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 
 final readonly class ResolveTrackedProperty
@@ -23,20 +24,7 @@ final readonly class ResolveTrackedProperty
             return $configured;
         }
 
-        $query = TrackedProperty::query()
-            ->withoutOwnerScope()
-            ->where('is_active', true)
-            ->where('type', $propertyType ?? (string) config('signals.defaults.property_type', 'website'));
-
-        if ($owner instanceof Model) {
-            $query
-                ->where('owner_type', $owner->getMorphClass())
-                ->where('owner_id', (string) $owner->getKey());
-        } else {
-            $query
-                ->whereNull('owner_type')
-                ->whereNull('owner_id');
-        }
+        $query = $this->activeProperties($owner, $propertyType);
 
         $properties = $query
             ->orderBy('created_at')
@@ -52,6 +40,31 @@ final readonly class ResolveTrackedProperty
         }
 
         return $properties->first();
+    }
+
+    public function resolveConfiguredForOwner(?Model $owner, string $integration, ?string $propertyType = null): ?TrackedProperty
+    {
+        $propertyId = config("signals.integrations.{$integration}.tracked_property.id");
+
+        if (is_string($propertyId) && $propertyId !== '') {
+            return $this->resolveConfiguredProperty($owner, $propertyType, $integration);
+        }
+
+        $slug = config("signals.integrations.{$integration}.tracked_property.slug");
+
+        if (! is_string($slug) || $slug === '') {
+            return null;
+        }
+
+        $property = $this->activeProperties($owner, $propertyType)->where('slug', $slug)->first();
+
+        if ($property instanceof TrackedProperty) {
+            return $property;
+        }
+
+        return $this->shouldAutoCreate($integration)
+            ? $this->createDefaultProperty($owner, $propertyType, $integration)
+            : null;
     }
 
     public function resolveForOwnerReference(?string $ownerType, string | int | null $ownerId, ?string $propertyType = null, ?string $integration = null): ?TrackedProperty
@@ -73,21 +86,25 @@ final readonly class ResolveTrackedProperty
             return null;
         }
 
+        $property = $this->activeProperties($owner, $propertyType)->whereKey($propertyId)->first();
+
+        return $property instanceof TrackedProperty ? $property : null;
+    }
+
+    /** @return Builder<TrackedProperty> */
+    private function activeProperties(?Model $owner, ?string $propertyType): Builder
+    {
         $query = TrackedProperty::query()
             ->withoutOwnerScope()
-            ->whereKey($propertyId)
             ->where('is_active', true)
             ->where('type', $propertyType ?? (string) config('signals.defaults.property_type', 'website'));
 
         if ($owner instanceof Model) {
-            $query->where('owner_type', $owner->getMorphClass())->where('owner_id', (string) $owner->getKey());
-        } else {
-            $query->whereNull('owner_type')->whereNull('owner_id');
+            return $query->where('owner_type', $owner->getMorphClass())
+                ->where('owner_id', (string) $owner->getKey());
         }
 
-        $property = $query->first();
-
-        return $property instanceof TrackedProperty ? $property : null;
+        return $query->whereNull('owner_type')->whereNull('owner_id');
     }
 
     private function shouldAutoCreate(?string $integration): bool
