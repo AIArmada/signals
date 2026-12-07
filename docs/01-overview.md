@@ -100,7 +100,7 @@ Each feature owns its tables and write actions in its feature manifest. Use feat
 
 ## Requirements
 
-- PHP 8.5+
+- PHP 8.6+
 - Laravel 13+
 - `aiarmada/commerce-support`
 
