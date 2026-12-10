@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion;
 
+use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Contracts\ReverseGeocoderContract;
 use AIArmada\Signals\Contracts\SignalLocationResolverContract;
 use AIArmada\Signals\Features\Ingestion\Actions\AdministerInteractionRule;
@@ -36,6 +37,7 @@ use AIArmada\Signals\Features\Ingestion\Extensions\DevicesReportService;
 use AIArmada\Signals\Features\Ingestion\Extensions\GoalsReportService;
 use AIArmada\Signals\Features\Ingestion\Extensions\JourneyReportService;
 use AIArmada\Signals\Features\Ingestion\Extensions\LiveActivityReportService;
+use AIArmada\Signals\Features\Ingestion\Extensions\PageViewReportService;
 use AIArmada\Signals\Features\Ingestion\Extensions\RetentionReportService;
 use AIArmada\Signals\Features\Ingestion\Queries\ActiveBrowserInteractionRules;
 use AIArmada\Signals\Features\Ingestion\Queries\CalculateEventMetric;
@@ -43,13 +45,26 @@ use AIArmada\Signals\Features\Ingestion\Queries\FindEventProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadDailyTelemetry;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadTelemetry;
 use AIArmada\Signals\Features\Ingestion\Support\CommerceSignalsIntegrationRegistrar;
-use AIArmada\Signals\Platform\FeatureModule as FeatureModuleContract;
-use Illuminate\Contracts\Foundation\Application;
+use Illuminate\Support\ServiceProvider;
 
-final class FeatureModule implements FeatureModuleContract
+final class FeatureServiceProvider extends ServiceProvider
 {
-    public function register(Application $app): void
+    public function register(): void
     {
+        $app = $this->app;
+
+        $app->tag([
+            AcquisitionReportService::class,
+            ConversionFunnelReportService::class,
+            RetentionReportService::class,
+            JourneyReportService::class,
+            PageViewReportService::class,
+            ContentPerformanceReportService::class,
+            DevicesReportService::class,
+            GoalsReportService::class,
+            LiveActivityReportService::class,
+        ], ReportInterface::class);
+
         $app->bind(GoalsReportRead::class, GoalsReportService::class);
         $app->bind(RetentionReportRead::class, RetentionReportService::class);
         $app->bind(ConversionFunnelReportRead::class, ConversionFunnelReportService::class);
@@ -80,8 +95,10 @@ final class FeatureModule implements FeatureModuleContract
         });
     }
 
-    public function boot(Application $app): void
+    public function boot(): void
     {
+        $app = $this->app;
+
         $app->make(CommerceSignalsIntegrationRegistrar::class)->boot();
     }
 }

@@ -24,11 +24,7 @@ use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
 use AIArmada\Signals\Features\Reporting\Models\SignalDailyMetric;
 use AIArmada\Signals\Features\Reporting\Models\SignalGoal;
 use AIArmada\Signals\Features\Reporting\Models\SignalSegment;
-use AIArmada\Signals\Platform\ExtensionRegistry;
-use AIArmada\Signals\Platform\FeatureCatalog;
-use AIArmada\Signals\Platform\FeatureModule;
 use Illuminate\Cache\RateLimiting\Limit;
-use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
@@ -54,27 +50,15 @@ final class SignalsServiceProvider extends PackageServiceProvider
         $this->app->bind(ReverseGeocoderContract::class, NominatimGeocoder::class);
         $this->app->bind(UserAgentParser::class, MatomoUserAgentParser::class);
 
-        $catalog = FeatureCatalog::load(dirname(__DIR__), __NAMESPACE__);
-        $this->app->singleton(ExtensionRegistry::class, fn (Application $app): ExtensionRegistry => new ExtensionRegistry($app, $catalog['extensions']));
-
-        foreach (array_keys($catalog['features']) as $name) {
-            $module = $this->app->make(__NAMESPACE__ . '\\Features\\' . $name . '\\FeatureModule');
-            if ($module instanceof FeatureModule) {
-                $module->register($this->app);
-            }
-        }
+        $this->app->register(Features\Alerts\FeatureServiceProvider::class);
+        $this->app->register(Features\Browser\FeatureServiceProvider::class);
+        $this->app->register(Features\Ingestion\FeatureServiceProvider::class);
+        $this->app->register(Features\Reporting\FeatureServiceProvider::class);
 
     }
 
     public function packageBooted(): void
     {
-        foreach (array_keys(FeatureCatalog::load(dirname(__DIR__), __NAMESPACE__)['features']) as $name) {
-            $module = $this->app->make(__NAMESPACE__ . '\\Features\\' . $name . '\\FeatureModule');
-            if ($module instanceof FeatureModule) {
-                $module->boot($this->app);
-            }
-        }
-
         $this->registerIngestionRateLimiter();
         $this->registerMorphMap();
         $this->loadRoutesFrom(__DIR__ . '/Features/Browser/Routes/api.php');

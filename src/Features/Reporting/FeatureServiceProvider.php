@@ -20,14 +20,15 @@ use AIArmada\Signals\Features\Reporting\Api\SegmentOptions;
 use AIArmada\Signals\Features\Reporting\Queries\ReadReportConfiguration;
 use AIArmada\Signals\Features\Reporting\Queries\ReportRegistry;
 use AIArmada\Signals\Features\Reporting\Queries\SignalsDashboardService;
-use AIArmada\Signals\Platform\ExtensionRegistry;
-use AIArmada\Signals\Platform\FeatureModule as FeatureModuleContract;
 use Illuminate\Contracts\Foundation\Application;
+use Illuminate\Support\ServiceProvider;
 
-final class FeatureModule implements FeatureModuleContract
+final class FeatureServiceProvider extends ServiceProvider
 {
-    public function register(Application $app): void
+    public function register(): void
     {
+        $app = $this->app;
+
         $app->bind(SavedReportAdministration::class, AdministerSavedReport::class);
         $app->bind(SegmentAdministration::class, AdministerSegment::class);
         $app->bind(GoalAdministration::class, AdministerGoal::class);
@@ -39,7 +40,7 @@ final class FeatureModule implements FeatureModuleContract
         $app->singleton(ReportRegistry::class, function (Application $app): ReportRegistry {
             $registry = new ReportRegistry;
 
-            foreach ($app->make(ExtensionRegistry::class)->resolve('signals.reports', ReportInterface::class) as $report) {
+            foreach ($app->tagged(ReportInterface::class) as $report) {
                 if ($report instanceof ReportInterface) {
                     $registry->register($report);
                 }
@@ -48,6 +49,4 @@ final class FeatureModule implements FeatureModuleContract
             return $registry;
         });
     }
-
-    public function boot(Application $app): void {}
 }

@@ -1,6 +1,8 @@
 {
-  "schema": 1,
-  "name": "Browser",
-  "owns": {},
-  "extensions": {}
+    "schema": 1,
+    "name": "Browser",
+    "owns": [],
+    "exports": [
+        "FeatureServiceProvider.php"
+    ]
 }

@@ -19,13 +19,14 @@ use AIArmada\Signals\Features\Alerts\Api\DetachPropertyAlerts;
 use AIArmada\Signals\Features\Alerts\Queries\AlertEvaluator;
 use AIArmada\Signals\Features\Alerts\Queries\AlertSummaryQuery;
 use AIArmada\Signals\Features\Alerts\Queries\SignalAlertEvaluator;
-use AIArmada\Signals\Platform\FeatureModule as FeatureModuleContract;
-use Illuminate\Contracts\Foundation\Application;
+use Illuminate\Support\ServiceProvider;
 
-final class FeatureModule implements FeatureModuleContract
+final class FeatureServiceProvider extends ServiceProvider
 {
-    public function register(Application $app): void
+    public function register(): void
     {
+        $app = $this->app;
+
         $app->bind(AlertRuleAdministration::class, AdministerAlertRule::class);
         $app->bind(AlertLogAdministration::class, DeleteAlertLog::class);
         $app->bind(AlertReadState::class, SetAlertReadState::class);
@@ -35,6 +36,4 @@ final class FeatureModule implements FeatureModuleContract
         $app->singleton(AlertEvaluator::class, SignalAlertEvaluator::class);
         $app->singleton(SignalAlertDispatcher::class);
     }
-
-    public function boot(Application $app): void {}
 }
