@@ -160,7 +160,7 @@ final class RecordCommerceSignal
 
         $failure = CommerceSignalRecordingFailed::forAutomaticRecording(
             $event::class,
-            (string) ($mapping['method'] ?? 'unknown'),
+            (string) $mapping['method'],
             'recording',
             array_filter([
                 'entry_transaction_level' => $entryLevel,
@@ -193,7 +193,7 @@ final class RecordCommerceSignal
             return null;
         }
 
-        return $pdo instanceof PDO ? $pdo : null;
+        return $pdo;
     }
 
     /**
@@ -252,7 +252,7 @@ final class RecordCommerceSignal
         CommerceSignalRecordingFailed::reportSafely(
             CommerceSignalRecordingFailed::forAutomaticRecording(
                 $event::class,
-                (string) ($mapping['method'] ?? 'unknown'),
+                (string) $mapping['method'],
                 'recording',
                 [],
                 $e,

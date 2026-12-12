@@ -10,6 +10,11 @@
         "store:signals:trusted:signature"
     ],
     "exports": [
-        "FeatureServiceProvider.php"
+        "FeatureServiceProvider.php",
+        "Models/SignalEvent.php",
+        "Models/SignalIdentity.php",
+        "Models/SignalSession.php",
+        "Models/TrackedProperty.php",
+        "Models/SignalInteractionRule.php"
     ]
 }

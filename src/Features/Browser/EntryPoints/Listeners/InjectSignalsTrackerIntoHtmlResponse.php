@@ -7,6 +7,7 @@ namespace AIArmada\Signals\Features\Browser\EntryPoints\Listeners;
 use AIArmada\Signals\Features\Browser\Api\TrackerMarkup;
 use Illuminate\Foundation\Http\Events\RequestHandled;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use Symfony\Component\HttpFoundation\Response as SymfonyResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 final class InjectSignalsTrackerIntoHtmlResponse
@@ -27,6 +28,7 @@ final class InjectSignalsTrackerIntoHtmlResponse
             return;
         }
 
+        /** @var SymfonyResponse $response */
         $response = $event->response;
 
         if ($response->getStatusCode() < 200 || $response->getStatusCode() >= 300) {

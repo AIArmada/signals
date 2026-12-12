@@ -46,11 +46,7 @@ final class SignalRecorderSupport
 
         $enricher = app('growth.signal_event_property_enricher');
 
-        if (! is_object($enricher) || ! method_exists($enricher, 'handle')) {
-            return $baseProperties === [] ? null : $baseProperties;
-        }
-
-        $handleEnrichment = fn (): mixed => $enricher->handle($source, $trackedProperty, $baseProperties);
+        $handleEnrichment = fn (): mixed => $this->invokeEnricher($enricher, $source, $trackedProperty, $baseProperties);
 
         $enriched = OwnerContext::hasOverride()
             ? $handleEnrichment()
@@ -61,6 +57,16 @@ final class SignalRecorderSupport
         }
 
         return $enriched === [] ? null : $enriched;
+    }
+
+    /** @param array<string, mixed> $properties */
+    private function invokeEnricher(mixed $enricher, Model $source, TrackedProperty $trackedProperty, array $properties): mixed
+    {
+        if (! is_object($enricher) || ! method_exists($enricher, 'handle')) {
+            return null;
+        }
+
+        return $enricher->handle($source, $trackedProperty, $properties);
     }
 
     public function resolveTrackedPropertyForCart(object $cart): ?TrackedProperty

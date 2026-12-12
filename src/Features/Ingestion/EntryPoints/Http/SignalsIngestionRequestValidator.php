@@ -93,7 +93,7 @@ final class SignalsIngestionRequestValidator
 
         $content = $request->getContent();
 
-        if (is_string($content) && mb_strlen($content, '8bit') > $maxBytes) {
+        if (mb_strlen($content, '8bit') > $maxBytes) {
             throw ValidationException::withMessages([
                 'payload' => "The {$boundary} Signals payload exceeds {$maxBytes} bytes.",
             ]);

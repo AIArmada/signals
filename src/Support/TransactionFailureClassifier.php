@@ -101,9 +101,7 @@ final class TransactionFailureClassifier
             ? $container->make(ConcurrencyErrorDetectorContract::class)
             : new ConcurrencyErrorDetector;
 
-        return $detector instanceof ConcurrencyErrorDetectorContract
-            ? $detector
-            : new ConcurrencyErrorDetector;
+        return $detector;
     }
 
     private static function lostConnectionDetector(): LostConnectionDetectorContract
@@ -114,8 +112,6 @@ final class TransactionFailureClassifier
             ? $container->make(LostConnectionDetectorContract::class)
             : new LostConnectionDetector;
 
-        return $detector instanceof LostConnectionDetectorContract
-            ? $detector
-            : new LostConnectionDetector;
+        return $detector;
     }
 }

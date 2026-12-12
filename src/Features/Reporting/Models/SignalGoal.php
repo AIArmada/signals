@@ -129,6 +129,7 @@ final class SignalGoal extends Model implements Auditable
         }
 
         foreach ($goal->conditions as $index => $condition) {
+            /** @var mixed $condition */
             if (! is_array($condition)) {
                 throw new InvalidArgumentException("Invalid goal condition at index {$index}: each condition must be an array.");
             }

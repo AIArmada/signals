@@ -107,7 +107,7 @@ final class CommerceSignalRecordingFailed extends RuntimeException
     {
         $segments = explode('\\', mb_ltrim($eventClass, '\\'));
 
-        if (($segments[0] ?? null) !== 'AIArmada' || ! isset($segments[1]) || $segments[1] === '') {
+        if ($segments[0] !== 'AIArmada' || ! isset($segments[1]) || $segments[1] === '') {
             return null;
         }
 

@@ -3,6 +3,7 @@
     "name": "Browser",
     "owns": [],
     "exports": [
-        "FeatureServiceProvider.php"
+        "FeatureServiceProvider.php",
+        "Queries/BrowserPagePropertyRegistry.php"
     ]
 }

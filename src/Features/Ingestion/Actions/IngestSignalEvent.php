@@ -122,7 +122,7 @@ final readonly class IngestSignalEvent
                         if ($fresh->ended_at === null || $occurredAt->greaterThanOrEqualTo($fresh->ended_at)) {
                             $fresh->exit_path = $payload['path'] ?? $fresh->exit_path;
                             $fresh->ended_at = $occurredAt;
-                            $fresh->duration_milliseconds = max(0, (int) ($fresh->started_at?->diffInMilliseconds($occurredAt) ?? 0));
+                            $fresh->duration_milliseconds = max(0, (int) $fresh->started_at->diffInMilliseconds($occurredAt));
                         }
 
                         $hasOtherEvents = $fresh->events()->whereKeyNot($event->id)->sharedLock()->value('id') !== null;

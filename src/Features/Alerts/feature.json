@@ -7,6 +7,10 @@
         "table:signal_alert_deliveries"
     ],
     "exports": [
-        "FeatureServiceProvider.php"
+        "FeatureServiceProvider.php",
+        "Models/SignalAlertLog.php",
+        "Models/SignalAlertRule.php",
+        "Models/SignalAlertDelivery.php",
+        "EntryPoints/Console/ProcessSignalAlertsCommand.php"
     ]
 }

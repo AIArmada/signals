@@ -24,7 +24,7 @@ final class SignalEventPropertyTypeInferrer
     }
 
     /**
-     * @param  array<string, mixed>  $properties
+     * @param  array<array-key, mixed>  $properties
      * @return array<string, mixed>
      */
     private function inferMap(array $properties): array

@@ -182,7 +182,8 @@ final readonly class SignalAlertDispatcher
     {
         $configured = config("signals.features.alerts.destinations.{$channel}", []);
         $configured = is_array($configured) ? $configured : [];
-        $keys = is_array($rule->destination_keys) ? $rule->destination_keys : [];
+        $destinationKeys = $rule->getAttribute('destination_keys');
+        $keys = is_array($destinationKeys) ? $destinationKeys : [];
         $destinations = [];
 
         if ($this->destinations->configuredDestinationsAllowedForRule($rule)) {

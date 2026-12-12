@@ -39,6 +39,13 @@
     "minimum-stability": "dev",
     "prefer-stable": true,
     "suggest": {
-        "aiarmada/growth": "Optional integration"
+        "aiarmada/affiliate-network": "Records affiliate-network offer, application and conversion signals when installed.",
+        "aiarmada/affiliates": "Records attribution, conversion, lifecycle, program and fraud signals when installed.",
+        "aiarmada/cart": "Records cart activity and snapshot lifecycle signals when installed.",
+        "aiarmada/checkout": "Records checkout started and completed signals when installed.",
+        "aiarmada/growth": "Optional integration",
+        "aiarmada/links": "Records link-click signals when installed.",
+        "aiarmada/orders": "Records payment and refund signals when installed.",
+        "aiarmada/vouchers": "Records applied and removed voucher signals when installed."
     }
 }

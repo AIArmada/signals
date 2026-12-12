@@ -8,6 +8,11 @@
         "table:signal_segments"
     ],
     "exports": [
-        "FeatureServiceProvider.php"
+        "FeatureServiceProvider.php",
+        "Models/SignalGoal.php",
+        "Models/SignalSegment.php",
+        "Models/SavedSignalReport.php",
+        "EntryPoints/Console/AggregateDailyMetricsCommand.php",
+        "Models/SignalDailyMetric.php"
     ]
 }
