@@ -21,6 +21,8 @@ final readonly class CaptureSignalPageView
         }
 
         return app(IngestSignalEvent::class)->handle($trackedProperty, [
+            'consent_token' => $payload['consent_token'] ?? null,
+            'consent_revision' => $payload['consent_revision'] ?? null,
             'event_name' => (string) config('signals.defaults.page_view_event_name', 'page_view'),
             'event_category' => 'page_view',
             'external_id' => $payload['external_id'] ?? null,

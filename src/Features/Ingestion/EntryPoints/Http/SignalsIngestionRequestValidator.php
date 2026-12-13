@@ -50,7 +50,7 @@ final class SignalsIngestionRequestValidator
         }
 
         $this->assertRateLimit(
-            key: 'signals:browser:ip:' . ($request->ip() ?? 'unknown'),
+            key: 'signals:browser:ip:' . hash('sha256', $request->ip() ?? 'unknown'),
             attempts: max(1, (int) config('signals.ingestion.browser.rate_limit_per_minute', 120)),
         );
         $this->assertRateLimit(
@@ -64,9 +64,50 @@ final class SignalsIngestionRequestValidator
         $this->assertWriteKeyNotInQueryString($request);
         $this->assertPayloadWithinLimits($request, 'trusted');
         $this->assertRateLimit(
-            key: 'signals:trusted:' . ($request->ip() ?? 'unknown'),
+            key: 'signals:trusted:ip:' . hash('sha256', $request->ip() ?? 'unknown'),
             attempts: max(1, (int) config('signals.ingestion.trusted.rate_limit_per_minute', 60)),
         );
+    }
+
+    public function assertBatchEnvelope(Request $request, string $writeKey, int $eventCount, bool $trusted): void
+    {
+        $this->assertWriteKeyNotInQueryString($request);
+
+        if ($request->query->has('consent_token') || $request->query->has('consent_revision')) {
+            throw ValidationException::withMessages(['payload' => 'Consent must not be sent in a query string.']);
+        }
+
+        $maxBytes = max(1024, min(1048576, (int) config('signals.ingestion.batch.max_bytes', 262144)));
+
+        if (mb_strlen($request->getContent(), '8bit') > $maxBytes) {
+            throw ValidationException::withMessages(['payload' => 'Signals batch exceeds its byte limit.']);
+        }
+
+        $boundary = $trusted ? 'trusted' : 'browser';
+        $this->assertRateLimit('signals:' . $boundary . ':ip:' . hash('sha256', $request->ip() ?? 'unknown'), max(1, (int) config("signals.ingestion.{$boundary}.rate_limit_per_minute", $trusted ? 60 : 120)), $eventCount);
+        $this->assertRateLimit('signals:' . $boundary . ':property:' . hash('sha256', $writeKey), max(1, (int) config("signals.ingestion.{$boundary}.property_rate_limit_per_minute", 120)), $eventCount);
+    }
+
+    /** @param array<string, mixed> $event */
+    public function assertBatchEvent(array $event, bool $trusted): void
+    {
+        $boundary = $trusted ? 'trusted' : 'browser';
+        $this->payloadPolicy->assertStructure($event, $boundary);
+        $maxBytes = max(1024, (int) config("signals.ingestion.{$boundary}.max_bytes", 32768));
+
+        if (mb_strlen(json_encode($event, JSON_THROW_ON_ERROR), '8bit') > $maxBytes) {
+            throw ValidationException::withMessages(['payload' => 'Signals event exceeds its byte limit.']);
+        }
+
+        if (! $trusted) {
+            $name = $event['event_name'] ?? null;
+
+            if (! is_string($name)) {
+                throw ValidationException::withMessages(['event_name' => 'An event name is required.']);
+            }
+
+            $this->payloadPolicy->assertEvent($name, $event);
+        }
     }
 
     private function findActiveProperty(string $writeKey): TrackedProperty
@@ -102,9 +143,9 @@ final class SignalsIngestionRequestValidator
         $this->payloadPolicy->assertStructure($request->all(), $boundary);
     }
 
-    private function assertRateLimit(string $key, int $attempts): void
+    private function assertRateLimit(string $key, int $attempts, int $amount = 1): void
     {
-        if ($this->rateLimiter->increment($key, 60) > $attempts) {
+        if ($this->rateLimiter->increment($key, 60, $amount) > $attempts) {
             throw new HttpException(429, 'Signals ingestion rate limit exceeded.');
         }
     }

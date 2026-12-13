@@ -9,6 +9,8 @@ use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Features\Ingestion\Api\ContentPerformanceReportRead;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
@@ -35,10 +37,19 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
     ) {}
 
     /**
-     * @return array{paths:int,views:int,conversions:int,avg_conversion_rate:float,revenue_minor?:int,currency?:string,revenue?:array<string, int>}
+     * @return array{paths:int,views:int,conversions:int,visitors:int,converted_visitors:int,conversion_rate:float,revenue_minor?:int,currency?:string,revenue?:array<string, int>}
      */
     public function summary(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null, ?string $savedReportId = null): array
     {
+        $context = $this->resolveReportContext($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId);
+        $actors = $this->baseQuery($context['tracked_property_id'], $context['from'], $context['until'], $context['signal_segment_id'])
+            ->whereNotNull('path')
+            ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
+            ->selectRaw(ReportActor::CONVERTED_VISITORS . ' as converted_visitors')
+            ->toBase()
+            ->first();
+        $visitors = (int) ($actors->visitors ?? 0);
+        $convertedVisitors = (int) ($actors->converted_visitors ?? 0);
         $grouped = $this->getTableQuery($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId)->toBase();
 
         $totals = $grouped->newQuery()
@@ -48,7 +59,6 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             ->selectRaw('SUM(views) as views')
             ->selectRaw('SUM(conversions) as conversions')
             ->selectRaw('SUM(revenue_minor) as revenue_minor')
-            ->selectRaw('SUM(COALESCE(ROUND(100.0 * conversions / NULLIF(views, 0), 2), 0)) as rate_sum')
             ->groupBy('tracked_property_id')
             ->get();
 
@@ -59,14 +69,12 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
         $paths = 0;
         $views = 0;
         $conversions = 0;
-        $rateSum = 0.0;
         $revenue = [];
 
         foreach ($totals as $total) {
             $paths += (int) $total->paths;
             $views += (int) $total->views;
             $conversions += (int) $total->conversions;
-            $rateSum += (float) $total->rate_sum;
             $currency = SignalCurrency::code($currencies[$total->tracked_property_id] ?? null);
             $revenue[$currency] = ($revenue[$currency] ?? 0) + (int) $total->revenue_minor;
         }
@@ -77,7 +85,9 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             'paths' => $paths,
             'views' => $views,
             'conversions' => $conversions,
-            'avg_conversion_rate' => round($paths > 0 ? $rateSum / $paths : 0, 2),
+            'visitors' => $visitors,
+            'converted_visitors' => $convertedVisitors,
+            'conversion_rate' => ReportActor::conversionRate($convertedVisitors, $visitors),
             ...SignalReportRevenue::shape($this->resolvePropertyId($trackedPropertyId, $savedReportId), $revenue),
         ];
     }
@@ -100,7 +110,8 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             ->selectRaw("SUM(CASE WHEN event_category = 'page_view' THEN 1 ELSE 0 END) as views")
             ->selectRaw("SUM(CASE WHEN event_category = 'conversion' THEN 1 ELSE 0 END) as conversions")
             ->addSelect(new IdentifierExpression('%s as revenue_minor', [SignalReportRevenue::conditionalRevenueExpression()]))
-            ->selectRaw('COUNT(DISTINCT COALESCE(signal_identity_id, signal_session_id, id)) as visitors')
+            ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
+            ->selectRaw(ReportActor::CONVERTED_VISITORS . ' as converted_visitors')
             ->selectRaw('MAX(occurred_at) as last_seen_at')
             ->with('trackedProperty')
             ->whereNotNull('path')
@@ -111,7 +122,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
     /**
      * Bounded top-N results, capped at 1,000 rows. Use cursor() for full exports.
      *
-     * @return list<array{tracked_property_id:string,content_path:string,views:int,conversions:int,revenue_minor:int,currency:string,visitors:int,conversion_rate:float}>
+     * @return list<array{tracked_property_id:string,content_path:string,views:int,conversions:int,revenue_minor:int,currency:string,visitors:int,converted_visitors:int,conversion_rate:float}>
      */
     public function rows(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null, ?string $savedReportId = null, int $limit = 1000): array
     {
@@ -127,7 +138,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
     /**
      * Stream all grouped rows in bounded pages, including eager-loaded currencies.
      *
-     * @return LazyCollection<int, array{tracked_property_id:string,content_path:string,views:int,conversions:int,revenue_minor:int,currency:string,visitors:int,conversion_rate:float}>
+     * @return LazyCollection<int, array{tracked_property_id:string,content_path:string,views:int,conversions:int,revenue_minor:int,currency:string,visitors:int,converted_visitors:int,conversion_rate:float}>
      */
     public function cursor(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null, ?string $savedReportId = null): LazyCollection
     {
@@ -138,7 +149,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             ->map($this->mapRow(...));
     }
 
-    /** @return array{tracked_property_id:string,content_path:string,views:int,conversions:int,revenue_minor:int,currency:string,visitors:int,conversion_rate:float} */
+    /** @return array{tracked_property_id:string,content_path:string,views:int,conversions:int,revenue_minor:int,currency:string,visitors:int,converted_visitors:int,conversion_rate:float} */
     private function mapRow(SignalEvent $row): array
     {
         $views = (int) ($row->views ?? 0);
@@ -154,7 +165,8 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             'revenue_minor' => (int) ($row->revenue_minor ?? 0),
             'currency' => SignalCurrency::code($trackedProperty instanceof TrackedProperty ? $trackedProperty->currency : null),
             'visitors' => (int) ($row->visitors ?? 0),
-            'conversion_rate' => $views > 0 ? round(($conversions / $views) * 100, 2) : 0.0,
+            'converted_visitors' => (int) ($row->converted_visitors ?? 0),
+            'conversion_rate' => ReportActor::conversionRate((int) ($row->converted_visitors ?? 0), (int) ($row->visitors ?? 0)),
         ];
     }
 
@@ -177,12 +189,8 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
                 fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
             )
             ->when(
-                filled($from),
-                fn (Builder $query): Builder => $query->whereDate('occurred_at', '>=', (string) $from)
-            )
-            ->when(
-                filled($until),
-                fn (Builder $query): Builder => $query->whereDate('occurred_at', '<=', (string) $until)
+                filled($from) || filled($until),
+                fn (Builder $query): Builder => ReportDateRange::apply($query, 'occurred_at', $from, $until)
             );
     }
 

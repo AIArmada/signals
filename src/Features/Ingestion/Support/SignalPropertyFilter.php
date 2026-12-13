@@ -30,6 +30,45 @@ final class SignalPropertyFilter
         'customername',
         'metadata',
         'cartmetadata',
+        'password',
+        'passwd',
+        'passphrase',
+        'secret',
+        'clientsecret',
+        'apikey',
+        'accesstoken',
+        'refreshtoken',
+        'token',
+        'authorization',
+        'cookie',
+        'setcookie',
+        'sessioncookie',
+        'creditcard',
+        'cardnumber',
+        'cvv',
+        'cvc',
+        'pin',
+        'formvalue',
+        'formvalues',
+        'inputvalue',
+        'inputvalues',
+        'address',
+        'streetaddress',
+        'latitude',
+        'longitude',
+        'ipaddress',
+        'useragent',
+        'refundreason',
+        'fieldvalue',
+        'consenttoken',
+        'consentrevision',
+        'writekey',
+        'authorizationheader',
+        'elementtext',
+        'cookievalue',
+        'sessiontoken',
+        'csrf',
+        'csrftoken',
     ];
 
     private const MAX_DEPTH = 10;
@@ -40,7 +79,7 @@ final class SignalPropertyFilter
      * @param  array<string, mixed>|null  $properties
      * @return array<string, mixed>|null
      */
-    public function filter(?array $properties): ?array
+    public function filter(?array $properties, bool $trusted = false): ?array
     {
         if ($properties === null) {
             return null;
@@ -48,7 +87,7 @@ final class SignalPropertyFilter
 
         $allowlist = config('signals.features.privacy.property_allowlist', []);
         $allowedKeys = is_array($allowlist) ? array_values(array_filter($allowlist, 'is_string')) : [];
-        $allowAll = in_array('*', $allowedKeys, true);
+        $allowAll = $trusted || in_array('*', $allowedKeys, true);
         $nodes = 0;
 
         $filtered = $this->filterMap($properties, 1, $allowAll, $allowedKeys, $nodes);
@@ -104,12 +143,65 @@ final class SignalPropertyFilter
                 continue;
             }
 
+            if (is_string($value)) {
+                $value = $this->safeText($value);
+
+                if ($value === null) {
+                    continue;
+                }
+            }
+
             if (is_scalar($value) || $value === null) {
                 $filtered[$key] = $value;
             }
         }
 
         return $filtered;
+    }
+
+    public function safeText(mixed $value): ?string
+    {
+        if (! is_string($value) || ! mb_check_encoding($value, 'UTF-8') || preg_match('/[\\x00-\\x1f\\x7f]/', $value) === 1) {
+            return null;
+        }
+
+        if (preg_match('/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/i', $value) === 1 || preg_match('/(?:Bearer\\s+\\S+|sk-[A-Za-z0-9_-]{12,}|(?:password|secret|token|api[_-]?key)=)/i', $value) === 1) {
+            return null;
+        }
+
+        if (preg_match('~^https?://~i', $value) === 1) {
+            return $this->safeUrl($value);
+        }
+
+        if (str_starts_with($value, '/')) {
+            return $this->safePath($value);
+        }
+
+        return mb_substr($value, 0, 1024);
+    }
+
+    public function safeUrl(mixed $value): ?string
+    {
+        if (! is_string($value) || filter_var($value, FILTER_VALIDATE_URL) === false) {
+            return null;
+        }
+
+        $parts = parse_url($value);
+
+        if (! is_array($parts) || ! in_array(mb_strtolower($parts['scheme'] ?? ''), ['http', 'https'], true) || ! isset($parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
+            return null;
+        }
+
+        return mb_substr(mb_strtolower($parts['scheme']) . '://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '') . ($parts['path'] ?? ''), 0, 2048);
+    }
+
+    public function safePath(mixed $value): ?string
+    {
+        if (! is_string($value) || ! str_starts_with($value, '/') || str_starts_with($value, '//') || preg_match('/[\\x00-\\x1f\\x7f]/', $value) === 1) {
+            return null;
+        }
+
+        return mb_substr(explode('#', explode('?', $value, 2)[0], 2)[0], 0, 255);
     }
 
     /**
@@ -128,6 +220,14 @@ final class SignalPropertyFilter
             $nodes++;
 
             if (! is_array($item)) {
+                if (is_string($item)) {
+                    $item = $this->safeText($item);
+
+                    if ($item === null) {
+                        continue;
+                    }
+                }
+
                 if (is_scalar($item) || $item === null) {
                     $filtered[] = $item;
                 }

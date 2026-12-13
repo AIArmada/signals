@@ -10,11 +10,13 @@ use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\CommerceSupport\Traits\HasOwner;
 use AIArmada\CommerceSupport\Traits\HasOwnerScopeConfig;
 use AIArmada\CommerceSupport\Traits\HasOwnerScopeKey;
+use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
 use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Support\Str;
 use InvalidArgumentException;
 use OwenIt\Auditing\Contracts\Auditable;
 use RuntimeException;
@@ -30,7 +32,7 @@ use RuntimeException;
  * @property string $report_type
  * @property string|null $description
  * @property array<int, array<string, mixed>>|null $filters
- * @property array<string, mixed>|array<int, array<string, mixed>>|null $settings
+ * @property array<string, mixed>|null $settings
  * @property bool $is_shared
  * @property bool $is_active
  * @property-read SignalSegment|null $segment
@@ -118,8 +120,28 @@ final class SavedSignalReport extends Model implements Auditable
                 throw new InvalidArgumentException("Invalid saved signal report type [{$report->report_type}].");
             }
 
+            if ($report->tracked_property_id !== null && ! Str::isUuid($report->tracked_property_id)) {
+                throw new InvalidArgumentException('Invalid tracked_property_id: expected a UUID.');
+            }
+
+            if ($report->signal_segment_id !== null && ! Str::isUuid($report->signal_segment_id)) {
+                throw new InvalidArgumentException('Invalid signal_segment_id: expected a UUID.');
+            }
+
             $report->filters = SavedSignalReportDefinition::normalizeFilters($report->filters);
             $report->settings = SavedSignalReportDefinition::normalizeSettings($report->report_type, $report->settings);
+
+            if ($report->report_type === 'event_explorer') {
+                $settings = $report->normalizedSettings();
+                $range = AnalyticsQuery::templateDateRange($settings);
+                $filters = $report->normalizedFilters();
+
+                if (isset($filters['date_from'], $filters['date_to'])) {
+                    $range = ['from' => $filters['date_from'], 'until' => $filters['date_to']];
+                }
+
+                AnalyticsQuery::fromSettings($range['from'], $range['until'], $report->tracked_property_id, $report->signal_segment_id, $settings);
+            }
 
             if (! self::ownerScopingEnabled()) {
                 return;
@@ -131,7 +153,7 @@ final class SavedSignalReport extends Model implements Auditable
                 throw new RuntimeException('Owner scoping is enabled but no owner or explicit global context was resolved while saving a saved signal report.');
             }
 
-            if ($report->tracked_property_id !== '' && $report->tracked_property_id !== null) {
+            if ($report->tracked_property_id !== null) {
                 $propertyExists = app(TelemetryRead::class)->propertyCurrency((string) $report->tracked_property_id) !== null;
 
                 if (! $propertyExists) {
@@ -139,7 +161,7 @@ final class SavedSignalReport extends Model implements Auditable
                 }
             }
 
-            if ($report->signal_segment_id !== '' && $report->signal_segment_id !== null) {
+            if ($report->signal_segment_id !== null) {
                 $segmentQuery = SignalSegment::query();
                 $segmentExists = ($owner === null
                     ? $segmentQuery->globalOnly()

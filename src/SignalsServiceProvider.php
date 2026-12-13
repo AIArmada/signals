@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals;
 
 use AIArmada\Signals\Contracts\AlertTransport;
+use AIArmada\Signals\Contracts\ReportReadyTransport;
 use AIArmada\Signals\Contracts\ReverseGeocoderContract;
 use AIArmada\Signals\Contracts\UserAgentParser;
 use AIArmada\Signals\Drivers\DefaultAlertTransport;
@@ -14,12 +15,18 @@ use AIArmada\Signals\Features\Alerts\EntryPoints\Console\ProcessSignalAlertsComm
 use AIArmada\Signals\Features\Alerts\Models\SignalAlertDelivery;
 use AIArmada\Signals\Features\Alerts\Models\SignalAlertLog;
 use AIArmada\Signals\Features\Alerts\Models\SignalAlertRule;
+use AIArmada\Signals\Features\Ingestion\EntryPoints\Console\DiscoverSignalCatalogCommand;
+use AIArmada\Signals\Features\Ingestion\EntryPoints\Console\ProcessSignalInboxCommand;
+use AIArmada\Signals\Features\Ingestion\EntryPoints\Console\PruneSignalsCommand;
+use AIArmada\Signals\Features\Ingestion\EntryPoints\Console\SignalsHealthCommand;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalInteractionRule;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Reporting\EntryPoints\Console\AggregateDailyMetricsCommand;
+use AIArmada\Signals\Features\Reporting\EntryPoints\Console\ProcessReportExportsCommand;
+use AIArmada\Signals\Features\Reporting\EntryPoints\Console\ProcessSignalProjectionsCommand;
 use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
 use AIArmada\Signals\Features\Reporting\Models\SignalDailyMetric;
 use AIArmada\Signals\Features\Reporting\Models\SignalGoal;
@@ -38,15 +45,23 @@ final class SignalsServiceProvider extends PackageServiceProvider
         $package
             ->name('signals')
             ->hasConfigFile()
+            ->hasViews()
             ->runsMigrations()
             ->discoversMigrations()
             ->hasCommand(AggregateDailyMetricsCommand::class)
-            ->hasCommand(ProcessSignalAlertsCommand::class);
+            ->hasCommand(ProcessSignalAlertsCommand::class)
+            ->hasCommand(PruneSignalsCommand::class)
+            ->hasCommand(ProcessSignalInboxCommand::class)
+            ->hasCommand(ProcessSignalProjectionsCommand::class)
+            ->hasCommand(ProcessReportExportsCommand::class)
+            ->hasCommand(SignalsHealthCommand::class)
+            ->hasCommand(DiscoverSignalCatalogCommand::class);
     }
 
     public function packageRegistered(): void
     {
         $this->app->bind(AlertTransport::class, DefaultAlertTransport::class);
+        $this->app->bind(ReportReadyTransport::class, DefaultAlertTransport::class);
         $this->app->bind(ReverseGeocoderContract::class, NominatimGeocoder::class);
         $this->app->bind(UserAgentParser::class, MatomoUserAgentParser::class);
 
@@ -62,7 +77,9 @@ final class SignalsServiceProvider extends PackageServiceProvider
         $this->registerIngestionRateLimiter();
         $this->registerMorphMap();
         $this->loadRoutesFrom(__DIR__ . '/Features/Browser/Routes/api.php');
+        $this->loadRoutesFrom(__DIR__ . '/Features/Browser/Routes/web.php');
         $this->loadRoutesFrom(__DIR__ . '/Features/Ingestion/Routes/api.php');
+        $this->loadRoutesFrom(__DIR__ . '/Features/Reporting/Routes/api.php');
     }
 
     private function registerIngestionRateLimiter(): void

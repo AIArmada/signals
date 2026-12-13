@@ -7,11 +7,11 @@ namespace AIArmada\Signals\Features\Ingestion\Extensions;
 use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Features\Ingestion\Api\GoalsReportRead;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalEventConditionQueryService;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
-use AIArmada\Signals\Features\Reporting\Api\GoalDefinition;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
-use AIArmada\Signals\Support\SignalCurrency;
 use AIArmada\Signals\Support\SignalReportRevenue;
 use Illuminate\Database\Eloquent\Builder;
 
@@ -33,134 +33,142 @@ final class GoalsReportService implements GoalsReportRead, ReportInterface
         private readonly ReportConfiguration $configuration,
     ) {}
 
-    /**
-     * @return array{goals:int,goal_hits:int,visitors:int,avg_goal_rate:float,revenue_minor?:int,currency?:string,revenue?:array<string, int>}
-     */
+    /** @return array{goals:int,goal_hits:int,eligible_visitors:int,converted_visitors:int,goal_rate:float,revenue_minor?:int,currency?:string,revenue?:array<string, int>} */
     public function summary(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null): array
     {
         return $this->report($trackedPropertyId, $from, $until, $signalSegmentId)['summary'];
     }
 
     /**
-     * Build the summary and rows from a single goal query.
-     *
-     * @return array{
-     *     summary: array{goals:int,goal_hits:int,visitors:int,avg_goal_rate:float,revenue_minor?:int,currency?:string,revenue?:array<string, int>},
-     *     rows: list<array{id:string,name:string,goal_type:string,event_name:string,event_category:?string,tracked_property_name:?string,goal_hits:int,visitors:int,goal_rate:float,last_hit_at:?string,revenue_minor?:int,currency?:string,revenue?:array<string, int>}>
-     * }
+     * @return array{summary:array{goals:int,goal_hits:int,eligible_visitors:int,converted_visitors:int,goal_rate:float,revenue_minor?:int,currency?:string,revenue?:array<string, int>},rows:list<array{id:string,name:string,goal_type:string,event_name:string,event_category:?string,tracked_property_name:?string,goal_hits:int,eligible_visitors:int,converted_visitors:int,goal_rate:float,last_hit_at:?string,revenue_minor?:int,currency?:string,revenue?:array<string, int>}>}
      */
     public function report(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null): array
     {
-        $rows = $this->rows($trackedPropertyId, $from, $until, $signalSegmentId);
+        $goals = $this->configuration->goals($trackedPropertyId);
+        $base = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId);
+        $eligibleByProperty = [];
+        $byGoal = [];
+        $overall = [];
+
+        if ($goals !== []) {
+            $propertyIds = [];
+            $hasGlobalGoal = false;
+
+            foreach ($goals as $goal) {
+                if ($goal->trackedPropertyId === null) {
+                    $hasGlobalGoal = true;
+                } else {
+                    $propertyIds[] = $goal->trackedPropertyId;
+                }
+            }
+
+            if (! $hasGlobalGoal) {
+                $base->whereIn('tracked_property_id', array_values(array_unique($propertyIds)));
+            }
+
+            $eligibleByProperty = (clone $base)->toBase()
+                ->select('tracked_property_id')
+                ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) AS visitors')
+                ->groupBy('tracked_property_id')
+                ->pluck('visitors', 'tracked_property_id')
+                ->map(static fn (mixed $visitors): int => (int) $visitors)
+                ->all();
+
+            $matched = null;
+
+            foreach ($goals as $goal) {
+                $query = (clone $base)->where('event_name', $goal->eventName)
+                    ->when(filled($goal->eventCategory), fn (Builder $query): Builder => $query->where('event_category', $goal->eventCategory))
+                    ->when(filled($goal->trackedPropertyId), fn (Builder $query): Builder => $query->where('tracked_property_id', $goal->trackedPropertyId));
+
+                $this->conditionQueryService->apply($query, $goal->conditions, 'all');
+
+                $candidate = $query->toBase()
+                    ->select(['id', 'tracked_property_id', 'signal_identity_id', 'signal_session_id', 'occurred_at', 'currency', 'revenue_minor'])
+                    ->selectRaw('?::uuid AS goal_id', [$goal->id]);
+
+                $matched = $matched === null ? $candidate : $matched->unionAll($candidate);
+            }
+
+            $sql = 'WITH matched AS (' . $matched->toSql() . '), ranked AS (SELECT matched.*,'
+                . ' ROW_NUMBER() OVER (PARTITION BY goal_id, ' . ReportActor::EVENT_KEY . ' ORDER BY id) AS goal_actor_rank,'
+                . ' ROW_NUMBER() OVER (PARTITION BY id ORDER BY goal_id) AS event_rank,'
+                . ' ROW_NUMBER() OVER (PARTITION BY ' . ReportActor::EVENT_KEY . ' ORDER BY id, goal_id) AS actor_rank FROM matched)'
+                . ' SELECT goal_id, UPPER(currency) AS currency, COUNT(*) AS goal_hits,'
+                . ' COUNT(*) FILTER (WHERE goal_actor_rank = 1) AS converted_visitors,'
+                . ' SUM(revenue_minor) AS revenue_minor, MAX(occurred_at) AS last_hit_at'
+                . ' FROM ranked GROUP BY goal_id, UPPER(currency)'
+                . ' UNION ALL SELECT NULL::uuid AS goal_id, UPPER(currency) AS currency, COUNT(*) AS goal_hits,'
+                . ' COUNT(*) FILTER (WHERE actor_rank = 1) AS converted_visitors,'
+                . ' SUM(revenue_minor) AS revenue_minor, MAX(occurred_at) AS last_hit_at'
+                . ' FROM ranked WHERE event_rank = 1 GROUP BY UPPER(currency)';
+
+            foreach ($matched->getConnection()->select($sql, $matched->getBindings()) as $metric) {
+                if ($metric->goal_id === null) {
+                    $overall[] = $metric;
+                } else {
+                    $byGoal[(string) $metric->goal_id][] = $metric;
+                }
+            }
+        }
+
+        $eligible = array_sum($eligibleByProperty);
+        $rows = [];
+
+        foreach ($goals as $goal) {
+            $effectivePropertyId = $trackedPropertyId ?? $goal->trackedPropertyId;
+            $goalEligible = $effectivePropertyId === null ? $eligible : ($eligibleByProperty[$effectivePropertyId] ?? 0);
+            $metrics = collect($byGoal[$goal->id] ?? []);
+            $converted = (int) $metrics->sum('converted_visitors');
+
+            $rows[] = [
+                'id' => $goal->id,
+                'name' => $goal->name,
+                'goal_type' => $goal->goalType,
+                'event_name' => $goal->eventName,
+                'event_category' => $goal->eventCategory,
+                'tracked_property_name' => $goal->trackedPropertyName,
+                'goal_hits' => (int) $metrics->sum('goal_hits'),
+                'eligible_visitors' => $goalEligible,
+                'converted_visitors' => $converted,
+                'goal_rate' => $this->rate($converted, $goalEligible),
+                'last_hit_at' => $metrics->max('last_hit_at'),
+                ...SignalReportRevenue::shape($effectivePropertyId, SignalReportRevenue::fromCurrencyRows($metrics->all()), $goal->currency),
+            ];
+        }
+
+        $totals = collect($overall);
+        $converted = (int) $totals->sum('converted_visitors');
 
         return [
-            'summary' => $this->summarize($rows, $trackedPropertyId),
+            'summary' => [
+                'goals' => count($goals),
+                'goal_hits' => (int) $totals->sum('goal_hits'),
+                'eligible_visitors' => $eligible,
+                'converted_visitors' => $converted,
+                'goal_rate' => $this->rate($converted, $eligible),
+                ...SignalReportRevenue::shape($trackedPropertyId, SignalReportRevenue::fromCurrencyRows($overall)),
+            ],
             'rows' => $rows,
         ];
     }
 
-    /**
-     * @param  list<array{id:string,name:string,goal_type:string,event_name:string,event_category:?string,tracked_property_name:?string,goal_hits:int,visitors:int,goal_rate:float,last_hit_at:?string,revenue_minor?:int,currency?:string,revenue?:array<string, int>}>  $rows
-     * @return array{goals:int,goal_hits:int,visitors:int,avg_goal_rate:float,revenue_minor?:int,currency?:string,revenue?:array<string, int>}
-     */
-    private function summarize(array $rows, ?string $trackedPropertyId): array
-    {
-        $revenue = [];
-
-        foreach ($rows as $row) {
-            if (is_array($row['revenue'] ?? null)) {
-                foreach ($row['revenue'] as $currency => $amount) {
-                    $revenue[$currency] = ($revenue[$currency] ?? 0) + (int) $amount;
-                }
-
-                continue;
-            }
-
-            $currency = $row['currency'] ?? SignalCurrency::default();
-            $revenue[$currency] = ($revenue[$currency] ?? 0) + (int) ($row['revenue_minor'] ?? 0);
-        }
-
-        ksort($revenue);
-
-        return [
-            'goals' => count($rows),
-            'goal_hits' => array_sum(array_column($rows, 'goal_hits')),
-            'visitors' => array_sum(array_column($rows, 'visitors')),
-            'avg_goal_rate' => round(count($rows) > 0 ? array_sum(array_column($rows, 'goal_rate')) / count($rows) : 0, 2),
-            ...SignalReportRevenue::shape($trackedPropertyId, $revenue),
-        ];
-    }
-
-    /**
-     * @return list<array{id:string,name:string,goal_type:string,event_name:string,event_category:?string,tracked_property_name:?string,goal_hits:int,visitors:int,goal_rate:float,last_hit_at:?string,revenue_minor?:int,currency?:string,revenue?:array<string, int>}>
-     */
+    /** @return list<array{id:string,name:string,goal_type:string,event_name:string,event_category:?string,tracked_property_name:?string,goal_hits:int,eligible_visitors:int,converted_visitors:int,goal_rate:float,last_hit_at:?string,revenue_minor?:int,currency?:string,revenue?:array<string, int>}> */
     public function rows(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null): array
     {
-        return array_values(collect($this->configuration->goals($trackedPropertyId))
-            ->map(function (GoalDefinition $goal) use ($from, $until, $signalSegmentId): array {
-                $query = $this->goalEventQuery($goal, $from, $until, $signalSegmentId);
-                $ranked = $query->toBase()
-                    ->select(['occurred_at', 'revenue_minor'])
-                    ->selectRaw('UPPER(currency) as currency')
-                    ->selectRaw('ROW_NUMBER() OVER (PARTITION BY COALESCE(signal_identity_id, signal_session_id, id) ORDER BY id) as actor_rank');
-
-                $metrics = $ranked->newQuery()
-                    ->fromSub($ranked, 'goal_events')
-                    ->select('currency')
-                    ->selectRaw('COUNT(*) as goal_hits')
-                    ->selectRaw('SUM(CASE WHEN actor_rank = 1 THEN 1 ELSE 0 END) as visitors')
-                    ->selectRaw('MAX(occurred_at) as last_hit_at')
-                    ->selectRaw('COALESCE(SUM(revenue_minor), 0) as revenue_minor')
-                    ->groupBy('currency')
-                    ->get();
-
-                $goalHits = (int) $metrics->sum('goal_hits');
-                $visitors = (int) $metrics->sum('visitors');
-                $propertyCurrency = filled($goal->trackedPropertyId)
-                    ? SignalCurrency::code($goal->currency)
-                    : null;
-
-                return [
-                    'id' => $goal->id,
-                    'name' => $goal->name,
-                    'goal_type' => $goal->goalType,
-                    'event_name' => $goal->eventName,
-                    'event_category' => $goal->eventCategory,
-                    'tracked_property_name' => $goal->trackedPropertyName,
-                    'goal_hits' => $goalHits,
-                    'visitors' => $visitors,
-                    ...SignalReportRevenue::shape($goal->trackedPropertyId, SignalReportRevenue::fromCurrencyRows($metrics->all()), $propertyCurrency),
-                    'goal_rate' => $visitors > 0 ? round(($goalHits / $visitors) * 100, 2) : 0.0,
-                    'last_hit_at' => $metrics->max('last_hit_at'),
-                ];
-            })
-            ->all());
+        return $this->report($trackedPropertyId, $from, $until, $signalSegmentId)['rows'];
     }
 
-    /**
-     * @return Builder<SignalEvent>
-     */
-    private function goalEventQuery(GoalDefinition $goal, ?string $from, ?string $until, ?string $signalSegmentId): Builder
+    /** @return Builder<SignalEvent> */
+    private function baseQuery(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId): Builder
     {
-        $query = $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId)
-            ->where('event_name', $goal->eventName)
-            ->when(
-                filled($goal->eventCategory),
-                fn (Builder $query): Builder => $query->where('event_category', $goal->eventCategory)
-            )
-            ->when(
-                filled($goal->trackedPropertyId),
-                fn (Builder $query): Builder => $query->where('tracked_property_id', $goal->trackedPropertyId)
-            )
-            ->when(
-                filled($from),
-                fn (Builder $query): Builder => $query->whereDate('occurred_at', '>=', (string) $from)
-            )
-            ->when(
-                filled($until),
-                fn (Builder $query): Builder => $query->whereDate('occurred_at', '<=', (string) $until)
-            );
+        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId)
+            ->when(filled($trackedPropertyId), fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId))
+            ->when(filled($from) || filled($until), fn (Builder $query): Builder => ReportDateRange::apply($query, 'occurred_at', $from, $until));
+    }
 
-        return $this->conditionQueryService->apply($query, $goal->conditions, 'all');
+    private function rate(int $converted, int $eligible): float
+    {
+        return $eligible > 0 ? round($converted * 100 / $eligible, 2) : 0.0;
     }
 }

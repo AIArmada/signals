@@ -20,6 +20,7 @@ use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Carbon;
+use InvalidArgumentException;
 use OwenIt\Auditing\Contracts\Auditable;
 use RuntimeException;
 
@@ -166,6 +167,29 @@ final class SignalAlertRule extends Model implements Auditable
         return SignalCurrency::normalize($this->event_filters['currency'] ?? null);
     }
 
+    public function comparisonMode(): string
+    {
+        $mode = $this->event_filters['comparison_mode'] ?? 'threshold';
+
+        if (! in_array($mode, ['threshold', 'absolute_change', 'percent_change', 'z_score'], true)) {
+            throw new InvalidArgumentException('Invalid alert comparison mode.');
+        }
+
+        return $mode;
+    }
+
+    public function baselineWindows(): int
+    {
+        $mode = $this->comparisonMode();
+        $count = filter_var($this->event_filters['baseline_windows'] ?? ($mode === 'z_score' ? 6 : 1), FILTER_VALIDATE_INT);
+
+        if ($count === false || $count < ($mode === 'z_score' ? 3 : 1) || $count > 24) {
+            throw new InvalidArgumentException('Alert baseline must contain between one and 24 windows, or at least three for z-score.');
+        }
+
+        return $count;
+    }
+
     public static function ownerScopingEnabled(): bool
     {
         return static::resolveOwnerScopeConfig()->enabled;
@@ -174,6 +198,14 @@ final class SignalAlertRule extends Model implements Auditable
     protected static function booted(): void
     {
         static::saving(function (SignalAlertRule $rule): void {
+            $mode = $rule->comparisonMode();
+            if ($mode !== 'threshold') {
+                $rule->baselineWindows();
+                if ($rule->timeframe_minutes < 1 || $rule->timeframe_minutes > 1440) {
+                    throw new InvalidArgumentException('Alert comparison windows must be between one minute and one day.');
+                }
+            }
+
             if (
                 $rule->metric_key === 'revenue_minor'
                 && ! filled($rule->tracked_property_id)

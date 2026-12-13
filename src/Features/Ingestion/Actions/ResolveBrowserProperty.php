@@ -16,9 +16,10 @@ final readonly class ResolveBrowserProperty implements BrowserPropertyResolver
 
     public function resolve(): ?BrowserProperty
     {
-        $owner = OwnerContext::resolve();
+        $scoped = OwnerScopeConfigFactory::fromConfig('signals.owner')->enabled;
+        $owner = $scoped ? OwnerContext::resolve() : null;
 
-        if (OwnerScopeConfigFactory::fromConfig('signals.owner')->enabled && ! $owner instanceof Model && ! OwnerContext::isExplicitGlobal()) {
+        if ($scoped && ! $owner instanceof Model && ! OwnerContext::isExplicitGlobal()) {
             return null;
         }
 

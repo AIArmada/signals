@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Actions\Recorders;
 
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
+use DateTimeImmutable;
 use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
 
@@ -12,7 +13,7 @@ final class OrderSignalRecorder
 {
     public function __construct(private readonly SignalRecorderSupport $support) {}
 
-    public function recordPaid(Model $order, string $transactionId, string $gateway, int $amount): ?SignalEvent
+    public function recordPaid(Model $order, string $transactionId, string $gateway, int $amount, string $occurredAt): ?SignalEvent
     {
         if ($transactionId === '' || $gateway === '') {
             throw new InvalidArgumentException('Trusted order paid signal requires a stable transaction id and gateway.');
@@ -32,10 +33,11 @@ final class OrderSignalRecorder
             order: $order,
             eventName: (string) config('signals.integrations.orders.event_name', 'order.paid'),
             eventKey: 'order.paid',
-            occurredAttributes: ['paid_at', 'updated_at'],
+            occurredAt: $occurredAt,
             idempotencyKey: $this->paidIdempotencyKey($orderKey, $gateway, $transactionId),
             sourceEventId: $transactionId,
             revenueMinor: $amount,
+            refundedMinor: 0,
             extraProperties: [
                 'gateway' => $gateway,
                 'transaction_id' => $transactionId,
@@ -44,7 +46,7 @@ final class OrderSignalRecorder
         );
     }
 
-    public function recordRefunded(Model $order, string $refundId, int $amount, ?string $reason = null): ?SignalEvent
+    public function recordRefunded(Model $order, string $refundId, int $amount, string $occurredAt, ?string $reason = null): ?SignalEvent
     {
         if ($refundId === '') {
             throw new InvalidArgumentException('Trusted order refunded signal requires a stable refund id.');
@@ -64,51 +66,56 @@ final class OrderSignalRecorder
             order: $order,
             eventName: (string) config('signals.integrations.orders.refund_event_name', 'order.refunded'),
             eventKey: 'order.refunded',
-            occurredAttributes: ['updated_at'],
+            occurredAt: $occurredAt,
             idempotencyKey: $this->refundedIdempotencyKey($orderKey, $refundId),
             sourceEventId: $refundId,
             revenueMinor: 0,
+            refundedMinor: $amount,
             extraProperties: [
                 'refund_id' => $refundId,
-                'refund_amount_minor' => $amount,
                 'refund_reason' => $reason,
             ],
         );
     }
 
     /**
-     * @param  list<string>  $occurredAttributes
      * @param  array<string, mixed>  $extraProperties
      */
     private function record(
         Model $order,
         string $eventName,
         string $eventKey,
-        array $occurredAttributes,
+        string $occurredAt,
         string $idempotencyKey,
         ?string $sourceEventId,
         int $revenueMinor,
+        int $refundedMinor,
         array $extraProperties,
     ): ?SignalEvent {
         if (! $this->support->isEventRecordingEnabled($eventKey)) {
             return null;
         }
 
-        $trackedProperty = $this->support->resolveTrackedPropertyForModel($order);
+        if (preg_match('/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$/D', $occurredAt) !== 1
+            || DateTimeImmutable::createFromFormat(DATE_ATOM, $occurredAt) === false
+            || DateTimeImmutable::getLastErrors() !== false) {
+            throw new InvalidArgumentException('Trusted order signal requires an explicit ISO 8601 transaction timestamp.');
+        }
+
+        $trackedProperty = $this->support->resolveTrackedPropertyForModel($order, 'orders');
 
         if ($trackedProperty === null) {
             return null;
         }
 
         $extraProperties['order_total_minor'] = $this->support->requiredModelInt($order, 'grand_total');
-        $occurredAt = $this->support->requiredModelTimestamp($order, $occurredAttributes);
         $cartId = $this->cartId($order);
         $anonymousId = $this->growthVisitorId($order) ?? $cartId;
 
         return $this->support->ingest($trackedProperty, [
             'event_name' => $eventName,
             'event_category' => $eventKey === 'order.refunded'
-                ? (string) config('signals.integrations.orders.refund_event_category', 'conversion')
+                ? 'refund'
                 : (string) config('signals.integrations.orders.event_category', 'conversion'),
             'external_id' => $this->support->stringValue($this->support->modelAttribute($order, 'customer_id')),
             'anonymous_id' => $anonymousId,
@@ -116,6 +123,7 @@ final class OrderSignalRecorder
             'idempotency_key' => $idempotencyKey,
             'source_event_id' => $sourceEventId,
             'revenue_minor' => $revenueMinor,
+            'refunded_minor' => $refundedMinor,
             'currency' => $this->support->stringValue($this->support->modelAttribute($order, 'currency'))
                 ?? (string) config('signals.defaults.currency', 'MYR'),
             'properties' => $this->support->enrichProperties($order, $trackedProperty, array_merge([

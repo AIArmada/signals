@@ -13,9 +13,6 @@ final readonly class AlertSummaryQuery implements AlertSummary
 {
     public function counts(?string $trackedPropertyId = null): array
     {
-        $rules = SignalAlertRule::query()->where('is_active', true);
-        $logs = SignalAlertLog::query()->whereNull('read_at');
-
         if (SignalAlertRule::ownerScopingEnabled()) {
             OwnerContext::assertResolvedOrExplicitGlobal(
                 OwnerContext::resolve(),
@@ -23,11 +20,25 @@ final readonly class AlertSummaryQuery implements AlertSummary
             );
         }
 
+        $rules = SignalAlertRule::query()->where('is_active', true);
+        $logs = SignalAlertLog::query()->whereNull('read_at');
+
         if ($trackedPropertyId !== null) {
             $rules->where('tracked_property_id', $trackedPropertyId);
             $logs->where('tracked_property_id', $trackedPropertyId);
         }
 
-        return ['active_alert_rules' => $rules->count(), 'unread_alerts' => $logs->count()];
+        $rulesQuery = $rules->selectRaw('COUNT(*)')->toBase();
+        $logsQuery = $logs->selectRaw('COUNT(*)')->toBase();
+        $connection = $rulesQuery->getConnection();
+        $row = $connection->selectOne(
+            'SELECT (' . $rulesQuery->toSql() . ') AS active_alert_rules, (' . $logsQuery->toSql() . ') AS unread_alerts',
+            [...$rulesQuery->getBindings(), ...$logsQuery->getBindings()],
+        );
+
+        return [
+            'active_alert_rules' => (int) ($row->active_alert_rules ?? 0),
+            'unread_alerts' => (int) ($row->unread_alerts ?? 0),
+        ];
     }
 }

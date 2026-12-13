@@ -10,27 +10,29 @@ final class CartSignalRecorder
 {
     public function __construct(private readonly SignalRecorderSupport $support) {}
 
-    public function recordItemAdded(object $cart, object $item): ?SignalEvent
+    public function recordItemAdded(object $cart, object $item, object $event): ?SignalEvent
     {
         return $this->recordItem(
             cart: $cart,
             item: $item,
+            event: $event,
             eventName: (string) config('signals.integrations.cart.item_added_event_name', 'cart.item.added'),
         );
     }
 
-    public function recordItemRemoved(object $cart, object $item): ?SignalEvent
+    public function recordItemRemoved(object $cart, object $item, object $event): ?SignalEvent
     {
         return $this->recordItem(
             cart: $cart,
             item: $item,
+            event: $event,
             eventName: (string) config('signals.integrations.cart.item_removed_event_name', 'cart.item.removed'),
         );
     }
 
-    public function recordCleared(object $cart): ?SignalEvent
+    public function recordCleared(object $cart, object $event): ?SignalEvent
     {
-        return $this->recordCart($cart, (string) config('signals.integrations.cart.cleared_event_name', 'cart.cleared'));
+        return $this->recordCart($cart, $event, (string) config('signals.integrations.cart.cleared_event_name', 'cart.cleared'));
     }
 
     /**
@@ -50,17 +52,17 @@ final class CartSignalRecorder
         ];
     }
 
-    private function recordItem(object $cart, object $item, string $eventName): ?SignalEvent
+    private function recordItem(object $cart, object $item, object $event, string $eventName): ?SignalEvent
     {
-        return $this->recordCart($cart, $eventName, $this->itemProperties($item));
+        return $this->recordCart($cart, $event, $eventName, $this->itemProperties($item));
     }
 
     /**
      * @param  array<string, mixed>  $properties
      */
-    private function recordCart(object $cart, string $eventName, array $properties = []): ?SignalEvent
+    private function recordCart(object $cart, object $event, string $eventName, array $properties = []): ?SignalEvent
     {
-        $trackedProperty = $this->support->resolveTrackedPropertyForCart($cart);
+        $trackedProperty = $this->support->resolveTrackedPropertyForCart($cart, 'cart');
 
         if ($trackedProperty === null) {
             return null;
@@ -68,10 +70,8 @@ final class CartSignalRecorder
 
         $cartIdentifier = $this->support->requiredStringMethod($cart, 'getIdentifier');
         $instanceName = $this->support->requiredStringMethod($cart, 'instance');
-        $occurredAt = $this->support->timestampValue(
-            $this->support->requiredMethod($cart, 'getUpdatedAt')
-                ?? $this->support->requiredMethod($cart, 'getCreatedAt'),
-        );
+        $sourceId = $this->support->requiredStringMethod($event, 'getEventId');
+        $occurredAt = $this->support->timestampValue($this->support->requiredMethod($event, 'getOccurredAt'));
 
         return $this->support->ingest($trackedProperty, [
             'event_name' => $eventName,
@@ -79,6 +79,8 @@ final class CartSignalRecorder
             'anonymous_id' => $cartIdentifier,
             'session_identifier' => $this->support->buildCartSessionIdentifier($cartIdentifier, $instanceName),
             'occurred_at' => $occurredAt,
+            'source_event_id' => $sourceId,
+            'idempotency_key' => $eventName . ':' . $sourceId,
             'revenue_minor' => 0,
             'currency' => (string) config('signals.defaults.currency', 'MYR'),
             'properties' => array_filter(array_merge([

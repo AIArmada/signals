@@ -9,11 +9,14 @@ final readonly class TrustedSignalOutcomeData
     /** @param array<string, mixed>|null $properties */
     public function __construct(
         public string $writeKey,
+        public ?string $consentToken,
+        public ?string $consentRevision,
         public string $eventName,
         public string $eventCategory,
         public string $idempotencyKey,
         public string $transactionId,
         public int $revenueMinor,
+        public int $refundedMinor,
         public string $currency,
         public ?string $externalId,
         public ?string $anonymousId,
@@ -27,11 +30,14 @@ final readonly class TrustedSignalOutcomeData
 
         return new self(
             writeKey: (string) $payload['write_key'],
+            consentToken: self::nullableString($payload['consent_token'] ?? null),
+            consentRevision: self::nullableString($payload['consent_revision'] ?? null),
             eventName: (string) $payload['event_name'],
             eventCategory: (string) $payload['event_category'],
             idempotencyKey: (string) $payload['idempotency_key'],
             transactionId: (string) $payload['transaction_id'],
             revenueMinor: (int) $payload['revenue_minor'],
+            refundedMinor: (int) ($payload['refunded_minor'] ?? 0),
             currency: mb_strtoupper((string) $payload['currency']),
             externalId: self::nullableString($payload['external_id'] ?? null),
             anonymousId: self::nullableString($payload['anonymous_id'] ?? null),
@@ -47,11 +53,14 @@ final readonly class TrustedSignalOutcomeData
         $properties['transaction_id'] = $this->transactionId;
 
         return [
+            'consent_token' => $this->consentToken,
+            'consent_revision' => $this->consentRevision,
             'event_name' => $this->eventName,
             'event_category' => $this->eventCategory,
             'idempotency_key' => $this->idempotencyKey,
             'source_event_id' => $this->transactionId,
             'revenue_minor' => $this->revenueMinor,
+            'refunded_minor' => $this->refundedMinor,
             'currency' => $this->currency,
             'external_id' => $this->externalId,
             'anonymous_id' => $this->anonymousId,

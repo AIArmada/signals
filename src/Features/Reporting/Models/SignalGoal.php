@@ -14,6 +14,7 @@ use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
 use AIArmada\Signals\Support\SignalCondition;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Str;
 use InvalidArgumentException;
 use OwenIt\Auditing\Contracts\Auditable;
 use RuntimeException;
@@ -99,6 +100,10 @@ final class SignalGoal extends Model implements Auditable
     protected static function booted(): void
     {
         static::saving(function (SignalGoal $goal): void {
+            if ($goal->tracked_property_id !== null && ! Str::isUuid($goal->tracked_property_id)) {
+                throw new InvalidArgumentException('Invalid tracked_property_id: expected a UUID.');
+            }
+
             self::assertConditionsAreValid($goal);
 
             if (! self::ownerScopingEnabled()) {
@@ -111,7 +116,7 @@ final class SignalGoal extends Model implements Auditable
                 throw new RuntimeException('Owner scoping is enabled but no owner or explicit global context was resolved while saving a signal goal.');
             }
 
-            if ($goal->tracked_property_id !== '' && $goal->tracked_property_id !== null) {
+            if ($goal->tracked_property_id !== null) {
                 $propertyExists = app(TelemetryRead::class)->propertyCurrency((string) $goal->tracked_property_id) !== null;
 
                 if (! $propertyExists) {
@@ -152,6 +157,10 @@ final class SignalGoal extends Model implements Auditable
 
             if (SignalCondition::operatorRequiresNumericComparison($operator) && ! SignalCondition::fieldSupportsNumericComparison($field)) {
                 throw new InvalidArgumentException("Invalid goal condition at index {$index}: operator [{$operator}] requires a numeric field.");
+            }
+
+            if (SignalCondition::operatorRequiresNumericComparison($operator) && ! SignalCondition::numericComparisonValueIsValid($field, $value)) {
+                throw new InvalidArgumentException("Invalid goal condition at index {$index}: invalid numeric comparison value.");
             }
 
             if ($operator === 'in' && array_values(array_filter(array_map('trim', explode(',', $value)), static fn (string $item): bool => $item !== '')) === []) {

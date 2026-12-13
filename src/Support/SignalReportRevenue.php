@@ -52,11 +52,11 @@ final class SignalReportRevenue
      * @param  Builder<TModel>  $query
      * @return array<string, int>
      */
-    public static function byCurrency(Builder $query): array
+    public static function byCurrency(Builder $query, string $amountColumn = 'revenue_minor'): array
     {
         $rows = $query
             ->selectRaw('UPPER(currency) as currency')
-            ->selectRaw('COALESCE(SUM(revenue_minor), 0) as revenue_minor')
+            ->addSelect(new IdentifierExpression('COALESCE(SUM(%s), 0) as revenue_minor', [$amountColumn]))
             ->groupByRaw('UPPER(currency)')
             ->toBase()
             ->get();
@@ -82,7 +82,7 @@ final class SignalReportRevenue
      * foreign-currency rows contribute zero instead of silently merging
      * into the property total.
      */
-    public static function conditionalRevenueExpression(): IdentifierExpression
+    public static function conditionalRevenueExpression(string $amountColumn = 'revenue_minor'): IdentifierExpression
     {
         $tables = config('signals.database.tables', []);
         $prefix = config('signals.database.table_prefix', 'signal_');
@@ -91,7 +91,7 @@ final class SignalReportRevenue
 
         return new IdentifierExpression(
             "SUM(CASE WHEN UPPER(%s) = COALESCE((SELECT UPPER(%s) FROM %s WHERE %s = %s), '') THEN %s ELSE 0 END)",
-            [$events . '.currency', $properties . '.currency', $properties, $properties . '.id', $events . '.tracked_property_id', $events . '.revenue_minor'],
+            [$events . '.currency', $properties . '.currency', $properties, $properties . '.id', $events . '.tracked_property_id', $events . '.' . $amountColumn],
             [2],
         );
     }

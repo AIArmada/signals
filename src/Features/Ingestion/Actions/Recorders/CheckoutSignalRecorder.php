@@ -18,7 +18,7 @@ final class CheckoutSignalRecorder
             eventName: (string) config('signals.integrations.checkout.started_event_name', 'checkout.started'),
             eventKey: 'checkout.started',
             transition: 'started',
-            occurredAttributes: ['created_at', 'updated_at'],
+            occurredAttribute: 'created_at',
             properties: [
                 'payment_gateway' => $this->support->stringValue($this->support->modelAttribute($session, 'selected_payment_gateway')),
                 'shipping_method' => $this->support->stringValue($this->support->modelAttribute($session, 'selected_shipping_method')),
@@ -33,7 +33,7 @@ final class CheckoutSignalRecorder
             eventName: (string) config('signals.integrations.checkout.event_name', 'checkout.completed'),
             eventKey: 'checkout.completed',
             transition: 'completed',
-            occurredAttributes: ['completed_at', 'updated_at'],
+            occurredAttribute: 'completed_at',
             properties: [
                 'payment_gateway' => $this->support->stringValue($this->support->modelAttribute($session, 'selected_payment_gateway')),
             ],
@@ -41,16 +41,15 @@ final class CheckoutSignalRecorder
     }
 
     /**
-     * @param  list<string>  $occurredAttributes
      * @param  array<string, mixed>  $properties
      */
-    private function record(Model $session, string $eventName, string $eventKey, string $transition, array $occurredAttributes, array $properties): ?SignalEvent
+    private function record(Model $session, string $eventName, string $eventKey, string $transition, string $occurredAttribute, array $properties): ?SignalEvent
     {
         if (! $this->support->isEventRecordingEnabled($eventKey)) {
             return null;
         }
 
-        $trackedProperty = $this->support->resolveTrackedPropertyForModel($session);
+        $trackedProperty = $this->support->resolveTrackedPropertyForModel($session, 'checkout');
 
         if ($trackedProperty === null) {
             return null;
@@ -72,7 +71,7 @@ final class CheckoutSignalRecorder
             'event_category' => (string) config('signals.integrations.checkout.event_category', 'checkout'),
             'external_id' => $this->support->stringValue($this->support->modelAttribute($session, 'customer_id')),
             'anonymous_id' => $anonymousId,
-            'occurred_at' => $this->support->requiredModelTimestamp($session, $occurredAttributes),
+            'occurred_at' => $this->support->requiredModelTimestamp($session, [$occurredAttribute]),
             'idempotency_key' => 'checkout:' . $sessionKey . ':' . $transition,
             'source_event_id' => $sessionKey,
             'revenue_minor' => 0,

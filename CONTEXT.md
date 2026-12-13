@@ -41,10 +41,11 @@ keywords:
 - Owner/security: Owner-scoped + CrossTenantQuery.
 
 ## Key surfaces
-- Models: `SavedSignalReport`, `SignalAlertDelivery`, `SignalAlertLog`, `SignalAlertRule`, `SignalDailyMetric`, `SignalEvent`, `SignalGoal`, `SignalIdentity`, `SignalInteractionRule`, `SignalSegment`, `SignalSession`, `TrackedProperty`
+- Models: `SavedSignalReport`, `SignalAlertDelivery`, `SignalAlertLog`, `SignalAlertRule`, `SignalConsent`, `SignalDailyActor`, `SignalDailyMetric`, `SignalDashboard`, `SignalEvent`, `SignalGoal`, `SignalHourlyActor`, `SignalHourlyMetric`, `SignalIdentity`, `SignalInbox`, `SignalInteractionRule`, `SignalProjectionWork`, `SignalReportExport`, `SignalReportSchedule`, `SignalSegment`, `SignalSession`, `TrackedProperty`
 - Feature boundaries: `Features/Ingestion`, `Features/Reporting`, `Features/Alerts`, `Features/Browser`. Use each feature's `Api` for cross-feature calls; mutations belong in `Actions`.
-- Config `signals.php`: `database`, `table_prefix`, `tables`, `tracked_properties`, `identities`, `sessions`, `events`, `interaction_rules`, `daily_metrics`
+- Config `signals.php`: `database` (table names), `defaults`, `cookie`, `owner`, `features`, `retention`, `recording`, `reporting`, `ingestion`, `integrations`, `http`.
+- Browser/native SDK: `resources/js`; shared consent, batching, retry and mobile adapters. Durable inbox and projection workers: Ingestion and Reporting console entry points. Subject lifecycle and trusted identity linking: Ingestion. Generic queries, schedules, exports and dashboards: Reporting and Ingestion APIs.
 
 ## Docs map
 - Start: `01-overview` → `03-configuration` → `04-usage` → `99-troubleshooting`
-- Deep dives: `05-reporting-and-alerts.md`
+- Deep dives: `05-reporting-and-alerts.md`, `06-scalable-ingestion.md`, `07-event-explorer.md`

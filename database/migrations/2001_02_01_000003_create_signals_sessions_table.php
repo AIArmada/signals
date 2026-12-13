@@ -13,12 +13,14 @@ return new class extends Migration
         Schema::create(config('signals.database.tables.sessions', 'signal_sessions'), function (Blueprint $table): void {
             $table->uuid('id')->primary();
             $table->foreignUuid('tracked_property_id');
+            $table->uuid('consent_id')->nullable()->index();
             $table->foreignUuid('signal_identity_id')->nullable();
             $table->string('session_identifier')->nullable();
             $table->nullableUuidMorphs('owner');
             $table->timestampTz('started_at');
             $table->timestampTz('ended_at')->nullable();
             $table->unsignedBigInteger('duration_milliseconds')->default(0);
+            $table->unsignedBigInteger('active_duration_milliseconds')->default(0);
             $table->string('entry_path')->nullable();
             $table->string('exit_path')->nullable();
             $table->string('country_code', 2)->nullable();
@@ -36,7 +38,6 @@ return new class extends Migration
             $table->text('resolved_formatted_address')->nullable();
             $table->string('reverse_geocode_provider', 50)->nullable();
             $table->timestampTz('reverse_geocoded_at')->nullable();
-            $table->jsonb('raw_reverse_geocode_payload')->nullable();
             $table->string('device_type')->nullable();
             $table->string('device_brand', 100)->nullable();
             $table->string('device_model', 100)->nullable();
@@ -52,7 +53,6 @@ return new class extends Migration
             $table->string('utm_term')->nullable();
             $table->timestampTz('bounced_at')->nullable();
             $table->timestampTz('identified_as_bot_at')->nullable();
-            $table->text('user_agent')->nullable();
             $table->string('ip_address', 45)->nullable();
             $table->timestampsTz();
 

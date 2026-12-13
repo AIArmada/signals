@@ -9,10 +9,9 @@ use AIArmada\Signals\Features\Browser\Api\TrackerMarkup;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserInteractionRules;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserProperty;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserPropertyResolver;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentRead;
 use AIArmada\Signals\Support\Http\SignalsBrowserContextManager;
 use Illuminate\Contracts\Auth\Authenticatable;
-use Illuminate\Contracts\Auth\MustVerifyEmail;
-use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\Request;
 use Throwable;
 
@@ -23,6 +22,7 @@ final class SignalsTrackerRenderer implements TrackerMarkup
         private readonly BrowserPropertyResolver $trackedPropertyResolver,
         private readonly BrowserInteractionRules $browserInteractionRules,
         private readonly BrowserPageProperties $browserPageProperties,
+        private readonly ConsentRead $consent,
     ) {}
 
     /**
@@ -36,7 +36,7 @@ final class SignalsTrackerRenderer implements TrackerMarkup
 
         $request = $this->request();
 
-        if (! $request instanceof Request) {
+        if (! $request instanceof Request || $request->routeIs('signals.consent.*')) {
             return '';
         }
 
@@ -50,31 +50,43 @@ final class SignalsTrackerRenderer implements TrackerMarkup
             return '';
         }
 
+        $revision = $this->consent->revision($trackedProperty->id);
+
+        if ($revision === null) {
+            return '';
+        }
+
         $context = $this->browserContextManager->current($request)
             ?? $this->browserContextManager->resolveOrCreate($request);
 
         $pageProperties = $this->pageProperties($overrides);
         $interactionRules = $this->browserInteractionRules->forProperty($trackedProperty->id);
+        $release = config('signals.integrations.browser.performance.release');
         $attributes = [
             'defer' => true,
             'src' => $this->signalUrl((string) config('signals.http.tracker_script', 'tracker.js')),
             'data-signals-tracker' => '1',
             'data-write-key' => $trackedProperty->writeKey,
-            'data-endpoint' => $this->signalUrl('collect/pageview'),
-            'data-event-endpoint' => $this->signalUrl('collect/browser-event'),
+            'data-consent-revision' => $revision,
+            'data-batch-endpoint' => $this->signalUrl('collect/browser-batch'),
+            'data-enable-engagement' => config('signals.integrations.browser.engagement.enabled', true) ? 'true' : 'false',
+            'data-enable-heatmaps' => config('signals.integrations.browser.heatmaps.enabled', false) && $this->consent->allows($trackedProperty->id, 'experience_recording') ? 'true' : 'false',
+            'data-enable-performance' => config('signals.integrations.browser.performance.enabled', false) ? 'true' : 'false',
+            'data-performance-release' => is_string($release) && preg_match('/\A[A-Za-z0-9._-]{1,64}\z/', $release) === 1 ? $release : null,
             'data-identify-endpoint' => $this->signalUrl('collect/identify'),
             'data-geo-endpoint' => $this->signalUrl('collect/geo'),
             'data-anonymous-id' => $context->visitorId,
             'data-session-id' => $context->sessionId,
             'data-session-started-at' => $context->sessionStartedAt,
-            'data-enable-geolocation' => $this->boolOverride(
-                $overrides,
-                'enableGeolocation',
-                (bool) config('signals.integrations.browser.geolocation.enabled', true)
-                    && (bool) config('signals.features.geolocation.enabled', true),
-            ) ? 'true' : 'false',
-            'data-external-id' => $this->externalId($overrides),
-            'data-email' => $this->email($overrides),
+            'data-enable-marketing' => $this->consent->allows($trackedProperty->id, 'marketing') ? 'true' : 'false',
+            'data-enable-geolocation' => $this->consent->allows($trackedProperty->id, 'precise_location')
+                && (bool) config('signals.features.geolocation.enabled', false)
+                && $this->boolOverride(
+                    $overrides,
+                    'enableGeolocation',
+                    (bool) config('signals.integrations.browser.geolocation.enabled', false),
+                ) ? 'true' : 'false',
+            'data-external-id' => $this->consent->allows($trackedProperty->id, 'identity_linkage') ? $this->externalId($overrides) : null,
             'data-page-properties' => $pageProperties === [] ? null : $this->jsonEncode($pageProperties),
             'data-interaction-rules' => $interactionRules === [] ? null : $this->jsonEncode($interactionRules),
             'data-inline-tracking' => $this->boolOverride(
@@ -123,14 +135,14 @@ final class SignalsTrackerRenderer implements TrackerMarkup
      */
     private function externalId(array $overrides): ?string
     {
+        if (! (bool) config('signals.integrations.browser.identify.enabled', false)) {
+            return null;
+        }
+
         $override = $this->normalizeString($overrides['externalId'] ?? null);
 
         if ($override !== null) {
             return $override;
-        }
-
-        if (! (bool) config('signals.integrations.browser.identify.enabled', true)) {
-            return null;
         }
 
         if (! (bool) config('signals.features.auth_tracking.enabled', false)) {
@@ -146,42 +158,6 @@ final class SignalsTrackerRenderer implements TrackerMarkup
         $identifier = $user->getAuthIdentifier();
 
         return is_scalar($identifier) ? (string) $identifier : null;
-    }
-
-    /**
-     * @param  array<string, mixed>  $overrides
-     */
-    private function email(array $overrides): ?string
-    {
-        $override = $this->normalizeString($overrides['email'] ?? null);
-
-        if ($override !== null) {
-            return $override;
-        }
-
-        if (! (bool) config('signals.integrations.browser.identify.enabled', true)) {
-            return null;
-        }
-
-        if (! (bool) config('signals.features.auth_tracking.enabled', false)) {
-            return null;
-        }
-
-        $user = $this->authenticatedUser();
-
-        if (! $user instanceof Authenticatable) {
-            return null;
-        }
-
-        if ($user instanceof MustVerifyEmail) {
-            return $this->normalizeString($user->getEmailForVerification());
-        }
-
-        if ($user instanceof Model) {
-            return $this->normalizeString($user->getAttribute('email'));
-        }
-
-        return null;
     }
 
     /**

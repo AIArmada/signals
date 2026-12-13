@@ -19,6 +19,9 @@ return new class extends Migration
             $table->text('description')->nullable();
             $table->string('match_type')->default('all');
             $table->jsonb('conditions')->nullable();
+            $table->string('membership_type')->default('event');
+            $table->unsignedSmallInteger('lookback_days')->default(30);
+            $table->unsignedInteger('minimum_events')->default(1);
             $table->boolean('is_active')->default(true);
             $table->timestampsTz();
 

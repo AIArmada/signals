@@ -7,7 +7,9 @@
         "table:signal_sessions",
         "table:signal_tracked_properties",
         "table:signal_interaction_rules",
-        "store:signals:trusted:signature"
+        "store:signals:trusted:signature",
+        "table:signal_consents",
+        "table:signal_inbox"
     ],
     "exports": [
         "FeatureServiceProvider.php",
@@ -15,6 +17,10 @@
         "Models/SignalIdentity.php",
         "Models/SignalSession.php",
         "Models/TrackedProperty.php",
-        "Models/SignalInteractionRule.php"
+        "Models/SignalInteractionRule.php",
+        "EntryPoints/Console/DiscoverSignalCatalogCommand.php",
+        "EntryPoints/Console/ProcessSignalInboxCommand.php",
+        "EntryPoints/Console/PruneSignalsCommand.php",
+        "EntryPoints/Console/SignalsHealthCommand.php"
     ]
 }

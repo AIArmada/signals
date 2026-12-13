@@ -16,7 +16,7 @@ final class SignalCondition
     /** @var list<string> */
     public const SUPPORTED_DIRECT_FIELDS = [
         'path', 'url', 'source', 'medium', 'campaign', 'referrer', 'currency',
-        'event_name', 'event_category', 'revenue_minor',
+        'event_name', 'event_category', 'revenue_minor', 'refunded_minor', 'active_duration_milliseconds',
     ];
 
     /** @var list<string> */
@@ -26,7 +26,7 @@ final class SignalCondition
     ];
 
     /** @var list<string> */
-    private const NUMERIC_DIRECT_FIELDS = ['revenue_minor'];
+    private const NUMERIC_DIRECT_FIELDS = ['revenue_minor', 'refunded_minor', 'active_duration_milliseconds'];
 
     /** @var list<string> */
     private const NUMERIC_OPERATORS = [
@@ -53,6 +53,27 @@ final class SignalCondition
         return in_array($field, self::NUMERIC_DIRECT_FIELDS, true) || self::isPropertyField($field);
     }
 
+    public static function numericComparisonValueIsValid(string $field, string $value): bool
+    {
+        $value = mb_trim($value);
+
+        if (in_array($field, self::NUMERIC_DIRECT_FIELDS, true)) {
+            return filter_var($value, FILTER_VALIDATE_INT) !== false;
+        }
+
+        if (! self::isPropertyField($field) || mb_strlen($value, '8bit') > 1024 || ! is_numeric($value) || ! is_finite((float) $value)) {
+            return false;
+        }
+
+        if (preg_match('/[eE]([+-]?\d+)\z/', $value, $matches) === 1) {
+            $exponent = (int) $matches[1];
+
+            return $exponent >= -324 && $exponent <= 324;
+        }
+
+        return true;
+    }
+
     public static function isPropertyField(string $field): bool
     {
         return self::propertySegments($field) !== null;
@@ -67,11 +88,7 @@ final class SignalCondition
             return null;
         }
 
-        $segments = array_values(array_filter(explode('.', mb_substr($field, mb_strlen('properties.')))));
-
-        if ($segments === []) {
-            return null;
-        }
+        $segments = explode('.', mb_substr($field, mb_strlen('properties.')));
 
         foreach ($segments as $segment) {
             if (! preg_match('/^[A-Za-z0-9_-]+$/', $segment)) {
@@ -168,11 +185,33 @@ final class SignalCondition
             return false;
         }
 
-        if (self::operatorRequiresNumericComparison($operator) && ! self::fieldSupportsNumericComparison($field)) {
+        if (self::operatorRequiresNumericComparison($operator) && ! self::numericComparisonValueIsValid($field, $value)) {
             return false;
         }
 
         $actualValue = self::resolveFieldValue($event, $field);
+
+        if (in_array($field, self::NUMERIC_DIRECT_FIELDS, true)) {
+            if (! self::validIntegerCondition($operator, $value) || ! is_int($actualValue)) {
+                return false;
+            }
+
+            if ($operator === 'in') {
+                return in_array($actualValue, array_map('intval', self::inValues($value)), true);
+            }
+
+            $expected = (int) $value;
+
+            return match ($operator) {
+                'equals' => $actualValue === $expected,
+                'not_equals' => $actualValue !== $expected,
+                'greater_than' => $actualValue > $expected,
+                'greater_than_or_equal' => $actualValue >= $expected,
+                'less_than' => $actualValue < $expected,
+                'less_than_or_equal' => $actualValue <= $expected,
+                default => false,
+            };
+        }
 
         if ($operator === 'in') {
             $values = self::inValues($value);
@@ -181,14 +220,14 @@ final class SignalCondition
         }
 
         if (self::operatorRequiresNumericComparison($operator)) {
-            if (! is_numeric($value) || ! is_numeric($actualValue)) {
+            if (! is_numeric($actualValue)) {
                 return false;
             }
 
             if (self::isPropertyField($field)) {
                 $segments = self::propertySegments($field);
 
-                if ($segments === null || data_get($event['property_types'] ?? null, implode('.', $segments)) !== 'number') {
+                if ($segments === null || (! is_int($actualValue) && ! is_float($actualValue)) || data_get($event['property_types'] ?? null, implode('.', $segments)) !== 'number') {
                     return false;
                 }
             }
@@ -210,9 +249,9 @@ final class SignalCondition
         return match ($operator) {
             'equals' => $actualText === $value,
             'not_equals' => $actualText !== null && $actualText !== $value,
-            'contains' => $actualText !== null && str_contains($actualText, $value),
-            'starts_with' => $actualText !== null && str_starts_with($actualText, $value),
-            'ends_with' => $actualText !== null && str_ends_with($actualText, $value),
+            'contains' => $actualText !== null && str_contains(mb_strtolower($actualText), mb_strtolower($value)),
+            'starts_with' => $actualText !== null && str_starts_with(mb_strtolower($actualText), mb_strtolower($value)),
+            'ends_with' => $actualText !== null && str_ends_with(mb_strtolower($actualText), mb_strtolower($value)),
             default => false,
         };
     }
@@ -261,7 +300,11 @@ final class SignalCondition
             return false;
         }
 
-        if (self::operatorRequiresNumericComparison($operator) && ! self::fieldSupportsNumericComparison($field)) {
+        if (self::operatorRequiresNumericComparison($operator) && ! self::numericComparisonValueIsValid($field, $value)) {
+            return false;
+        }
+
+        if (in_array($field, self::NUMERIC_DIRECT_FIELDS, true) && ! self::validIntegerCondition($operator, $value)) {
             return false;
         }
 
@@ -327,12 +370,6 @@ final class SignalCondition
      */
     private static function applyNumericProperty(Builder $query, array $propertySegments, string $sqlOperator, string $value): void
     {
-        if (! is_numeric($value)) {
-            self::failClosed($query);
-
-            return;
-        }
-
         [$typeExpression, $typeBindings] = self::jsonTextExpression('property_types', $propertySegments);
         $postgresPath = '{' . implode(',', $propertySegments) . '}';
         $jsonExpression = 'properties #> CAST(? AS text[])';
@@ -375,6 +412,27 @@ final class SignalCondition
     private static function failClosed(Builder $query): Builder
     {
         return $query->whereRaw('1 = 0');
+    }
+
+    private static function validIntegerCondition(string $operator, string $value): bool
+    {
+        if (in_array($operator, ['contains', 'starts_with', 'ends_with'], true)) {
+            return false;
+        }
+
+        $values = $operator === 'in' ? self::inValues($value) : [$value];
+
+        if ($values === []) {
+            return false;
+        }
+
+        foreach ($values as $item) {
+            if (filter_var($item, FILTER_VALIDATE_INT) === false) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /** @return list<string> */

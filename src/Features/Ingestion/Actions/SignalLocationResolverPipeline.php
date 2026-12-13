@@ -8,7 +8,10 @@ use AIArmada\Signals\Contracts\ReverseGeocoderContract;
 use AIArmada\Signals\Contracts\SignalLocationResolverContract;
 use AIArmada\Signals\Data\GeocodingResult;
 use AIArmada\Signals\Data\SessionLocation;
+use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
+use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use Carbon\CarbonImmutable;
 
 final class SignalLocationResolverPipeline
@@ -39,31 +42,43 @@ final class SignalLocationResolverPipeline
      */
     public function run(SignalSession $session): void
     {
-        if ($session->latitude === null || $session->longitude === null) {
+        if (! config('signals.features.geolocation.enabled', false)
+            || ! config('signals.features.geolocation.reverse_geocode.enabled', false)
+            || $session->consent_id === null) {
             return;
         }
 
-        if ($session->reverse_geocoded_at !== null) {
-            return;
-        }
+        $consentId = $session->consent_id;
 
-        $geocoderResult = $this->runGeocoders((float) $session->latitude, (float) $session->longitude);
+        $session->getConnection()->transaction(function () use ($session, $consentId): void {
+            $property = TrackedProperty::query()->forOwner()->find($session->tracked_property_id);
 
-        if ($geocoderResult === null) {
-            return;
-        }
-
-        [$result, $providerName] = $geocoderResult;
-
-        $storeRawPayload = (bool) config('signals.features.geolocation.reverse_geocode.store_raw_payload', false);
-
-        $session->getConnection()->transaction(function () use ($session, $result, $providerName, $storeRawPayload): void {
-            $locked = SignalSession::query()->whereKey($session->getKey())->lockForUpdate()->first();
-
-            if ($locked === null || $locked->reverse_geocoded_at !== null
-                || $locked->latitude !== $session->latitude || $locked->longitude !== $session->longitude) {
+            if ($property === null) {
                 return;
             }
+
+            try {
+                $grant = app(ReadSignalConsent::class)->lockById($property, $consentId, 'precise_location');
+            } catch (SignalConsentDenied) {
+                return;
+            }
+
+            $locked = SignalSession::query()->forOwner()->whereKey($session->getKey())->lockForUpdate()->first();
+
+            if ($locked === null || $locked->reverse_geocoded_at !== null
+                || $locked->latitude === null || $locked->longitude === null
+                || $locked->geolocation_captured_at === null
+                || $locked->geolocation_captured_at->lessThan($grant->decided_at)) {
+                return;
+            }
+
+            $geocoderResult = $this->runGeocoders((float) $locked->latitude, (float) $locked->longitude);
+
+            if ($geocoderResult === null) {
+                return;
+            }
+
+            [$result, $providerName] = $geocoderResult;
 
             $locked->update([
                 'resolved_country_code' => $result->countryCode,
@@ -72,7 +87,6 @@ final class SignalLocationResolverPipeline
                 'resolved_city' => $result->city,
                 'resolved_postcode' => $result->postcode,
                 'resolved_formatted_address' => $result->formattedAddress,
-                'raw_reverse_geocode_payload' => $storeRawPayload ? $result->rawPayload : null,
                 'reverse_geocode_provider' => $providerName,
                 'reverse_geocoded_at' => CarbonImmutable::now(),
             ]);

@@ -7,6 +7,7 @@ namespace AIArmada\Signals\Features\Ingestion\Extensions;
 use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Features\Ingestion\Api\JourneyReportRead;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
@@ -78,7 +79,7 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
 
     public function getBreakdownLabel(?string $savedReportId = null): string
     {
-        $savedReport = $this->configuration->savedReport('journeys', $savedReportId);
+        $savedReport = $this->configuration->savedReport('journey', $savedReportId);
         $dimension = SavedSignalReportDefinition::journeyBreakdownDimension($savedReport?->settings);
 
         return SavedSignalReportDefinition::journeyBreakdownDimensionOptions()[$dimension] ?? 'Path Pair';
@@ -95,12 +96,8 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
                 fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
             )
             ->when(
-                filled($from),
-                fn (Builder $query): Builder => $query->whereDate('started_at', '>=', (string) $from)
-            )
-            ->when(
-                filled($until),
-                fn (Builder $query): Builder => $query->whereDate('started_at', '<=', (string) $until)
+                filled($from) || filled($until),
+                fn (Builder $query): Builder => ReportDateRange::apply($query, 'started_at', $from, $until)
             );
     }
 
@@ -109,7 +106,7 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
      */
     private function resolveReportContext(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId, ?string $savedReportId): array
     {
-        $savedReport = $this->configuration->savedReport('journeys', $savedReportId);
+        $savedReport = $this->configuration->savedReport('journey', $savedReportId);
         $filters = $savedReport->filters ?? [];
         $settings = $savedReport->settings ?? [];
 

@@ -13,6 +13,7 @@ Signals configuration lives in `config/signals.php`.
     'table_prefix' => 'signal_',
     'tables' => [
         'tracked_properties' => 'signal_tracked_properties',
+        'consents'           => 'signal_consents',
         'identities'         => 'signal_identities',
         'sessions'           => 'signal_sessions',
         'events'             => 'signal_events',
@@ -127,32 +128,30 @@ Telemetry integrity always applies: referenced properties, sessions, and identit
 ],
 ```
 
-The four public collect routes (`identify`, `browser-event`, `pageview`, and `geo`) use the named `signals-collect` throttle. It applies an IP limit and a write-key limit before the controller runs. The request validator adds payload caps, the browser event allowlist, forbidden financial-field checks, and a second IP/property limiter before persistence. Revenue and transaction identifiers belong on the signed trusted-outcome route.
+The five public collect routes (`identify`, `browser-batch`, `browser-event`, `pageview`, and `geo`) use the named `signals-collect` throttle. It applies an IP limit and a write-key limit before the controller runs. The request validator adds payload caps, the browser event allowlist, forbidden financial-field checks, and a second IP/property limiter before persistence. Revenue and transaction identifiers belong on the signed trusted-outcome route.
 
-`rate_limit_per_minute` controls the shared IP limit. `property_rate_limit_per_minute` limits traffic for one tracked property even when requests come from different IP addresses. The tracker script and signed `server-outcome` route are not in the public collect throttle; the latter has its own signature, replay, payload, and trusted-ingestion limits.
+`rate_limit_per_minute` controls the shared IP limit. `property_rate_limit_per_minute` limits traffic for one tracked property even when requests come from different IP addresses. The tracker script and signed `server-outcome` / `server-batch` routes are not in the public collect throttle. Both trusted routes enforce signature, replay, payload and trusted-ingestion limits; batch collection also enforces per-event and envelope limits.
 
 Browser payloads remain lenient at the parsing boundary because they are untrusted and may be sent by older clients. Trusted server-side commerce recorders use strict required-field extraction and throw when a required upstream field is absent, preventing silent zero-value metrics after an upstream contract changes.
 
-The `write_key` must travel in the JSON request body. Keys sent through the query string are rejected on every collect route so credentials never land in access logs.
+The `write_key` must travel in the JSON request body. Keys sent through the query string are rejected on every collect route. Trusted routes reject all query parameters: signature authentication covers the exact JSON body, not URL input. Clients must never put credentials in URLs, including rejected requests that a host may log.
 
 ## Reporting
 
-Funnel and retention reports bound their scan window and row counts:
+Funnel and retention reports use a default date window:
 
 ```php
 'reporting' => [
     'funnel' => [
         'default_window_days' => 90,
-        'max_events' => 25000,
     ],
     'retention' => [
         'default_window_days' => 90,
-        'max_identities' => 25000,
     ],
 ],
 ```
 
-When no explicit date range is passed, reports default to the trailing `default_window_days`. `max_events` / `max_identities` cap how many rows a single report scans; explicit date ranges are still honored, but the cap always applies.
+When no explicit date range is passed, reports default to the trailing `default_window_days`. Reports calculate over the complete matching dataset using PostgreSQL aggregation.
 
 ## Features
 
@@ -166,7 +165,6 @@ with one of them would drop the sibling keys.
 // inside features
 'ua_parsing' => [
     'enabled'   => true,
-    'store_raw' => true, // store raw User-Agent string on signal_sessions
 ],
 ```
 
@@ -176,7 +174,6 @@ with one of them would drop the sibling keys.
 // inside features
 'ip_tracking' => [
     'enabled'   => true,
-    'anonymize' => false, // true = zero-out last octet (IPv4) / last 80 bits (IPv6)
 ],
 ```
 
@@ -189,23 +186,22 @@ with one of them would drop the sibling keys.
 ],
 ```
 
-When enabled, the currently authenticated Laravel user is automatically linked during identity capture. Auth linkage is never accepted from the payload itself.
+When enabled and identity_linkage consent is active, the currently authenticated Laravel user is linked during identity capture. Auth linkage is never accepted from the payload itself.
 
 ### Geolocation
 
 ```php
 // inside features
 'geolocation' => [
-    'enabled' => true, // allow browser coordinate capture via /collect/geo
+    'enabled' => false, // opt-in, also requires precise_location consent
     'reverse_geocode' => [
         'enabled'           => false, // opt-in: resolve coordinates to address fields
         'async'             => true,  // dispatch ReverseGeocodeSessionJob instead of inline
-        'store_raw_payload' => false, // persist raw provider response on the session
     ],
 ],
 ```
 
-Geolocation capture is available but reverse geocoding is opt-in. When `async` is true, a queued job (`ReverseGeocodeSessionJob`) handles the resolution so the ingest request is not blocked.
+Geolocation and reverse geocoding are independently opt-in and require active precise_location consent. Raw user agents, unmasked IPs and raw geocoder responses are never persisted. When `async` is true, a queued job (`ReverseGeocodeSessionJob`) handles the resolution so the ingest request is not blocked.
 
 ### Monetary
 
@@ -234,7 +230,6 @@ Geolocation capture is available but reverse geocoding is opt-in. When `async` i
         'module_type',
         'order_id', 'order_number', 'order_reference',
         'payment_gateway', 'quantity', 'referrer_url',
-        'refund_reason',
         'shipping_method', 'source_event_id', 'status',
         'subtotal_minor', 'subject_key', 'subject_instance',
         'title', 'total_minor', 'total_quantity', 'transaction_id',
@@ -249,7 +244,7 @@ Raw PII such as email, phone, names, and full metadata is excluded by default. O
 
 The default allowlist now includes Growth attribution keys such as `experiment_id`, `variant_id`, `assignment_id`, and `experiment_contexts`.
 
-Property filtering is recursive. The blocklist is applied to every nested map and to maps inside lists, so an allowlisted container cannot smuggle a blocked key such as `email`, `phone`, or `metadata`. The allowlist gates top-level keys only; it does not exempt descendants from the blocklist. Traversal is bounded fail-closed at 10 levels and 1000 nodes, and anything past those bounds is dropped instead of persisted. Identity traits use the same filter. Trusted ingestion is unfiltered by design, so server-side callers must not place raw PII in trusted payloads.
+Property filtering is recursive. The blocklist is applied to every nested map and to maps inside lists, so an allowlisted container cannot smuggle a blocked key such as `email`, `phone`, or `metadata`. The allowlist gates top-level keys only; it does not exempt descendants from the blocklist. Traversal is bounded fail-closed at 10 levels and 1000 nodes, and anything past those bounds is dropped instead of persisted. Identity traits use the same filter. Trusted ingestion bypasses the top-level allowlist, not recursive sensitivity filtering, size bounds, or URL minimization. Producers must still send only explicitly approved, non-sensitive properties.
 
 ### Alerts
 
@@ -403,7 +398,6 @@ Browser integration controls:
     'event_name'       => 'order.paid',
     'event_category'   => 'conversion',
     'refund_event_name' => 'order.refunded',
-    'refund_event_category' => 'conversion',
 ],
 ```
 
@@ -446,7 +440,7 @@ Browser integration controls:
 
 The three lifecycle listeners are opt-in because they are affiliate recruitment, program adoption, and risk metrics rather than visitor behavior, and they increase generic event counts. `affiliate.created` fires once per affiliate id at the affiliate `created_at` time, `affiliate.program.joined` fires once per successful membership id at the membership `approved_at` time (repeat approvals of the same membership deduplicate; leaving and rejoining mints a new membership id and a new event), and `affiliate.fraud.detected` fires once per fraud signal id at the signal `detected_at` time. All three record `revenue_minor: 0` with the tracked property currency, carry no visitor identity, session, or acquisition fields, and resolve the tracked property from the persisted affiliate row, never from the supplied event payload (program memberships and fraud signals carry derived affiliate ownership). Exact property envelopes: created carries `affiliate_id`, `affiliate_code`, `registration_approval_mode`; program joined carries `membership_id`, `affiliate_id`, `affiliate_code`, `program_id`, and `tier_id` when the membership has one; fraud detected carries `fraud_signal_id`, `affiliate_id`, `rule_code`, `severity`, `risk_points`, and `conversion_id` / `touchpoint_id` when the signal references them. Fraud output is a sanitized whitelist — rule facts only, no description, evidence, or reviewer details — and a detection is recorded as detected, never as confirmed fraud. Supplied affiliate and program ownership plus supplied membership and fraud references (affiliate, program, tier, conversion, touchpoint) that disagree with the canonical rows are rejected instead of recorded.
 
-Browser property resolution selects the configured `tracked_property.id` (when supplied), otherwise the configured `tracked_property.slug`, within the exact owner or explicit global context. If the configured slug is absent and the browser integration and `auto_create` are enabled, the resolver provisions that property even without an HTTP request. It does not substitute an unrelated property or reactivate a disabled one. An explicit ID must refer to an active property of the configured type in the same owner scope. Cart and Filament cart integrations can auto-create deterministic tracked properties per owner / global context when no active property exists.
+Browser property resolution selects the configured `tracked_property.id` (when supplied), otherwise the configured `tracked_property.slug`, within the exact owner or explicit global context. If the configured slug is absent and the browser integration and `auto_create` are enabled, the resolver provisions that property even without an HTTP request. It does not substitute an unrelated property or reactivate a disabled one. An explicit non-null ID must be a valid UUID referring to an active property of the configured type in the same owner scope. Invalid, empty, missing-record, or foreign-owner IDs never fall back to a slug, another property, or automatic creation. Omit the ID or set it to null to use the configured slug or the integration's normal property selection. Cart and Filament cart integrations can auto-create deterministic tracked properties per owner / global context when no active property exists.
 
 ## HTTP
 
@@ -459,3 +453,17 @@ Browser property resolution selects the configured `tracked_property.id` (when s
 ```
 
 `prefix` is the base path for all ingestion and tracker endpoints. `tracker_script` is the filename served at `{prefix}/{tracker_script}`. Override `middleware` to add rate limiting or custom guards.
+
+## Retention
+
+`signals.retention.days` defaults to events 90, identities and sessions 180, precise geo 30, daily rollups 365, and alert logs and deliveries 90 days. Session replay storage is excluded and has no retention setting. Override an owner with `signals.retention.owners['<morph-type>:<id>']` and a property with its `settings.retention` map. Property values override owner values, which override the defaults. Values must be integer days in 1–3650.
+
+Schedule `signals:prune --batch=500` in the host's Laravel scheduler, for example `Schedule::command('signals:prune --batch=500')->hourly()->withoutOverlapping();`. The command iterates owner contexts and property batches. Each pass limits each deletion category per property to 1–1000 rows, and later passes continue the work. Raw events are deleted before orphan sessions and identities; precise location fields are cleared separately. Terminal alert deliveries are pruned before unreferenced logs. Active delivery work is preserved. Aggregate metrics have a separate retention window. No historical backfill is performed.
+
+### Marketing consent narrowing
+
+The ingestion pipeline records the names of marketing-classified custom properties that survived collection (not their values in a separate record). Deferred receipts retain those names across catalog changes; clients cannot supply the internal classification. When marketing consent is removed, the subject's retained events are scrubbed in bounded ID batches inside the property consent transaction. The scrub combines the recorded classification with the current catalog and recursive attribution-key removal, preserves unrelated analytics properties, and regenerates property types. Other subjects and properties are not modified. Previously generated property exports are invalidated by the existing consent lifecycle.
+
+## Deployment and authorization
+
+Rebuild Laravel's configuration and route caches when changing browser consent configuration: the collect-route cookie middleware is selected at route registration. Hosts must explicitly grant the documented `signal-report.view`, `signal-report.export`, `signal-report.schedule` and delivery-channel abilities; installation alone does not authorize access. Reporting operations require an explicit `OwnerContext::withOwner(null, ...)` when no owner is resolved, including installations that disable owner scoping. This fail-closed reporting requirement prevents treating a missing owner as implicit authorization; browser consent follows its separate property-bound contract.

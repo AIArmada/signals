@@ -213,6 +213,7 @@ final class RecordCommerceSignal
                 'event' => $value,
                 'object' => is_object($value) ? $value : null,
                 'model' => $value instanceof Model ? $value : null,
+                'owned_model' => $this->resolveOwnedModel($event, $value),
                 'scalar' => $value === null || is_scalar($value) ? ($value === null ? null : (string) $value) : null,
                 'required_scalar' => is_scalar($value) ? (string) $value : null,
                 'numeric_int' => is_numeric($value) ? (int) $value : 0,
@@ -242,6 +243,30 @@ final class RecordCommerceSignal
         }
 
         return $arguments;
+    }
+
+    private function resolveOwnedModel(object $event, mixed $value): Model
+    {
+        if (! $value instanceof Model) {
+            throw new InvalidArgumentException('Trusted financial signal requires an order model.');
+        }
+
+        if ($value->getConnection() !== DB::connection()) {
+            throw new InvalidArgumentException('Transactional financial signals require the same database connection as the source order.');
+        }
+
+        $attributes = $value->getAttributes();
+        $eventAttributes = get_object_vars($event);
+
+        foreach (['owner_type', 'owner_id'] as $attribute) {
+            if (! array_key_exists($attribute, $attributes)
+                || ! array_key_exists($attribute, $eventAttributes)
+                || $attributes[$attribute] !== $eventAttributes[$attribute]) {
+                throw new InvalidArgumentException('Trusted financial signal order does not match the captured owner tuple.');
+            }
+        }
+
+        return $value;
     }
 
     /**

@@ -9,6 +9,7 @@ use AIArmada\CommerceSupport\Traits\HasOwnerScopeConfig;
 use AIArmada\Signals\Features\Ingestion\Actions\DetachDeletedTelemetry;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
@@ -18,8 +19,10 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 /**
  * @property string $id
  * @property string $tracked_property_id
+ * @property string|null $consent_id
  * @property string|null $external_id
  * @property string|null $anonymous_id
+ * @property list<string>|null $anonymous_aliases
  * @property string|null $email
  * @property string|null $owner_type
  * @property string|null $owner_id
@@ -45,8 +48,10 @@ final class SignalIdentity extends Model
     /** @var list<string> */
     protected $fillable = [
         'tracked_property_id',
+        'consent_id',
         'external_id',
         'anonymous_id',
+        'anonymous_aliases',
         'email',
         'traits',
         'first_seen_at',
@@ -60,9 +65,26 @@ final class SignalIdentity extends Model
     /** @var array<string, string> */
     protected $casts = [
         'traits' => 'array',
+        'anonymous_aliases' => 'array',
         'first_seen_at' => 'immutable_datetime',
         'last_seen_at' => 'immutable_datetime',
     ];
+
+    /**
+     * @param  Builder<SignalIdentity>  $query
+     * @param  list<string>  $identifiers
+     * @return Builder<SignalIdentity>
+     */
+    public function scopeMatchingAnonymousIds(Builder $query, array $identifiers): Builder
+    {
+        return $query->where(function (Builder $matching) use ($identifiers): void {
+            $matching->whereIn('anonymous_id', $identifiers);
+
+            foreach ($identifiers as $identifier) {
+                $matching->orWhereJsonContains('anonymous_aliases', $identifier);
+            }
+        });
+    }
 
     public function getTable(): string
     {

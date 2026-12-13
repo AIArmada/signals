@@ -14,7 +14,9 @@ use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
 use AIArmada\Signals\Features\Reporting\Models\SignalGoal;
 use AIArmada\Signals\Features\Reporting\Models\SignalSegment;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Str;
 
 final readonly class ReadReportConfiguration implements ReportConfiguration, SegmentOptions
 {
@@ -26,10 +28,14 @@ final readonly class ReadReportConfiguration implements ReportConfiguration, Seg
             return null;
         }
 
-        $report = SavedSignalReport::query()->forOwner()
-            ->where('report_type', $type)->where('is_active', true)->whereKey($id)->first();
+        if (! Str::isUuid($id)) {
+            throw (new ModelNotFoundException)->setModel(SavedSignalReport::class, [$id]);
+        }
 
-        return $report === null ? null : new SavedReportSnapshot(
+        $report = SavedSignalReport::query()->forOwner()
+            ->where('report_type', $type)->where('is_active', true)->whereKey($id)->firstOrFail();
+
+        return new SavedReportSnapshot(
             $report->tracked_property_id,
             $report->signal_segment_id,
             $report->normalizedFilters(),
@@ -50,19 +56,21 @@ final readonly class ReadReportConfiguration implements ReportConfiguration, Seg
 
     public function segment(?string $id): ?SegmentDefinition
     {
-        if ($id === null || $id === '') {
+        if ($id === null || ! Str::isUuid($id)) {
             return null;
         }
 
         $segment = SignalSegment::query()->forOwner()->where('is_active', true)->whereKey($id)->first();
 
-        return $segment === null ? null : new SegmentDefinition($segment->conditions, $segment->match_type);
+        return $segment === null ? null : new SegmentDefinition($segment->conditions, $segment->match_type, $segment->membership_type, $segment->lookback_days, $segment->minimum_events);
     }
 
     public function goals(?string $propertyId): array
     {
         return $this->definitions(SignalGoal::query()->where('is_active', true)
-            ->when(filled($propertyId), fn (Builder $query): Builder => $query->where('tracked_property_id', $propertyId))
+            ->when(filled($propertyId), fn (Builder $query): Builder => $query->where(function (Builder $query) use ($propertyId): void {
+                $query->where('tracked_property_id', $propertyId)->orWhereNull('tracked_property_id');
+            }))
             ->orderBy('name')->get());
     }
 

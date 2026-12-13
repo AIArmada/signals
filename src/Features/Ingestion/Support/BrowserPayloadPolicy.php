@@ -19,6 +19,8 @@ final readonly class BrowserPayloadPolicy
         'ordernumber',
         'orderreference',
         'paymentid',
+        'refundamountminor',
+        'refundedminor',
         'revenue',
         'revenueminor',
         'sourceeventid',

@@ -23,6 +23,7 @@ return new class extends Migration
             $table->string('currency', 3)->default(config('signals.defaults.currency', 'MYR'));
             $table->boolean('is_active')->default(true);
             $table->jsonb('settings')->nullable();
+            $table->timestampTz('raw_pruned_before')->nullable();
             $table->timestampsTz();
 
             $table->unique(['owner_scope', 'slug']);

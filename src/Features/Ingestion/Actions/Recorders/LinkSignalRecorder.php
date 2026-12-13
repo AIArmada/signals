@@ -5,8 +5,9 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Actions\Recorders;
 
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
-use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
 
 final class LinkSignalRecorder
 {
@@ -14,18 +15,37 @@ final class LinkSignalRecorder
 
     public function recordClicked(Model $link, Model $click): ?SignalEvent
     {
-        $trackedProperty = $this->support->resolveTrackedPropertyForOwnerReference(
-            $this->support->stringValue($link->getAttribute('owner_type')),
-            $link->getAttribute('owner_id'),
-            null,
-            'links',
-        );
+        if ($link->getConnection() !== DB::connection() || $click->getConnection() !== DB::connection()) {
+            throw new InvalidArgumentException('Transactional link signals require the same database connection as the source click.');
+        }
+
+        $linkAttributes = $link->getAttributes();
+        $clickAttributes = $click->getAttributes();
+        $linkId = (string) $link->getKey();
+        $clickId = (string) $click->getKey();
+
+        if (! $link->exists || ! $click->exists || $linkId === '' || $clickId === ''
+            || $link->isDirty(['owner_type', 'owner_id'])
+            || $click->isDirty(['link_id', 'owner_type', 'owner_id', 'occurred_at'])
+            || ($clickAttributes['link_id'] ?? null) !== $linkId) {
+            throw new InvalidArgumentException('Trusted link click must reference its persisted source link.');
+        }
+
+        foreach (['owner_type', 'owner_id'] as $attribute) {
+            if (! array_key_exists($attribute, $linkAttributes)
+                || ! array_key_exists($attribute, $clickAttributes)
+                || $linkAttributes[$attribute] !== $clickAttributes[$attribute]) {
+                throw new InvalidArgumentException('Trusted link click does not match the source link owner tuple.');
+            }
+        }
+
+        $occurredAt = $this->support->requiredModelTimestamp($click, ['occurred_at']);
+        $trackedProperty = $this->support->resolveTrackedPropertyForModel($link, 'links');
 
         if ($trackedProperty === null) {
             return null;
         }
 
-        $clickId = (string) $click->getKey();
         $slug = $this->support->stringValue($link->getAttribute('slug'));
         $path = $slug !== null && $slug !== ''
             ? '/' . mb_trim((string) config('links.routing.prefix', 'go'), '/') . '/' . $slug
@@ -34,7 +54,7 @@ final class LinkSignalRecorder
         return $this->support->ingest($trackedProperty, [
             'event_name' => (string) config('signals.integrations.links.clicked_event_name', 'link.clicked'),
             'event_category' => (string) config('signals.integrations.links.event_category', 'engagement'),
-            'occurred_at' => $this->support->timestampValue($click->getAttribute('occurred_at')) ?? CarbonImmutable::now()->toAtomString(),
+            'occurred_at' => $occurredAt,
             'idempotency_key' => 'link-click:' . $clickId,
             'source_event_id' => $clickId,
             'path' => $path,
@@ -48,7 +68,7 @@ final class LinkSignalRecorder
             'revenue_minor' => 0,
             'currency' => $trackedProperty->currency,
             'properties' => array_filter([
-                'link_id' => (string) $link->getKey(),
+                'link_id' => $linkId,
                 'link_slug' => $slug,
                 'link_name' => $this->support->stringValue($link->getAttribute('name')),
                 'destination_host' => $this->destinationHost($link),

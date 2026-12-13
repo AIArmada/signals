@@ -4,9 +4,79 @@ title: Usage
 
 # Usage
 
+## Consent and subject lifecycle
+
+All collection requires current property-bound analytics consent, including trusted server outcomes. Write keys and signatures are separate authentication controls, not consent.
+
+The host application owns the consent UI, subject authentication, authorization and secure session storage. After an explicit user decision, call the owner-scoped actions from authorized server code:
+
+```php
+use AIArmada\Signals\Features\Ingestion\Actions\ManageSignalConsent;
+use AIArmada\Signals\Features\Ingestion\Actions\ManageSignalSubject;
+use Carbon\CarbonImmutable;
+
+$consent = app(ManageSignalConsent::class);
+$token = $consent->grant($propertyId, $authenticatedOpaqueSubject, ['analytics'], CarbonImmutable::now()->addDays(30));
+```
+
+The opaque subject identifier is resolved by the host, never accepted blindly from a client. Additional purposes are `identity_linkage`, `marketing`, `precise_location`, and `experience_recording`. Session replay is intentionally excluded. A grant rotates its bearer token; only the token hash and an HMAC of the subject are stored. Reject, withdraw and expire using the corresponding methods with the same property and subject. Tokens expire within one year and cannot be reused after revocation. Keep the HMAC key stable; treat key rotation as a planned security operation.
+
+For browser use, store the token in an authenticated host session and set the request attribute `signals.consent_token` in host middleware before Signals middleware, rendering and the collect routes (including the API routes). Alternatively bind a host implementation of `ConsentTokenResolver` that resolves the current property's token without creating grants. For explicit HTTP and asynchronous ingestion, supply the original grant's `consent_token` in the body, never the query string; never look up a newer grant on retry. Never log tokens, include them in URLs/analytics properties or send them to unrelated origins. If host middleware uses sessions for API routes, apply its session/authentication middleware to these routes too. Browser markup and identifiers are suppressed without consent. The built-in tracker sends a non-secret grant revision with every request; it is not a bearer token. The default resolver requires an explicit token or matching revision on collection routes. A newly granted token has a different revision, so requests from an older page or queued beacon are denied. A custom resolver must preserve this binding and never silently substitute a newer token. Notify the running tracker after withdrawal with `window.dispatchEvent(new Event('signals:consent-withdrawn'))`, revoke the server grant and remove host token state. Browser collection then fails closed; old identifiers are cleared on the next eligible response.
+
+For authenticated subject access and deletion:
+
+```php
+$subjects = app(ManageSignalSubject::class);
+$page = $subjects->export($propertyId, $authenticatedOpaqueSubject, 'events', after: null, limit: 100);
+$subjects->anonymize($propertyId, $authenticatedOpaqueSubject);
+// Or use delete() for permanent raw telemetry deletion.
+```
+
+Export supports events, sessions, identities and inbox receipts, with an opaque next-id cursor and bounded page size. Both erasure operations conservatively remove raw subject telemetry rather than keeping potentially reidentifiable rows. Existing property-level rollups are retained until their separate retention deadline; a pseudonymous revoked consent tombstone remains to prevent stale-token recreation. These are host-authorized actions, not public endpoints. Schedule the pruning command described in configuration.
+
 ## Ingestion Endpoints
 
 Base path is `signals.http.prefix` (default `api/signals`).
+
+
+### Durable batch ingestion
+
+Use POST /api/signals/collect/browser-batch for browser observations and POST /api/signals/collect/server-batch for signed trusted outcomes. The latter requires the same timestamp and HMAC authentication as the single trusted outcome endpoint. Send JSON without any query parameters. Sign the exact JSON request bytes; use a fresh timestamp/signature for transport retries, but preserve each event's original idempotency key and consent grant. Browser events cannot contribute monetary outcomes.
+
+Example browser body:
+
+```json
+{
+  "write_key": "property-write-key",
+  "events": [
+    {
+      "event_name": "page_view",
+      "event_category": "page_view",
+      "idempotency_key": "unique-client-event-1",
+      "consent_token": "original-issued-token",
+      "occurred_at": "2026-12-01T16:01:00Z",
+      "path": "/pricing"
+    }
+  ]
+}
+```
+
+The batch is limited to 100 events and 256 KiB by default (signals.ingestion.batch); individual event size, shape, source and shared ingress rate limits still apply. Each valid item is committed independently before acknowledgment. HTTP 202 returns indexed receipts: pending, processed, discarded, quarantined or rejected. A repeated key returns its original receipt or already recorded event with duplicate=true, not another contribution. Correct a rejected event before resubmission; use the same key after uncertain transport failure. Do not submit a newer consent token to revive an older observation. A grant change invalidates deferred items, including quarantined payloads. No raw bearer token, write key or signature is persisted in inbox JSON. Deferred sessions use explicitly supplied sanitized metadata, never a background worker's request IP, UA or authenticated identity.
+
+Run the following commands from the Laravel scheduler or supervised workers:
+
+```sh
+php artisan signals:process-inbox --limit=100
+php artisan signals:process-projections --limit=1000
+php artisan signals:process-alerts
+php artisan signals:health
+```
+
+Schedule inbox/projection passes frequently according to queue lag (for example, every second and every ten seconds respectively); run the scheduler continuously for sub-minute schedules. Multiple inbox processes may claim distinct rows using PostgreSQL SKIP LOCKED. Event, session/identity effects, projection work and processed receipt are transactional. A worker crash rolls back an incomplete item. Errors retry with bounded exponential delay; exhausted or invalid items enter quarantine. Inspect the failure code and correct the cause before explicitly requeueing an item with signals:process-inbox --retry=<receipt-uuid>; the original consent revision is revalidated. Revoked, expired or erased subjects cannot be revived. Schedule retention pruning separately; terminal receipts and quarantined payloads are subject to retention.
+
+Projections are recomputed for affected UTC hours and property-local dates, including the original session-start bucket for late events. They are not sums of daily distinct identities. Acknowledged ingestion and projected reports have separate freshness: signals:health exposes pending counts, oldest backlog age, processing age, retained event counts, and last rollup refresh. Application logs emit batch acceptance/rejection/duplicate counts and latency without event values or credentials. The dashboard's existing 60-second owner cache can add up to 60 seconds of display delay. Keep the existing alert processor scheduled to evaluate rules even after a missed immediate wakeup. No historical migration backfill is required.
+
+For controlled capacity evaluation, see [Scalable ingestion and capacity verification](06-scalable-ingestion.md).
 
 ### Identify
 
@@ -15,6 +85,7 @@ Base path is `signals.http.prefix` (default `api/signals`).
 ```json
 {
   "write_key": "prop_write_key",
+  "consent_token": "<issued-64-character-token>",
   "external_id": "user-123",
   "anonymous_id": "anon-abc",
   "email": "user@example.com",
@@ -24,7 +95,7 @@ Base path is `signals.http.prefix` (default `api/signals`).
 }
 ```
 
-When `auth_tracking` is enabled the currently authenticated Laravel user is automatically linked. Auth linkage is never accepted from the payload itself.
+When `auth_tracking` is enabled and identity_linkage consent is active, the currently authenticated Laravel user is linked. Auth linkage is never accepted from the payload itself.
 
 Traits pass through the same property allowlist and PII blocklist as event properties, so only allowlisted, non-blocked keys are persisted. Filtering is recursive: blocked keys are removed from nested maps and from maps inside lists even when their parent key is allowlisted, and traversal stops at 10 levels or 1000 nodes.
 
@@ -35,10 +106,10 @@ Traits pass through the same property allowlist and PII blocklist as event prope
 ```json
 {
   "write_key": "prop_write_key",
+  "consent_token": "<issued-64-character-token>",
   "session_identifier": "sig_session_1",
   "path": "/pricing",
-  "url": "https://example.com/pricing",
-  "title": "Pricing"
+  "url": "https://example.com/pricing"
 }
 ```
 
@@ -49,6 +120,7 @@ Traits pass through the same property allowlist and PII blocklist as event prope
 ```json
 {
   "write_key": "prop_write_key",
+  "consent_token": "<issued-64-character-token>",
   "session_identifier": "sig_session_1",
   "latitude": 3.139,
   "longitude": 101.6869,
@@ -56,7 +128,7 @@ Traits pass through the same property allowlist and PII blocklist as event prope
 }
 ```
 
-This endpoint is intended for the browser tracker after the browser grants geolocation permission. When reverse geocoding is enabled, the session is enriched with resolved location fields and optional raw provider payload data.
+This endpoint is intended for the browser tracker after the browser grants geolocation permission. When reverse geocoding is enabled, the session is enriched with resolved location fields without retaining raw provider payloads. Both geolocation collection and reverse geocoding are opt-in and require active precise_location consent.
 
 Optional device fields can be passed explicitly. When `ua_parsing` is enabled these are populated automatically from the `User-Agent` header, but client-supplied values take precedence:
 
@@ -80,6 +152,7 @@ Optional device fields can be passed explicitly. When `ua_parsing` is enabled th
 ```json
 {
   "write_key": "prop_write_key",
+  "consent_token": "<issued-64-character-token>",
   "event_name": "product.viewed",
   "event_category": "interaction",
   "session_identifier": "sig_session_1",
@@ -93,17 +166,18 @@ The browser route is deliberately non-financial. It enforces a configurable even
 
 Idempotency keys live in per-boundary namespaces. Every event stores an `ingestion_source` of `browser` or `trusted`, derived from the ingestion path (never from browser input), and the uniqueness scope is `(tracked_property_id, ingestion_source, idempotency_key)`. The same raw key submitted on both the browser route and the trusted route (or trusted recorders) therefore creates two distinct events, while retries within one boundary keep deduplicating. Deduplication is checked before identity and session writes, so retries do not create new side effects.
 
-Collect limits live in `signals.ingestion.browser` (full table in `03-configuration.md`): the four public routes (`identify`, `browser-event`, `pageview`, `geo`) share the named `throttle:signals-collect` limiter plus per-IP (`rate_limit_per_minute`, 120) and per-property (`property_rate_limit_per_minute`, 120) checks, payload caps (`max_bytes` 32768, `max_depth` 4, `max_keys` 64), and the `event_allowlist`.
+Collect limits live in `signals.ingestion.browser` (full table in `03-configuration.md`): the five public routes (`identify`, `browser-batch`, `browser-event`, `pageview`, `geo`) share the named `throttle:signals-collect` limiter plus per-IP (`rate_limit_per_minute`, 120) and per-property (`property_rate_limit_per_minute`, 120) checks, payload caps (`max_bytes` 32768, `max_depth` 4, `max_keys` 64), and the `event_allowlist`.
 
 ### Trusted Server Outcome
 
 `POST /api/signals/collect/server-outcome`
 
-Server outcomes require `X-Signals-Timestamp` and `X-Signals-Signature` headers. The signature is lowercase hexadecimal HMAC-SHA256 over `{timestamp}.{raw-json-body}` using `SIGNALS_INGESTION_SECRET` (the env var behind `signals.ingestion.trusted.secret`). Prefixing the signature with `sha256=` is supported. Timestamps outside the configured replay window and repeated signatures are rejected.
+Server outcomes require `X-Signals-Timestamp` and `X-Signals-Signature` headers. The signature is lowercase hexadecimal HMAC-SHA256 over `{timestamp}.{raw-json-body}` using `SIGNALS_INGESTION_SECRET` (the env var behind `signals.ingestion.trusted.secret`). Prefixing the signature with `sha256=` is supported. Timestamps outside the configured replay window and repeated signatures are rejected. Both trusted endpoints reject query parameters and non-JSON input before authentication; existing body-size bounds apply before signature hashing and replay reservation.
 
 ```json
 {
   "write_key": "prop_write_key",
+  "consent_token": "<issued-64-character-token>",
   "event_name": "order.paid",
   "event_category": "conversion",
   "idempotency_key": "order-paid-1001",
@@ -116,7 +190,7 @@ Server outcomes require `X-Signals-Timestamp` and `X-Signals-Signature` headers.
 }
 ```
 
-`revenue_minor` is integer minor units. The trusted ingestion boundary accepts a PHP integer or a base-10 integer string (an optional sign and surrounding whitespace are allowed); decimal, scientific, float, boolean, and other non-integer representations are rejected, and values above `PHP_INT_MAX` throw `InvalidArgumentException` before any cast. Negative values clamp to zero. A trusted event can only record revenue in the tracked property's reporting currency: a nonzero amount with a `currency` that differs from the property currency is rejected before any identity, session, or event row is written. A zero-value event, or an omitted `currency`, adopts the property currency, and stored codes are uppercased. There is no FX conversion.
+`revenue_minor` records gross receipts in integer minor units. `refunded_minor` optionally records refund amounts separately on trusted outcomes and defaults to zero. Browser ingestion cannot supply either amount. The trusted ingestion boundary accepts a PHP integer or a base-10 integer string (an optional sign and surrounding whitespace are allowed); decimal, scientific, float, boolean, and other non-integer representations are rejected, and values above `PHP_INT_MAX` throw `InvalidArgumentException` before any cast. Negative values clamp to zero. A trusted event can only record revenue in the tracked property's reporting currency: a nonzero amount with a `currency` that differs from the property currency is rejected before any identity, session, or event row is written. A zero-value event, or an omitted `currency`, adopts the property currency, and stored codes are uppercased. There is no FX conversion.
 
 ## Campaign Attribution
 
@@ -134,7 +208,7 @@ Signals supports campaign-style attribution on page views, sessions, and events 
 - `term`
 - `referrer`
 
-The browser tracker automatically captures `utm_*` values from the landing page URL and sends the current page `referrer`. These values are persisted into Signals data so you can group traffic by channel, campaign, creative, or source.
+With marketing consent, the browser tracker captures approved `utm_*` values and the referrer's origin. URL query strings and fragments are not stored. These values are persisted into Signals data so you can group traffic by channel, campaign, creative, or source.
 
 ### Recommended URL patterns
 
@@ -249,8 +323,7 @@ Add a tracking attribute directly to any element in your Blade templates:
 
 {{-- Input change tracking --}}
 <select data-signal-change-event="filter.changed"
-        data-signal-category="discovery"
-        data-signal-include-value="true">
+        data-signal-category="discovery">
     <option value="recent">Recent</option>
 </select>
 
@@ -272,11 +345,10 @@ Add a tracking attribute directly to any element in your Blade templates:
 | `data-signal-category` | any | Event category (defaults to first segment of event name) |
 | `data-signal-component` | any | Component identifier |
 | `data-signal-control` | any | Control name (falls back to `name` or `id`) |
-| `data-signal-label` | any | Element label (falls back to `aria-label`, `title`, or text content) |
+| `data-signal-label` | any | Explicit non-sensitive element label |
 | `data-signal-entity-type` | any | Entity type (e.g., `event`, `institution`) |
 | `data-signal-entity-id` | any | Entity identifier |
 | `data-signal-props` | any | JSON object of additional properties to merge |
-| `data-signal-include-value` | change events | When `"true"`, includes the input value in the event payload |
 
 **Property metadata included automatically:**
 
@@ -287,10 +359,10 @@ Add a tracking attribute directly to any element in your Blade templates:
 - `client_platform` — detected OS (`ios`, `android`, `macos`, `windows`, `linux`, `web`)
 - `client_family` — `"mobile"`, `"desktop"`, or `"web"`
 - `client_transport` — `"web"`
-- `label` — resolved from `data-signal-label`, `aria-label`, `title`, or text content
+- `label` — explicit non-sensitive `data-signal-label`
 - `href` — on `<a>` elements
 
-Change events additionally include `field_name`, `field_type`, and optionally `field_value`.
+Change events may include `field_name` and `field_type`, but never input values.
 
 ## Server-Side Event Recording
 
@@ -301,8 +373,8 @@ use AIArmada\Signals\Features\Ingestion\Actions\CommerceSignalsRecorder;
 
 $recorder = app(CommerceSignalsRecorder::class);
 
-$recorder->recordOrderPaid($order, $transactionId, $gateway, $amount);
-$recorder->recordOrderRefunded($order, $refundId, $amount, $reason);
+$recorder->recordOrderPaid($order, $transactionId, $gateway, $amount, $paymentOccurredAt);
+$recorder->recordOrderRefunded($order, $refundId, $amount, $refundOccurredAt, $reason);
 $recorder->recordCheckoutCompleted($checkout);
 $recorder->recordAffiliateAttributed($attribution);
 $recorder->recordAffiliateConversionRecorded($conversion);
@@ -315,20 +387,24 @@ $recorder->recordLinkClicked($link, $click);
 The `signals.recording.events.*` toggles let you disable selected built-in recorder outputs without removing the surrounding integration. Keys are literal dotted event names (`checkout.started`, `checkout.completed`, `order.paid`, `order.refunded`); set a key to `false` to suppress that transition.
 
 > **warning**
-> Recognized revenue semantics changed. Built-in order revenue is recorded by `order.paid` using the actual paid amount from the order event; the full order total stays in the `order_total_minor` property and the actual payment amount stays in the `paid_amount_minor` property. `checkout.started` and `checkout.completed` keep the cart/order value in the `total_minor` property but record `revenue_minor: 0`, so abandoned checkouts no longer inflate revenue. `order.refunded` records `revenue_minor: 0` with the refunded amount in `refund_amount_minor`; affiliate conversions record `revenue_minor: 0` with `value_minor` / `commission_minor` properties; cart snapshot events record `revenue_minor: 0` with `cart_total_minor`. Explicit signed trusted outcomes (`server-outcome`) can still record revenue directly. Revenue remains scoped to the property's reporting currency: a trusted nonzero amount in a different currency is rejected rather than converted. There is no currency conversion, no net-revenue backfill, and no legacy fallback: update any dashboards or alerts that summed checkout or refund `revenue_minor`.
+> Recognized revenue semantics changed. Built-in order revenue is recorded by `order.paid` using the actual paid amount from the order event; the full order total stays in the `order_total_minor` property and the actual payment amount stays in the `paid_amount_minor` property. `checkout.started` and `checkout.completed` keep the cart/order value in the `total_minor` property but record `revenue_minor: 0`, so abandoned checkouts no longer inflate revenue. `order.refunded` uses the `refund` event category, not `conversion`, and records `revenue_minor: 0` with the refunded amount in the canonical `refunded_minor` column; affiliate conversions record `revenue_minor: 0` with `value_minor` / `commission_minor` properties; cart snapshot events record `revenue_minor: 0` with `cart_total_minor`. Explicit signed trusted outcomes (`server-outcome`) can still record revenue directly. Revenue remains scoped to the property's reporting currency: a trusted nonzero amount in a different currency is rejected rather than converted. There is no currency conversion, no net-revenue backfill, and no legacy fallback: update any dashboards or alerts that summed checkout or refund `revenue_minor`.
 
-Built-in recorders emit stable idempotency keys for one-time lifecycle transitions so listener retries do not duplicate them: checkout keys derive from the session id plus transition (`started` / `completed`); `order.paid` keys are `order-paid:` plus a SHA-256 hash of the JSON-encoded `[order id, gateway, transaction id]` tuple (all required, no timestamp fallback); `order.refunded` keys are `order-refunded:` plus a SHA-256 hash of the JSON-encoded `[order id, refund id]` tuple (required, no amount/reason/date fallback). Hashing keeps keys within the 255-character column for max-length gateway and transaction ids and avoids delimiter collisions; the raw transaction or refund id stays in `source_event_id` and the event properties. Affiliate conversion and link click keys derive from their stable source ids, as do the opt-in affiliate lifecycle outputs (`affiliate-created:`, `affiliate-program-joined:`, and `affiliate-fraud-detected:` plus the affiliate, membership, or fraud signal id). Cart, voucher, affiliate-network, and affiliate-attribution interactions have no idempotency keys: repeated interactions record distinct events.
+Checkout observations require the original `created_at` or `completed_at`, never a later update timestamp. Link click observations require persisted source models, an unchanged matching link reference and owner tuple, and the original click occurrence timestamp. Invalid or incomplete source records are rejected before analytics persistence. Automatic link analytics subscribe to `LinkClickRecorded` inside the click and counter transaction, not `LinkClicked`. On the shared default PostgreSQL connection, accepted link telemetry and projection work commit with the click. Existing affiliate/network consumers of `LinkClicked` retain the original publication timing. Separate database connections are rejected; recoverable optional telemetry failures follow the existing savepoint contract.
+
+Order payment and refund analytics subscribe to `OrderPaymentRecorded` and `OrderRefundRecorded`, emitted inside the authoritative source transaction. On the shared default PostgreSQL connection, the accepted event and projection work commit atomically with the payment or refund. The existing `OrderPaid` and `OrderRefunded` events remain after-commit business notifications; Signals does not subscribe to them or replay them. This preserves invoice, fulfillment and notification behavior without a second outbox or stored consent tokens. A denied grant produces no observation; recoverable optional recording failures are reported and isolated by the existing savepoint contract, not represented as accepted telemetry. Separate source connections are rejected by this automatic recording path rather than claiming cross-database atomicity. Transaction-control failures still propagate as documented below.
+
+Built-in recorders emit stable idempotency keys for one-time lifecycle transitions so listener retries do not duplicate them: checkout keys derive from the session id plus transition (`started` / `completed`); `order.paid` keys are `order-paid:` plus a SHA-256 hash of the JSON-encoded `[order id, gateway, transaction id]` tuple (all required, no timestamp fallback); `order.refunded` keys are `order-refunded:` plus a SHA-256 hash of the JSON-encoded `[order id, refund id]` tuple (required, no amount/reason/date fallback). Hashing keeps keys within the 255-character column for max-length gateway and transaction ids and avoids delimiter collisions; the raw transaction or refund id stays in `source_event_id` and the event properties. Affiliate conversion and link click keys derive from their stable source ids, as do the opt-in affiliate lifecycle outputs (`affiliate-created:`, `affiliate-program-joined:`, and `affiliate-fraud-detected:` plus the affiliate, membership, or fraud signal id). Cart and voucher interactions use producer-generated occurrence IDs; repeated delivery deduplicates without collapsing distinct interactions. Affiliate attribution uses the canonical attribution ID. Affiliate-network offers, applications and conversions resolve the persisted source and merchant site owner before recording; creation and conversion keys use source IDs, updates and submissions use event occurrence IDs, and approval uses the application and approval timestamp. Network conversion telemetry carries zero recognized revenue, because order payment/refund sources own financial totals.
 
 Disabled commerce recordings are no-ops at the public recorder boundary: `order.paid` and `order.refunded` return `null` before reading mandatory source attributes or resolving a tracked property when their `signals.recording.events.*` toggle is `false`.
 
-Field mapping lives in per-source recorders (`AIArmada\Signals\Features\Ingestion\Actions\Recorders\CartSignalRecorder`, `CheckoutSignalRecorder`, `OrderSignalRecorder`, `FilamentCartSignalRecorder`, `VoucherSignalRecorder`, `AffiliateSignalRecorder`, `AffiliateNetworkSignalRecorder`, `LinkSignalRecorder`); `CommerceSignalsRecorder` stays the stable dispatcher. Direct recorder calls are the strict surface and fail loud — `SignalRecorderSupport::requiredModelInt()` and friends throw `InvalidArgumentException` on missing fields. The automatic event listener (`RecordCommerceSignal`) is lenient instead: a recoverable recording failure is reported once as `CommerceSignalRecordingFailed` with bounded diagnostic context and dispatch continues. Inside an outer database transaction the attempt runs in a nested savepoint so a recoverable failure rolls back only its own writes; the savepoint itself is not a recovery guarantee — begin, savepoint, commit, and rollback machinery failures at recording-owned boundaries are marked as transaction-control failures and propagate unreported from both listener branches, because matching bookkeeping cannot make an infrastructure failure recoverable, and a failed rollback can mask the failure beneath it. The listener's own savepoint machinery is not marked: its begin and rollback failures propagate raw, and a failed listener rollback masks the recording failure beneath it. Provenance decides, not recognition: a control-originated failure is marked even when it is a recognized concurrency error or lost connection, while the identical failure raised by the recording callback itself stays callback-originated. Callback-originated concurrency errors, lost connections, and Laravel-generated `DeadlockException` wrappers (unwrapped to the recognized root failure so string-SQLSTATE errors keep their retry classification at the host boundary) propagate from the outer-transaction branch so enclosing transactions can retry or fail honestly; without an outer transaction there is no host recovery to preserve, so the ingestor first exhausts its bounded retries and terminal callback-originated failures are then reported and skipped. Control-originated failures are the exemption: they propagate unreported in both branches, and in the outer-transaction branch a marker whose control cause is recognized contention is unwrapped to that cause so the host keeps its retry classification — lost-connection and unrecognized control causes cross as the marker itself, since they carry no host retry meaning. Before returning normally or swallowing any failure, the listener verifies the connection transaction state is exactly as found (same nesting level, same server-side transaction presence, same underlying connection object — the entry PDO is retained for the whole attempt and compared by instance, so object-ID reuse cannot hide a replacement); a leaked level, vanished transaction, or replaced connection is thrown instead of swallowed, with the original failure preserved as the cause. The retained previous chain is subject to the host application's exception-reporting redaction policy. Alert evaluation is guarded the same way: a failing evaluation is reported and the persisted event plus later commit callbacks are unaffected. Browser ingestion stays lenient: `IngestSignalEvent` (`trusted: false`) defaults missing fields and forces `revenue_minor` to `0`.
+Field mapping lives in per-source recorders (`AIArmada\Signals\Features\Ingestion\Actions\Recorders\CartSignalRecorder`, `CheckoutSignalRecorder`, `OrderSignalRecorder`, `FilamentCartSignalRecorder`, `VoucherSignalRecorder`, `AffiliateSignalRecorder`, `AffiliateNetworkSignalRecorder`, `LinkSignalRecorder`); `CommerceSignalsRecorder` stays the stable dispatcher. Direct recorder calls are the strict surface and fail loud — `SignalRecorderSupport::requiredModelInt()` and friends throw `InvalidArgumentException` on missing fields. The automatic event listener (`RecordCommerceSignal`) is lenient instead: a recoverable recording failure is reported once as `CommerceSignalRecordingFailed` with bounded diagnostic context and dispatch continues. Inside an outer database transaction the attempt runs in a nested savepoint so a recoverable failure rolls back only its own writes; the savepoint itself is not a recovery guarantee — begin, savepoint, commit, and rollback machinery failures at recording-owned boundaries are marked as transaction-control failures and propagate unreported from both listener branches, because matching bookkeeping cannot make an infrastructure failure recoverable, and a failed rollback can mask the failure beneath it. The listener's own savepoint machinery is not marked: its begin and rollback failures propagate raw, and a failed listener rollback masks the recording failure beneath it. Provenance decides, not recognition: a control-originated failure is marked even when it is a recognized concurrency error or lost connection, while the identical failure raised by the recording callback itself stays callback-originated. Callback-originated concurrency errors, lost connections, and Laravel-generated `DeadlockException` wrappers (unwrapped to the recognized root failure so string-SQLSTATE errors keep their retry classification at the host boundary) propagate from the outer-transaction branch so enclosing transactions can retry or fail honestly; without an outer transaction there is no host recovery to preserve, so the ingestor first exhausts its bounded retries and terminal callback-originated failures are then reported and skipped. Control-originated failures are the exemption: they propagate unreported in both branches, and in the outer-transaction branch a marker whose control cause is recognized contention is unwrapped to that cause so the host keeps its retry classification — lost-connection and unrecognized control causes cross as the marker itself, since they carry no host retry meaning. Before returning normally or swallowing any failure, the listener verifies the connection transaction state is exactly as found (same nesting level, same server-side transaction presence, same underlying connection object — the entry PDO is retained for the whole attempt and compared by instance, so object-ID reuse cannot hide a replacement); a leaked level, vanished transaction, or replaced connection is thrown instead of swallowed, with the original failure preserved as the cause. The retained previous chain is subject to the host application's exception-reporting redaction policy. Alert evaluation is guarded the same way: a failing evaluation is reported and the persisted event plus later commit callbacks are unaffected. Browser ingestion stays lenient: `IngestSignalEvent` (`trusted: false`) defaults missing fields and forces `revenue_minor` and `refunded_minor` to `0`.
 
 > **warning**
 > Automatic-listener failure behavior changed. A malformed trusted source dispatched as a domain event no longer throws to the caller; it is reported and skipped. Callers that require synchronous validation must invoke the strict recorder (`CommerceSignalsRecorder`) explicitly instead of relying on listener exceptions.
 
 ### Direct application ingestion
 
-Use the public `SignalIngestion` API when an application-owned producer needs to write one event without going through the commerce recorders. Resolve the tracked property id first, then pass the same payload shape the ingestion endpoints accept:
+Use the public `SignalIngestion` API when an application-owned producer needs to write one event without going through the commerce recorders. Resolve the tracked property ID and its live subject consent grant first. The application must register its event definition and obtain the consent token through its authorized host flow. Pass the same payload shape the ingestion endpoints accept:
 
 ```php
 use AIArmada\Signals\Features\Ingestion\Api\SignalIngestion;
@@ -336,6 +412,7 @@ use AIArmada\Signals\Features\Ingestion\Api\SignalIngestion;
 $event = app(SignalIngestion::class)->handle(
     trackedPropertyId: $trackedProperty->getKey(),
     payload: [
+        'consent_token' => $activeConsentToken,
         'event_name' => 'share.committed_share',
         'event_category' => 'shares',
         'source_event_id' => 'committed-share:'.$touchpoint->getKey(),
@@ -352,41 +429,16 @@ $event->idempotencyKey;
 
 The API resolves the property inside the current owner scope and rejects inactive properties and missing or invalid event names. When owner scoping is enabled, a global property requires an explicit `OwnerContext::withOwner(null, ...)` around the call; a property owned by another owner throws `AuthorizationException`. `trusted: true` records revenue and idempotency fields. `trusted: false` enforces the browser event-name allowlist, structural payload limits and forbidden financial fields, applies the configured property allowlist, and forces revenue to zero. Application-owned endpoints must still enforce authentication, request byte limits and rate limits before invoking the API.
 
-## Actions
+## Feature boundaries and recording semantics
 
-Signals provides reusable Laravel Actions for core ingest, session, and alert operations:
+Application producers use the public `SignalIngestion` and `TrustedSignalAcceptance` APIs; do not call internal ingestion, identity or session actions directly. Commerce revenue comes from authoritative order payment and refund events, not checkout completion or browser telemetry. Built-in Cashier success/failure, affiliate conversion and affiliate-network events are behavioural observations only. They intentionally add no recognized gross or refunded revenue, even when the gateway is used without Orders. Standalone payment hosts that need monetary analytics must emit an independently authorized trusted financial outcome with a stable source ID and ensure that the same payment is not also recognized by Orders. Affiliate payouts are not gross receipts. No automatic standalone Cashier or affiliate payout revenue is claimed.
 
-```php
-use AIArmada\Signals\Features\Ingestion\Actions\IngestSignalEvent;
-use AIArmada\Signals\Features\Ingestion\Actions\ResolveSession;
-use AIArmada\Signals\Features\Alerts\Actions\EvaluateAlertRules;
-use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+- Idempotency keys are scoped to property and ingestion source. An existing receipt or event must belong to the same consent grant. Deferred receipts retain the original consent revision; withdrawal, expiration and revision changes prevent processing.
+- Identity linking uses the host-authorized `IdentityLinkAdministration` API described above. A property-scoped external identity claimed under another live grant is denied; revocation or narrowing releases the external claim without moving historical events to a new subject.
+- Session identity and attribution are grant-scoped. Session end time and exit path do not regress on backdated events. Active duration is accumulated through idempotent events; engaged sessions are not converted back to bounces by a late event.
+- Optional alert evaluation follows committed ingestion. An outer business transaction must own transaction retry policy; failed or rolled-back source transactions must not emit committed revenue.
 
-// Ingest a signal event into a tracked property
-$event = app(IngestSignalEvent::class)->handle($trackedProperty, [
-    'event_name' => 'checkout.completed',
-    'event_category' => 'checkout',
-    'external_id' => 'user-123',
-    'revenue_minor' => 14900,
-    'currency' => 'MYR',
-], trusted: true);
-
-// Resolve or create a session for a tracked property
-$identity = $event->identity;
-$session = app(ResolveSession::class)->handle($trackedProperty, $identity, [
-    'session_identifier' => 'sig_session_1',
-    'path' => '/checkout',
-]);
-
-// Evaluate active alert rules
-$result = app(EvaluateAlertRules::class)->handle(); // ['processed' => 5, 'skipped' => 1, 'dispatched' => 2]
-$result = app(EvaluateAlertRules::class)->handle(trackedPropertyId: $trackedProperty->id, dryRun: true);
-```
-
-- **`IngestSignalEvent`** — requires callers to explicitly choose `trusted: true` or `trusted: false`, then handles boundary-scoped idempotency via `idempotency_key` (`source_event_id` fallback on trusted paths), identity resolution, session stitching, and property allowlisting, plus optional on-ingest alert evaluation scheduled with `DB::afterCommit` so queued and inline alert effects only run after the outermost transaction commits and are discarded on rollback. Simultaneous duplicate ingestion on one boundary persists exactly one event and rolls back the loser's session/identity side effects; the owning top-level transaction retries deadlocks a bounded number of times before surfacing them, and when you already own an outer transaction around ingestion that outer `DB::transaction(..., attempts: 5)` owns the retry while nested savepoints do not retry locally. Session `ended_at`, `duration_milliseconds`, and `exit_path` only ever advance to the latest event time, so out-of-order and backdated events cannot shrink a session, and `bounced_at` clears once a second event lands on the session.
-- **`IdentifySignalIdentity`** — resolves or creates identities by `external_id`/`anonymous_id`. A duplicate `external_id` insert recovers by re-reading the committed winner under a row lock inside a transaction (which also sees past a repeatable-read snapshot) and updating it, instead of failing or creating a second row.
-- **`ResolveSession`** — resolves or creates sessions with device/UA parsing, IP capture (Cloudflare-aware behind trusted proxies), country detection, and attribution enrichment (UTM/referrer). Session creation probes existence without locking first and only locks known existing rows, so concurrent creators never deadlock on gap locks; a duplicate-create collision still recovers onto the freshly locked row. Reads and metadata mutations stay serialized per session without serializing unrelated property traffic. It has no `AsAction` trait, so call it through the container with `handle()` rather than `::run()`.
-- **`EvaluateAlertRules`** — iterates active `SignalAlertRule` records through the `SignalAlertEvaluator` and dispatches matched alerts via the `SignalAlertDispatcher`.
+Use the operational commands below for aggregation and alert evaluation.
 
 ## Aggregation and Alerting
 
@@ -398,7 +450,7 @@ php artisan signals:aggregate-daily --date=2026-03-10
 php artisan signals:aggregate-daily --from=2026-03-01 --to=2026-03-10
 ```
 
-Daily metrics store a `currency` alongside `revenue_minor` and are stamped with the tracked property's reporting currency. Rollups only sum event revenue whose currency matches the property currency; legacy foreign-currency rows contribute zero instead of being merged into the property total. Single-date and batch aggregation follow the same rule.
+Daily metrics store a `currency` alongside `revenue_minor` (gross receipts) and `refunded_minor` (refunds) and are stamped with the tracked property's reporting currency. Rollups only sum event revenue whose currency matches the property currency; defensively, rows with a mismatched currency contribute zero instead of being merged into the property total. Single-date and batch aggregation follow the same rule.
 
 ### Process Alert Rules
 
@@ -407,3 +459,49 @@ php artisan signals:process-alerts
 php artisan signals:process-alerts --rule=<alert-rule-id>
 php artisan signals:process-alerts --dry-run
 ```
+
+### Account switching and anonymous identity collisions
+
+Anonymous identifiers are unique within a tracked property and consent grant. Concurrent observations converge on the same identity. An already claimed anonymous identifier cannot be reassigned to another external account or authenticated user; the ingestion transaction fails closed. At logout or account switch, the host must rotate anonymous and session identifiers and issue the appropriate consent context before sending new observations. Explicit cross-device alias linking is not implicit in this collision guard.
+
+### Browser transport and engagement
+
+The injected tracker uses the durable `/collect/browser-batch` endpoint for page views, interactions and manual `window.Signals.track(name, properties)` calls. It uses a bounded memory queue with stable per-event idempotency keys, receipt-aware retries, a five-minute expiry, and a maximum of six attempts. Acknowledged or terminally rejected events are removed; unknown or failed receipts retry with bounded exponential delay. Consent withdrawal clears queued data and aborts active requests. Identification and separately consented geolocation retain their purpose-specific endpoints. A pagehide flush is best effort, not a guarantee of delivery after the page is destroyed. The host can disable automatic active-time and scroll tracking via `signals.integrations.browser.engagement.enabled`. Opt into navigation-level TTFB, FCP, LCP, CLS, bounded INP estimates, DOM-content-loaded/load timing and sanitized error-kind observations with `signals.integrations.browser.performance.enabled`. See [Event Explorer](07-event-explorer.md) for metric definitions, supported observations and release breakdowns. No error messages, stacks or form values are captured.
+
+### Privacy-preserving engagement instrumentation
+
+When engagement is enabled, mark impressions with `data-signal-impression="product-card"`, forms with `data-signal-form="registration"`, media with `data-signal-media="intro"`, and noninteractive friction targets with `data-signal-friction="diagram"`. Use stable developer-defined identifiers (1–64 ASCII letters, digits, dots, underscores or hyphens), never user IDs or text. Impressions fire once per page when at least half visible; media emits 25/50/75/100% milestones. Form focus marks start, submission marks an attempt, navigation/pagehide marks unsubmitted forms abandoned, and the host calls `Signals.formCompleted('registration')` only after confirmed success. `Signals.search(resultCount)` records the count and a separate zero-result event, never the query. Outbound and download events contain no destination URL or filename. Friction events are opt-in estimates: three clicks within a second on the same marked noninteractive element indicate rage clicking; a click with no observed DOM/navigation change after 500ms indicates a potential dead click. They are not proof of frustration. Private regions marked `data-signal-private`, contenteditable regions and password inputs are excluded. No field values, DOM text, click coordinates, screenshots or replay are collected by this engagement module. Consent withdrawal immediately disconnects its observers and discards pending observations.
+
+### React Native / Expo lifecycle integration
+
+Import `createMobileSignals` and `attachMobileLifecycle` from `resources/js/mobile.ts` using your app's TypeScript bundler. Supply a host-issued active consent token and revision, opaque anonymous/session identifiers, HTTPS endpoint, build/version, cryptographic identifier generator, and an encrypted queue store with capacity for up to 200 bounded observations (use an encrypted database or encrypted file store, not a single small keychain item). The HTTPS endpoint host must match the tracked property domain when one is configured. The native SDK supplies the endpoint origin as an HTTP `Origin` header for the same domain-policy check used by browser ingestion; this is not authentication and does not replace consent. The adapter accepts React Native `AppState` directly; pass an error handler and detach it on teardown. Call `install()` only when your host determines a first install, and `launch()` on cold launch; use `screen`, `deepLink`, `pushOpened` and `error` with stable developer-authored categories, never literal URLs, notification content, stack traces, account IDs or device identifiers. `network` accepts coarse network type only. Supply an `online` function backed by your host network state and call `flush()` on reconnection; offline polling does not consume retry attempts. Sessions rotate after 30 minutes of inactivity by default. Host code must detach the adapter, await `revoke()` (including storage deletion), and issue a new consent/identity context before account switch or logout; only one client per property may own the local queue at a time. A restored queue must match both anonymous subject and consent revision. Generic `track` accepts only custom nonreserved names, explicitly configured safe primitive properties and bounded marker strings. Never put sensitive values into those properties. The host retains responsibility for platform-specific lifecycle, installation detection, consent and network-state wiring; the JavaScript runtime tests are not native Android/iOS certification.
+
+#### Native Expo adapter
+
+For Expo native builds, import `createExpoSignals` from `resources/js/expo.ts`. Install the optional native dependencies with `npx expo install expo-sqlite expo-secure-store expo-crypto expo-application expo-network`. Enable the SQLCipher config plugin `["expo-sqlite", {"useSQLCipher": true}]` and configure `expo.autolinking.android.buildFromSource` and `expo.autolinking.ios.buildFromSource` in package.json to include `expo-sqlite`. Rebuild the native application; Expo Go is not sufficient. The adapter rejects a build without SQLCipher rather than storing plaintext. Each property has its own encrypted SQLite database and a random 256-bit key in device secure storage. Only the bounded queue is persisted, never the consent token. Native application metadata, cryptographic event identifiers, AppState and network reconnection are wired automatically; the host supplies the active consent and identity context. Use `suspend()` to stop local collection while preserving pending events and `revoke()` for withdrawal; withdraw before switching accounts. Do not suspend as a substitute for revoking consent. If withdrawal fails, retry before releasing the client.
+
+The native runtime workflow builds actual Android and iOS applications with SQLCipher, verifies that an unkeyed connection cannot read the queue, terminates and relaunches the app, checks stable receipt keys, account isolation, native background/foreground observations, and queue deletion on withdrawal. The fixture uses simulated HTTP acknowledgements, not a live backend; backend durability is tested separately.
+
+### Optional source lifecycle observations
+
+Explicit opt-in integrations now cover product creation, promotion creation, inventory receipt, shipment delivery, referral qualification, communication delivery, bookmarks, feedback submission, event registration creation, ticket issuance, Cashier payment success/failure and Growth experiment creation. These observations use the existing trusted consent-aware listener and a stable source-event digest; none adds conversion or monetary value, avoiding overlap with order revenue. No recipient details, QR codes, feedback content or payment metadata are stored. Source ownership must be explicit (referrals derive it from the program; Cashier requires a billable owner tuple); events that cannot establish ownership or resolve an unambiguous property are not recorded. Delivery, bookmark and feedback observations carry the original persisted transition timestamp; bookmark reactivation carries a new source occurrence identifier, while redelivery of the same event deduplicates. Cashier success/failure records the original dispatch observation time (not gateway settlement time), preserves it across serialization, and hashes the structured gateway/payment identifier tuple. Growth uses the exact experiment property. Existing after-commit events preserve their source lifecycle; optional nonfinancial observations are best effort after process interruption, not a durable source outbox. Authoritative order payment/refund and link click observations use the source transaction on the same database connection; Signals does not create a redundant producer outbox. The separate accepted-ingestion inbox remains the durable boundary for client delivery. Rewards program-version publication is also supported as a source-owned, nonmonetary observation.
+
+## First-party browser consent preferences
+
+Enable `signals.integrations.browser.consent.enabled` alongside browser tracking when the host needs a first-party analytics preference form. Link to `route('signals.consent.show')` from the site's privacy settings. The form requires an explicit choice, uses Laravel's web middleware and CSRF protection, and grants analytics only for 90 days. Denying before a grant creates no subject. Withdrawal revokes the grant, discards pending data, and expires the consent cookie. No marketing, account linkage, precise location, or experience-recording purpose is granted automatically. Grant expiry is independent of the configured telemetry retention policy.
+
+Keep the property-specific `signals_consent_<property UUID without hyphens>` cookies encrypted by Laravel; do not exempt them from cookie encryption. Separate cookies preserve independent preferences when multiple tracked properties share one host. The cookie is HttpOnly and SameSite=Lax; deploy over HTTPS. Browser ingestion decrypts it only with this adapter enabled, binds it to the exact tracked property, and still requires the consent revision. Server outcome integrations require their own authorized consent binding; this preference cannot authorize another property. Hosts with their own consent-management system may leave this adapter disabled and provide the existing consent-token contract. Override `signals.integrations.browser.consent.view` to supply a localized host view containing a CSRF-protected POST form to `signals.consent.update` with an explicit `decision` of `allow` or `deny` and the supplied `allowed` status. Tenant-scoped hosts must establish the authorized owner context before using the form.
+
+### Explicit source property selection
+
+Set `signals.integrations.<source>.tracked_property.id` to the intended property UUID when more than one property is available or an explicit source binding is required. Checkout, orders, cart, vouchers, affiliates, affiliate network, links and opted-in lifecycle sources use their own integration key. A configured ID that is missing, inactive, the wrong type or owned by another owner never falls back to another property. Browser selection supports its configured slug; source auto-create slugs describe new default properties, not explicit ID bindings. A trusted model source must carry its persisted owner tuple (including an explicit null/null global tuple). Consent must authorize the selected property independently.
+
+Native Expo wrapper initialization is serialized per property, and replacing a wrapper automatically retires its previous lifecycle/network subscriptions and database connection. The native fixture also checks real application version/build/platform metadata and wrapper account replacement/withdrawal with a deliberately unavailable simulated HTTP endpoint. Android provisioning and boot are separate bounded steps; runner startup errors remain failures rather than skipped runtime tests.
+
+### Host-authorized cross-platform identity
+
+Use `AIArmada\Signals\Features\Ingestion\Api\IdentityLinkAdministration` from authenticated server-side host code before the new installation collects telemetry. The host must verify the account, the opaque consent subject and ownership of the installation; never expose a generic client-controlled linking route. Pass the active property, host-resolved subject, current bearer token, stable opaque account reference and installation's anonymous ID to `link()`. The action verifies the exact subject/token/property tuple and the separate identity-linkage purpose under the canonical consent lock, then uses the same identity resolver as event ingestion. Both browser and mobile can subsequently send only their own anonymous IDs; within the same consent subject they resolve to the same identity without putting account identifiers into native telemetry or client storage. An account reference already claimed by another consent grant for the same property is denied, not copied or reassigned. Revocation or narrowing identity linkage clears the previous claim; a subsequent authorized grant does not inherit the previous identity. Only the explicit host-authorized link operation can merge an independently observed, still-anonymous installation into an existing account identity within the same property and live consent grant. It retains the account identity, original event/session IDs, occurrence times and amounts; reassigns retained event/session references atomically; preserves the earliest/latest observation and bounded anonymous aliases; invalidates exports; and requests the existing projection worker to rebuild affected open reporting buckets. Closed/pruned reporting windows remain frozen. Conflicting account claims, authenticated or profiled source identities, unrelated grants, and alias overflow fail closed. Ordinary event ingestion never merges two established identities. This is a live authorized identity operation, not a deployment backfill. On account switch or logout, revoke the old grant, clear local queues and identifiers, and obtain a new explicit grant for the next context. A host must not share a bearer grant across unrelated subjects or expose it in markup/logs.
+
+### Affiliate acquisition and conversion identity
+
+`affiliate.attributed` represents a canonical attribution record, not each refresh or touch of that record. Repeated delivery deduplicates by the attribution ID. Individual clicks remain link-click observations; do not infer click counts from attribution counts. Affiliate conversion observations deduplicate by conversion ID and carry zero recognized revenue; financial revenue remains owned by the order payment and refund source.

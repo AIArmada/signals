@@ -4,18 +4,22 @@ declare(strict_types=1);
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
 {
     public function up(): void
     {
-        Schema::create(config('signals.database.tables.identities', 'signal_identities'), function (Blueprint $table): void {
+        $tableName = (string) config('signals.database.tables.identities', 'signal_identities');
+        Schema::create($tableName, function (Blueprint $table): void {
             $table->uuid('id')->primary();
             $table->foreignUuid('tracked_property_id');
+            $table->uuid('consent_id')->nullable()->index();
             $table->nullableUuidMorphs('owner');
             $table->string('external_id')->nullable();
             $table->string('anonymous_id')->nullable();
+            $table->jsonb('anonymous_aliases')->nullable();
             $table->string('email')->nullable();
             $table->jsonb('traits')->nullable();
             $table->timestampTz('first_seen_at')->nullable();
@@ -28,6 +32,11 @@ return new class extends Migration
             $table->index('anonymous_id');
             $table->index(['auth_user_type', 'auth_user_id']);
             $table->unique(['tracked_property_id', 'external_id']);
+            $table->unique(['tracked_property_id', 'consent_id', 'anonymous_id'], 'signal_identity_consent_anon_unique');
         });
+
+        $grammar = DB::connection()->getQueryGrammar();
+        $table = $grammar->wrapTable($tableName);
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_identity_aliases_gin') . ' ON ' . $table . ' USING GIN (anonymous_aliases jsonb_path_ops)');
     }
 };

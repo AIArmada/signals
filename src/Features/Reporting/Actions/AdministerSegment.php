@@ -69,7 +69,7 @@ final readonly class AdministerSegment implements SegmentAdministration
     {
         return Arr::only($data, [
             'name', 'slug', 'description', 'match_type',
-            'conditions', 'is_active',
+            'conditions', 'is_active', 'membership_type', 'lookback_days', 'minimum_events',
         ]);
     }
 }

@@ -5,12 +5,19 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Exceptions\SignalConsentDenied;
+use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
+use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
+use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
+use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
+use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
 use AIArmada\Signals\Features\Ingestion\Support\SignalPropertyFilter;
 use AIArmada\Signals\Support\DuplicateKeyViolation;
 use AIArmada\Signals\Support\RecordingTransaction;
+use AIArmada\Signals\Support\SignalIdentifier;
 use AIArmada\Signals\Support\TransactionFailureClassifier;
 use Carbon\CarbonImmutable;
 use Carbon\Exceptions\InvalidFormatException;
@@ -18,11 +25,14 @@ use Illuminate\Contracts\Auth\Authenticatable;
 use Illuminate\Database\DeadlockException;
 use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Database\QueryException;
+use InvalidArgumentException;
+use RuntimeException;
 
 final readonly class IdentifySignalIdentity
 {
     public function __construct(
         private SignalPropertyFilter $propertyFilter,
+        private ReadSignalConsent $consent,
     ) {}
 
     /**
@@ -32,15 +42,21 @@ final readonly class IdentifySignalIdentity
      *
      * @param  array<string, mixed>  $payload
      */
-    public function handle(TrackedProperty $trackedProperty, array $payload, ?CarbonImmutable $observedAt = null): SignalIdentity
+    public function handle(TrackedProperty $trackedProperty, array $payload, ?CarbonImmutable $observedAt = null, ?ConsentProof $proof = null, ?LockedSignalContext $context = null): SignalIdentity
     {
+        foreach (['anonymous_id', 'external_id'] as $field) {
+            if (isset($payload[$field]) && SignalIdentifier::normalize($payload[$field]) !== $payload[$field]) {
+                throw new InvalidArgumentException('Invalid Signals identity identifier.');
+            }
+        }
+
         $seenAt = $this->resolveSeenAt($payload, $observedAt);
 
         $traits = $this->propertyFilter->filter(
             is_array($payload['traits'] ?? null) ? $payload['traits'] : null
         );
 
-        [$authUserType, $authUserId] = $this->resolveAuthUser();
+        [$authUserType, $authUserId] = $proof === null ? $this->resolveAuthUser() : [null, null];
         $owner = OwnerContext::fromTypeAndId($trackedProperty->owner_type, $trackedProperty->owner_id);
 
         try {
@@ -50,22 +66,15 @@ final readonly class IdentifySignalIdentity
                 $traits,
                 $seenAt,
                 $authUserType,
-                $authUserId
+                $authUserId,
+                $proof,
+                $context
             ): SignalIdentity {
-                $identity = $this->resolveIdentity($trackedProperty, $payload);
+                $grant = $this->requireGrant($trackedProperty, $payload, $proof, $context);
+                $this->lockAnonymousIdentifier($trackedProperty, $payload, $grant, $context);
+                $identity = $this->resolveIdentity($trackedProperty, $payload, $grant);
 
-                if ($identity->exists) {
-                    $locked = CrossTenantQuery::identitiesForProperty($trackedProperty)
-                        ->whereKey($identity->getKey())
-                        ->lockForUpdate()
-                        ->first();
-
-                    if ($locked instanceof SignalIdentity) {
-                        $identity = $locked;
-                    }
-                }
-
-                $this->applyObservation($identity, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId);
+                $this->applyObservation($identity, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant);
 
                 return $identity;
                 // Bounded top-level retries: a repeatable read transaction
@@ -78,34 +87,33 @@ final readonly class IdentifySignalIdentity
             // hand the enclosing transaction the recognized root instead.
             throw TransactionFailureClassifier::unwrapForHostRetry($e);
         } catch (QueryException $e) {
-            if (! DuplicateKeyViolation::is($e) || ($payload['external_id'] ?? null) === null) {
+            if (! DuplicateKeyViolation::is($e) || (($payload['external_id'] ?? null) === null && ($payload['anonymous_id'] ?? null) === null)) {
                 throw $e;
             }
 
             $duplicate = $e;
         }
 
-        $externalId = (string) $payload['external_id'];
-
         return OwnerContext::withOwner($owner, fn (): SignalIdentity => RecordingTransaction::run(function () use (
             $trackedProperty,
             $payload,
-            $externalId,
             $duplicate,
             $traits,
             $seenAt,
             $authUserType,
-            $authUserId
+            $authUserId,
+            $proof,
+            $context
         ): SignalIdentity {
-            $winner = CrossTenantQuery::identityQuery($trackedProperty, $externalId)
-                ->lockForUpdate()
-                ->first();
+            $grant = $this->requireGrant($trackedProperty, $payload, $proof, $context);
+            $this->lockAnonymousIdentifier($trackedProperty, $payload, $grant, $context);
+            $winner = $this->resolveIdentity($trackedProperty, $payload, $grant);
 
-            if (! $winner instanceof SignalIdentity) {
+            if (! $winner->exists) {
                 throw $duplicate;
             }
 
-            $this->applyObservation($winner, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId);
+            $this->applyObservation($winner, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant);
 
             return $winner;
         }));
@@ -123,16 +131,52 @@ final readonly class IdentifySignalIdentity
         CarbonImmutable $seenAt,
         ?string $authUserType,
         ?string $authUserId,
+        SignalConsent $grant,
     ): void {
+        $linked = $grant->allows('identity_linkage', CarbonImmutable::now());
+
+        if ($linked && (($identity->external_id !== null && isset($payload['external_id']) && $identity->external_id !== $payload['external_id'])
+            || ($identity->auth_user_id !== null && $authUserId !== null && ($identity->auth_user_id !== $authUserId || $identity->auth_user_type !== $authUserType)))) {
+            throw new SignalConsentDenied;
+        }
+
+        $aliases = $identity->anonymous_aliases ?? [];
+        $anonymousId = $payload['anonymous_id'] ?? null;
+
+        if ($identity->exists && is_string($anonymousId) && $identity->anonymous_id !== $anonymousId) {
+            $other = CrossTenantQuery::identitiesForProperty($trackedProperty)->where('consent_id', $grant->id)
+                ->matchingAnonymousIds([$anonymousId]);
+
+            if ($other->whereKeyNot($identity->id)->exists()) {
+                throw new SignalConsentDenied;
+            }
+
+            if ($identity->anonymous_id !== null && ! in_array($anonymousId, $aliases, true)) {
+                if (! $linked || count($aliases) >= 32) {
+                    throw new SignalConsentDenied;
+                }
+
+                $aliases[] = $anonymousId;
+            }
+        }
+
+        $resolvedTraits = $linked ? ($traits ?? $identity->traits) : null;
+
+        if ($resolvedTraits !== null && ! $grant->allows('marketing', CarbonImmutable::now())) {
+            $resolvedTraits = PrepareSignalEvent::withoutMarketingTraits($resolvedTraits);
+        }
+
         $identity->fill([
-            'email' => $payload['email'] ?? $identity->email,
-            'external_id' => $payload['external_id'] ?? $identity->external_id,
-            'anonymous_id' => $payload['anonymous_id'] ?? $identity->anonymous_id,
-            'traits' => $traits ?? $identity->traits,
+            'consent_id' => $grant->id,
+            'email' => $linked ? ($payload['email'] ?? $identity->email) : null,
+            'external_id' => $linked ? ($payload['external_id'] ?? $identity->external_id) : null,
+            'anonymous_id' => $identity->anonymous_id ?? $anonymousId,
+            'anonymous_aliases' => $linked && $aliases !== [] ? $aliases : null,
+            'traits' => $resolvedTraits,
             'first_seen_at' => $this->earliestObservation($identity->first_seen_at, $seenAt),
             'last_seen_at' => $this->latestObservation($identity->last_seen_at, $seenAt),
-            'auth_user_type' => $authUserType ?? $identity->auth_user_type,
-            'auth_user_id' => $authUserId ?? $identity->auth_user_id,
+            'auth_user_type' => $linked ? ($authUserType ?? $identity->auth_user_type) : null,
+            'auth_user_id' => $linked ? ($authUserId ?? $identity->auth_user_id) : null,
         ]);
 
         if (! $identity->exists) {
@@ -140,26 +184,33 @@ final readonly class IdentifySignalIdentity
         }
 
         $this->syncOwnerFromProperty($identity, $trackedProperty);
-        $identity->save();
+        if ((! $identity->exists || $identity->isDirty()) && ! $identity->save()) {
+            throw new RuntimeException('Signal identity persistence was cancelled.');
+        }
     }
 
     /**
      * @param  array<string, mixed>  $payload
      */
-    private function resolveIdentity(TrackedProperty $trackedProperty, array $payload): SignalIdentity
+    private function resolveIdentity(TrackedProperty $trackedProperty, array $payload, SignalConsent $grant): SignalIdentity
     {
-        $query = CrossTenantQuery::identitiesForProperty($trackedProperty);
+        $query = CrossTenantQuery::identitiesForProperty($trackedProperty)->where('consent_id', $grant->id);
 
         if (($payload['external_id'] ?? null) !== null) {
-            $existing = (clone $query)->where('external_id', $payload['external_id'])->first();
+            CrossTenantQuery::lockExternalIdentities($trackedProperty, [$payload['external_id']]);
+            CrossTenantQuery::assertExternalIdentityAvailable($trackedProperty, $grant->id, $payload['external_id']);
+
+            $existing = (clone $query)->where('external_id', $payload['external_id'])->lockForUpdate()->first();
 
             if ($existing instanceof SignalIdentity) {
                 return $existing;
             }
         }
 
-        if (($payload['anonymous_id'] ?? null) !== null) {
-            $existing = (clone $query)->where('anonymous_id', $payload['anonymous_id'])->first();
+        $anonymousId = $payload['anonymous_id'] ?? null;
+
+        if (is_string($anonymousId)) {
+            $existing = (clone $query)->matchingAnonymousIds([$anonymousId])->lockForUpdate()->first();
 
             if ($existing instanceof SignalIdentity) {
                 return $existing;
@@ -167,6 +218,37 @@ final readonly class IdentifySignalIdentity
         }
 
         return new SignalIdentity;
+    }
+
+    /** @param  array<string, mixed>  $payload */
+    private function lockAnonymousIdentifier(TrackedProperty $property, array $payload, SignalConsent $grant, ?LockedSignalContext $context): void
+    {
+        $anonymousId = $payload['anonymous_id'] ?? null;
+
+        if (is_string($anonymousId)) {
+            if ($context === null) {
+                CrossTenantQuery::lockAnonymousIdentity($property, $grant->id, $anonymousId);
+
+                return;
+            }
+
+            $context->lockAnonymous($property, $grant->id, $anonymousId);
+        }
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     */
+    private function requireGrant(TrackedProperty $property, array $payload, ?ConsentProof $proof, ?LockedSignalContext $context): SignalConsent
+    {
+        $grant = $context === null ? $this->consent->lock($property, $payload, proof: $proof) : $this->consent->grantFromContext($context, $property, $payload, $proof);
+
+        if ((isset($payload['external_id']) || isset($payload['email']) || isset($payload['traits']))
+            && ! $grant->allows('identity_linkage', CarbonImmutable::now())) {
+            throw new SignalConsentDenied;
+        }
+
+        return $grant;
     }
 
     /**
@@ -178,7 +260,7 @@ final readonly class IdentifySignalIdentity
 
         if (is_string($seenAt) && $seenAt !== '') {
             try {
-                return CarbonImmutable::parse($seenAt);
+                return CarbonImmutable::parse($seenAt)->utc();
             } catch (InvalidFormatException) {
             }
         }

@@ -19,6 +19,8 @@ final readonly class PageViewController
     {
         $payload = $request->validate([
             'write_key' => ['required', 'string'],
+            'consent_token' => ['nullable', 'string', 'size:64', 'regex:/^[a-f0-9]+$/D'],
+            'consent_revision' => ['nullable', 'string', 'size:64', 'regex:/^[a-f0-9]+$/D'],
             'external_id' => ['nullable', 'string', 'max:255'],
             'anonymous_id' => ['nullable', 'string', 'max:255'],
             'email' => ['nullable', 'email'],

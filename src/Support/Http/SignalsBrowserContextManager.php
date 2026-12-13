@@ -86,6 +86,13 @@ final class SignalsBrowserContextManager
         );
     }
 
+    public function forgetCookies(Response $response): void
+    {
+        foreach ([$this->visitorCookieName(), $this->sessionCookieName()] as $name) {
+            $response->headers->clearCookie($name, $this->stringConfig('signals.integrations.browser.identifiers.path', '/'), $this->nullableStringConfig('signals.integrations.browser.identifiers.domain'));
+        }
+    }
+
     public function visitorCookieName(): string
     {
         return $this->stringConfig('signals.integrations.browser.identifiers.visitor_cookie_name', 'sig_vid');

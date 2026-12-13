@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Support;
 
 use AIArmada\Signals\Exceptions\CommerceSignalTransactionControlFailed;
+use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\DeadlockException;
 use Illuminate\Support\Facades\DB;
 use InvalidArgumentException;
@@ -33,7 +34,7 @@ final class RecordingTransaction
      * @param  callable(): T  $callback
      * @return T
      */
-    public static function run(callable $callback, int $attempts = 1): mixed
+    public static function run(callable $callback, int $attempts = 1, ?ConnectionInterface $connection = null): mixed
     {
         if ($attempts < 1) {
             throw new InvalidArgumentException('Transaction attempts must be positive.');
@@ -43,7 +44,7 @@ final class RecordingTransaction
         $callbackFailure = null;
 
         try {
-            return DB::transaction(function () use ($callback, &$callbackFailure): mixed {
+            $wrapped = function () use ($callback, &$callbackFailure): mixed {
                 try {
                     return $callback();
                 } catch (Throwable $e) {
@@ -51,7 +52,9 @@ final class RecordingTransaction
 
                     throw $e;
                 }
-            }, $attempts);
+            };
+
+            return $connection === null ? DB::transaction($wrapped, $attempts) : $connection->transaction($wrapped, $attempts);
         } catch (Throwable $e) {
             throw self::classifyEscaped($e, $callbackFailure);
         }

@@ -45,8 +45,6 @@ The `aiarmada/signals` package is the analytics foundation for Commerce. It owns
 - Analytics filters are not authorization; reporting endpoints and alert actions should still resolve records inside the current owner scope
 - Reverse geocoding and enrichment should be treated as analytics context, not identity proof or security validation
 
-The `aiarmada/signals` package is the analytics foundation for commerce packages. It provides event ingestion, identity/session tracking, daily rollups, alerting, and report services with owner-aware scoping.
-
 ## Key Features
 
 - Event ingestion endpoints for identity, page views, and custom events
@@ -70,14 +68,16 @@ Reverse geocoding uses a pipeline-based resolver. The built-in Nominatim geocode
 
 The package registers listeners only when related packages/events exist:
 
-- Cart: item added, removed, cleared
+- Cart: item added, removed, cleared and snapshot lifecycle events
 - Checkout: started, completed
-- Orders: paid
+- Orders: paid and refunded, using source transaction timestamps
 - Vouchers: applied, removed
 - Affiliates: attributed, conversion recorded, plus opt-in lifecycle outputs (created, program joined, fraud detected — all disabled by default)
 - Links: clicked (`link.clicked` engagement events with slug, destination host, UTM, and bot flags)
 
-When browser integration is enabled, Signals can also auto-create a browser tracked property per owner/global context and inject tracker markup into successful HTML responses.
+Optional lifecycle integrations also cover affiliate network, Cashier, communications, customers, engagement, events, feedback, growth, inventory, membership, products, promotions, referrals, rewards, shipping and ticketing. Discover the installed event contract with `php artisan signals:catalog`; integration enablement is not consent.
+
+When browser integration is enabled, Signals can also auto-create a browser tracked property per owner/global context and inject tracker markup into eligible successful HTML responses only with a live property-scoped analytics grant. Browser and Expo clients share receipt-aware batching; the native adapter uses encrypted offline storage. Session replay is excluded.
 
 ## Package Structure
 
@@ -102,6 +102,7 @@ Each feature owns its tables and write actions in its feature manifest. Use feat
 
 - PHP 8.6+
 - Laravel 13+
+- PostgreSQL 19
 - `aiarmada/commerce-support`
 
 ## Read next
@@ -110,5 +111,7 @@ Each feature owns its tables and write actions in its feature manifest. Use feat
 - [Configuration](03-configuration.md)
 - [Usage](04-usage.md)
 - [Reporting and alerts](05-reporting-and-alerts.md)
+- [Scalable ingestion and capacity verification](06-scalable-ingestion.md)
+- [Event Explorer and privacy-preserving analytics](07-event-explorer.md)
 - [Troubleshooting](99-troubleshooting.md)
 - [Filament Signals overview](../../filament-signals/docs/01-overview.md)

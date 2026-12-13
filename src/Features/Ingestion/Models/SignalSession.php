@@ -21,6 +21,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 /**
  * @property string $id
  * @property string $tracked_property_id
+ * @property string|null $consent_id
  * @property string|null $signal_identity_id
  * @property string|null $session_identifier
  * @property string|null $owner_type
@@ -28,6 +29,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property CarbonImmutable $started_at
  * @property CarbonImmutable|null $ended_at
  * @property int $duration_milliseconds
+ * @property int $active_duration_milliseconds
  * @property string|null $entry_path
  * @property string|null $exit_path
  * @property string|null $country_code
@@ -45,7 +47,6 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string|null $resolved_formatted_address
  * @property string|null $reverse_geocode_provider
  * @property CarbonImmutable|null $reverse_geocoded_at
- * @property array<string, mixed>|null $raw_reverse_geocode_payload
  * @property string|null $device_type
  * @property string|null $device_brand
  * @property string|null $device_model
@@ -54,7 +55,6 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string|null $os
  * @property string|null $os_version
  * @property CarbonImmutable|null $identified_as_bot_at
- * @property string|null $user_agent
  * @property string|null $ip_address
  * @property string|null $referrer
  * @property string|null $utm_source
@@ -80,11 +80,13 @@ final class SignalSession extends Model
     /** @var list<string> */
     protected $fillable = [
         'tracked_property_id',
+        'consent_id',
         'signal_identity_id',
         'session_identifier',
         'started_at',
         'ended_at',
         'duration_milliseconds',
+        'active_duration_milliseconds',
         'entry_path',
         'exit_path',
         'country_code',
@@ -102,7 +104,6 @@ final class SignalSession extends Model
         'resolved_formatted_address',
         'reverse_geocode_provider',
         'reverse_geocoded_at',
-        'raw_reverse_geocode_payload',
         'device_type',
         'device_brand',
         'device_model',
@@ -111,7 +112,6 @@ final class SignalSession extends Model
         'os',
         'os_version',
         'identified_as_bot_at',
-        'user_agent',
         'ip_address',
         'referrer',
         'utm_source',
@@ -129,6 +129,7 @@ final class SignalSession extends Model
         'started_at' => 'immutable_datetime',
         'ended_at' => 'immutable_datetime',
         'duration_milliseconds' => 'integer',
+        'active_duration_milliseconds' => 'integer',
         'bounced_at' => 'immutable_datetime',
         'identified_as_bot_at' => 'immutable_datetime',
         'latitude' => 'float',
@@ -136,7 +137,6 @@ final class SignalSession extends Model
         'accuracy_meters' => 'integer',
         'geolocation_captured_at' => 'immutable_datetime',
         'reverse_geocoded_at' => 'immutable_datetime',
-        'raw_reverse_geocode_payload' => 'array',
     ];
 
     /**

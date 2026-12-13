@@ -21,6 +21,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * @property string $id
  * @property string $tracked_property_id
+ * @property string|null $consent_id
  * @property string|null $signal_session_id
  * @property string|null $signal_identity_id
  * @property string|null $owner_type
@@ -40,9 +41,12 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property string|null $content
  * @property string|null $term
  * @property int $revenue_minor
+ * @property int $refunded_minor
+ * @property int $active_duration_milliseconds
  * @property string $currency
  * @property array<string, mixed>|null $properties
  * @property array<string, mixed>|null $property_types
+ * @property list<string>|null $marketing_property_keys
  * @property-read TrackedProperty $trackedProperty
  * @property-read SignalSession|null $session
  * @property-read SignalIdentity|null $identity
@@ -57,6 +61,8 @@ final class SignalEvent extends Model
 
     public const string INGESTION_SOURCE_TRUSTED = 'trusted';
 
+    public const array EXPERIENCE_RECORDING_EVENTS = ['custom.engagement.heatmap_click', 'custom.engagement.heatmap_scroll'];
+
     protected $table = 'signal_events';
 
     protected static string $ownerScopeConfigKey = 'signals.owner';
@@ -64,6 +70,7 @@ final class SignalEvent extends Model
     /** @var list<string> */
     protected $fillable = [
         'tracked_property_id',
+        'consent_id',
         'signal_session_id',
         'signal_identity_id',
         'occurred_at',
@@ -81,19 +88,27 @@ final class SignalEvent extends Model
         'content',
         'term',
         'revenue_minor',
+        'refunded_minor',
+        'active_duration_milliseconds',
         'currency',
         'properties',
         'property_types',
+        'marketing_property_keys',
         'owner_type',
         'owner_id',
     ];
+
+    protected $hidden = ['marketing_property_keys'];
 
     /** @var array<string, string> */
     protected $casts = [
         'occurred_at' => 'immutable_datetime',
         'revenue_minor' => 'integer',
+        'refunded_minor' => 'integer',
+        'active_duration_milliseconds' => 'integer',
         'properties' => 'array',
         'property_types' => 'array',
+        'marketing_property_keys' => 'array',
     ];
 
     /**

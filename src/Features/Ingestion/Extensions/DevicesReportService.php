@@ -7,6 +7,8 @@ namespace AIArmada\Signals\Features\Ingestion\Extensions;
 use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Features\Ingestion\Api\DevicesReportRead;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use Illuminate\Database\Eloquent\Builder;
 
@@ -39,7 +41,7 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
             ->selectRaw('device_type AS id')
             ->selectRaw('device_type')
             ->selectRaw('COUNT(*) as sessions')
-            ->selectRaw('COUNT(DISTINCT signal_identity_id) as visitors')
+            ->selectRaw('COUNT(DISTINCT (' . ReportActor::SESSION_KEY . ')) as visitors')
             ->groupBy('device_type')
             ->orderByDesc('sessions');
     }
@@ -59,7 +61,7 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
             ->selectRaw('browser AS id')
             ->selectRaw('browser')
             ->selectRaw('COUNT(*) as sessions')
-            ->selectRaw('COUNT(DISTINCT signal_identity_id) as visitors')
+            ->selectRaw('COUNT(DISTINCT (' . ReportActor::SESSION_KEY . ')) as visitors')
             ->groupBy('browser')
             ->orderByDesc('sessions');
     }
@@ -79,7 +81,7 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
             ->selectRaw('os AS id')
             ->selectRaw('os')
             ->selectRaw('COUNT(*) as sessions')
-            ->selectRaw('COUNT(DISTINCT signal_identity_id) as visitors')
+            ->selectRaw('COUNT(DISTINCT (' . ReportActor::SESSION_KEY . ')) as visitors')
             ->groupBy('os')
             ->orderByDesc('sessions');
     }
@@ -100,7 +102,7 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
             ->selectRaw('device_brand')
             ->selectRaw('MAX(device_model) as device_model')
             ->selectRaw('COUNT(*) as sessions')
-            ->selectRaw('COUNT(DISTINCT signal_identity_id) as visitors')
+            ->selectRaw('COUNT(DISTINCT (' . ReportActor::SESSION_KEY . ')) as visitors')
             ->groupBy('device_brand')
             ->orderByDesc('sessions');
     }
@@ -141,12 +143,8 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
                 fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
             )
             ->when(
-                filled($from),
-                fn (Builder $query): Builder => $query->whereDate('started_at', '>=', (string) $from)
-            )
-            ->when(
-                filled($until),
-                fn (Builder $query): Builder => $query->whereDate('started_at', '<=', (string) $until)
+                filled($from) || filled($until),
+                fn (Builder $query): Builder => ReportDateRange::apply($query, 'started_at', $from, $until)
             )
             ->when(
                 $excludeBots,

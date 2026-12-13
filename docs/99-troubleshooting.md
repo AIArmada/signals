@@ -6,7 +6,9 @@ title: Troubleshooting
 
 ## No Events Are Ingested
 
-- Confirm `write_key` belongs to an existing `TrackedProperty`.
+- Confirm `write_key` belongs to an existing active `TrackedProperty` in the selected owner context.
+- Confirm the host has issued a live property-scoped analytics grant and supplies its token or the current browser grant revision. Never issue a grant automatically to resolve missing telemetry.
+- An explicit non-null `tracked_property.id` must be a valid UUID of the selected active property; malformed or unavailable IDs fail closed rather than falling back to another property.
 - Confirm `signals.http.prefix` and `signals.http.middleware` match your app routing.
 - Check request validation errors for required fields (`session_identifier`, `path`, `url` for page views).
 
@@ -20,7 +22,7 @@ title: Troubleshooting
 ## Tracker Script Loads But No Data
 
 - Ensure script includes `data-write-key`.
-- If you rendered the script manually, also include `data-anonymous-id` and `data-session-id`.
+- If you rendered the script manually, include `data-anonymous-id`, `data-session-id` and the current consent revision emitted by the host. The write key alone does not authorize observations.
 - Confirm browser can reach `GET /api/signals/tracker.js`.
 - Verify CSP rules allow loading script and posting to ingestion endpoint.
 
@@ -40,7 +42,7 @@ title: Troubleshooting
 
 - Ensure `signals.features.geolocation.enabled` is true.
 - Confirm the rendered tracker script includes `data-enable-geolocation="true"`.
-- Verify the browser granted geolocation permission.
+- Verify the subject granted the separate `precise_location` purpose and the browser granted geolocation permission.
 - Confirm `POST /api/signals/collect/geo` is reachable through the configured Signals HTTP prefix.
 
 ## Cloudflare IP / Country Headers Are Ignored
@@ -64,7 +66,7 @@ title: Troubleshooting
 - Confirm integration toggles are enabled in `signals.integrations.*`. The affiliate lifecycle listeners (`listen_for_created`, `listen_for_program_joined`, `listen_for_fraud_detected`) are opt-in and default to `false`.
 - Verify expected event names/categories in config if customized.
 - Check exception reports for `CommerceSignalRecordingFailed`: the automatic listener reports recoverable recording failures with bounded context (`source_event_class`, `recorder_method`, `phase`, `integration`) instead of throwing, so a malformed source looks like a missing event. A `phase` of `mapping` means listener argument extraction failed; `recording` means the recorder or ingestion failed; `alert_evaluation` means the event was persisted but an immediate or deferred alert evaluation failed. Inside an outer transaction, callback-originated concurrency errors, lost connections, and deadlocks propagate instead of being reported — look at the dispatching caller for those — and so do transaction-control failures and disturbed transaction state in both branches: control-originated failures always propagate unreported, even without an outer transaction, so the no-outer report-and-skip path only applies to terminal callback-originated failures after the ingestor exhausts its bounded retries. A control-originated failure is marked even when the underlying error is recognized, but in the outer-transaction branch a marker with a recognized contention cause is unwrapped to that cause for host retry; only lost-connection and unrecognized control causes cross as the marker itself. A thrown failure whose context carries entry/exit transaction levels means recording observed a leaked level, vanished transaction, or replaced connection: the state change is thrown, never reported here — any original recording failure was already reported and is preserved as the cause — and the host reports what it catches. The retained previous chain is subject to the host application's exception-reporting redaction policy.
-- Confirm exactly one active default-type tracked property exists for the source owner. Zero properties, or two or more (ambiguous), both resolve to no property and the event is skipped without a report. Lifecycle and fraud outputs resolve the property from the persisted affiliate row, so check the affiliate owner tuple.
+- Confirm the source integration’s configured property ID is valid and belongs to the source owner. Without an explicit ID, the normal selection requires exactly one active default-type property unless the integration explicitly provisions a default. Ambiguous properties are not substituted. Verify the live consent grant too. Lifecycle and fraud outputs resolve the property from the persisted affiliate row, so check the affiliate owner tuple.
 - If an outer transaction rolls back, ingestion side effects roll back with it while already-reported recording failures stay reported.
 
 ## Metrics Not Updating
@@ -75,8 +77,8 @@ title: Troubleshooting
 php artisan signals:aggregate-daily --days=2
 ```
 
-- Ensure scheduler is running in production.
-- Daily metrics are stamped with the tracked property's reporting currency and only sum event revenue in that currency. Legacy foreign-currency rows contribute zero instead of inflating the property total; fix the source events rather than converting the rollups.
+- Ensure the scheduler is running `signals:process-inbox`, `signals:process-projections` and the retention commands; use `signals:health` to inspect lag, quarantined receipts and projection freshness. Reprocess an eligible quarantined receipt only with its original live consent revision. Do not rebuild finalized historical buckets from partially retained raw data.
+- Daily metrics are stamped with the tracked property's reporting currency and only sum event revenue in that currency. Rows in another currency contribute zero instead of inflating the property total; fix the source events rather than converting the rollups.
 
 ## Trusted Revenue Rejected For A Foreign Currency
 
@@ -104,10 +106,10 @@ php artisan signals:process-alerts --dry-run
 ```
 
 - Check `is_active`, threshold values, and cooldown windows on `SignalAlertRule`.
-- Revenue rules are currency-explicit. A property-scoped rule uses the property currency; a global revenue rule must set `event_filters.currency` and is rejected on save without it. A legacy rule with no resolvable currency evaluates to `0.0`, and events with a missing or different currency never match.
+- Revenue rules are currency-explicit. A property-scoped rule uses the property currency; a global revenue rule must set `event_filters.currency` and is rejected on save without it. Events with a missing or different currency never match; do not substitute a default reporting currency.
 - If you expected alerts during ingest, confirm `signals.features.alerts.evaluate_on_ingest.enabled` is turned on. On-ingest alert effects run after the outermost transaction commits; if the outer transaction rolls back, no alert job or log escapes.
 - Final delivery failures lock the delivery row inside a transaction and leave `sent` and `dead` rows terminal. Send success and transport-error completion use the same locked reread: a completion that arrives after a terminal transition, or after a newer claim took over, is dropped instead of regressing the row.
-- Never mix `sent_at` and `dead_at` on one delivery: exactly one terminal timestamp is ever set. If both appear, the send raced a final failure on an older build; current builds finalize under a row lock.
+- Never mix `sent_at` and `dead_at` on one delivery: exactly one terminal timestamp is ever set. If both appear, investigate the violated delivery invariant; finalization is serialized under a row lock.
 
 ## Running the Opt-In PostgreSQL Concurrency Tests
 

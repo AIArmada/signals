@@ -5,13 +5,17 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Jobs\ReverseGeocodeSessionJob;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use Carbon\CarbonImmutable;
 
 final readonly class CaptureSignalGeolocation
 {
+    public function __construct(private ReadSignalConsent $grants) {}
+
     /**
      * Persist browser-captured geolocation coordinates onto a session.
      *
@@ -22,7 +26,7 @@ final readonly class CaptureSignalGeolocation
      */
     public function handle(array $payload, TrackedProperty $trackedProperty): void
     {
-        if (! (bool) config('signals.features.geolocation.enabled', true)) {
+        if (! (bool) config('signals.features.geolocation.enabled', false)) {
             return;
         }
 
@@ -51,7 +55,14 @@ final readonly class CaptureSignalGeolocation
 
         OwnerContext::withOwner($owner, function () use ($sessionIdentifier, $trackedProperty, $payload, $latitude, $longitude): void {
             $session = (new SignalSession)->getConnection()->transaction(function () use ($sessionIdentifier, $trackedProperty, $payload, $latitude, $longitude): ?SignalSession {
+                try {
+                    $grant = $this->grants->lock($trackedProperty, $payload, 'precise_location');
+                } catch (SignalConsentDenied) {
+                    return null;
+                }
+
                 $session = SignalSession::query()
+                    ->where('consent_id', $grant->id)
                     ->where('session_identifier', $sessionIdentifier)
                     ->where('tracked_property_id', $trackedProperty->id)
                     ->lockForUpdate()

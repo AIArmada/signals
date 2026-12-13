@@ -1,0 +1,75 @@
+<?php
+
+declare(strict_types=1);
+
+namespace AIArmada\Signals\Features\Reporting\EntryPoints\Http;
+
+use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
+use AIArmada\Signals\Features\Reporting\Api\ReportExportRead;
+use AIArmada\Signals\Features\Reporting\Api\ReportExportRequest;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Gate;
+use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
+
+final class ReportExportController
+{
+    public function index(Request $request, ReportExportRead $exports): JsonResponse
+    {
+        return response()->json(['exports' => $exports->recent($this->authorize($request))])->header('Cache-Control', 'private, no-store');
+    }
+
+    public function create(Request $request, ReportExportRequest $exports): JsonResponse
+    {
+        $requester = $this->authorize($request);
+        abort_if(mb_strlen($request->getContent(), '8bit') > 32768, 413);
+        $data = $request->validate([
+            'from' => ['required', 'string', 'date_format:Y-m-d'],
+            'until' => ['required', 'string', 'date_format:Y-m-d'],
+            'property_id' => ['required', 'uuid'],
+            'segment_id' => ['nullable', 'uuid'],
+            'format' => ['required', 'in:csv,json'],
+            'settings' => ['required', 'array:event_names,metric,field,dimensions,conditions,percentile,limit'],
+        ]);
+
+        try {
+            $query = AnalyticsQuery::fromSettings($data['from'], $data['until'], $data['property_id'], $data['segment_id'] ?? null, $data['settings']);
+            $id = $exports->run($query, $data['format'], $requester);
+        } catch (InvalidArgumentException $exception) {
+            throw ValidationException::withMessages(['settings' => $exception->getMessage()]);
+        }
+
+        return response()->json(['id' => $id, 'status' => 'pending'], 202)->header('Cache-Control', 'private, no-store');
+    }
+
+    public function status(Request $request, string $export, ReportExportRead $exports): JsonResponse
+    {
+        return response()->json($exports->status($export, $this->authorize($request)))->header('Cache-Control', 'private, no-store');
+    }
+
+    public function download(Request $request, string $export, ReportExportRead $exports): Response
+    {
+        $result = $exports->download($export, $this->authorize($request));
+
+        return response($result['content'], 200, [
+            'Content-Type' => $result['format'] === 'csv' ? 'text/csv; charset=UTF-8' : 'application/json',
+            'Content-Disposition' => 'attachment; filename="signals-export.' . $result['format'] . '"',
+            'Cache-Control' => 'private, no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
+    private function authorize(Request $request): Model
+    {
+        abort_unless(config('signals.http.exports_enabled', false), 404);
+        Gate::authorize('signal-report.view');
+        Gate::authorize('signal-report.export');
+        $user = $request->user();
+        abort_unless($user instanceof Model, 403);
+
+        return $user;
+    }
+}

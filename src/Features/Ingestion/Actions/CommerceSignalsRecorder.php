@@ -11,6 +11,7 @@ use AIArmada\Signals\Features\Ingestion\Actions\Recorders\AffiliateNetworkSignal
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\AffiliateSignalRecorder;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\CartSignalRecorder;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\CheckoutSignalRecorder;
+use AIArmada\Signals\Features\Ingestion\Actions\Recorders\DomainLifecycleSignalRecorder;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\FilamentCartSignalRecorder;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\LinkSignalRecorder;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\OrderSignalRecorder;
@@ -18,6 +19,7 @@ use AIArmada\Signals\Features\Ingestion\Actions\Recorders\SignalRecorderSupport;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\VoucherSignalRecorder;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use Carbon\CarbonImmutable;
+use Closure;
 use Illuminate\Database\Eloquent\Model;
 
 /**
@@ -40,14 +42,18 @@ final class CommerceSignalsRecorder
 
     private readonly AffiliateSignalRecorder $affiliates;
 
-    private readonly AffiliateNetworkSignalRecorder $affiliateNetwork;
-
     private readonly LinkSignalRecorder $links;
 
     private readonly SignalRecorderSupport $support;
 
-    public function __construct(ResolveTrackedProperty $trackedPropertyResolver, IngestSignalEvent $ingestSignalEvent)
-    {
+    private readonly DomainLifecycleSignalRecorder $lifecycle;
+
+    /** @param Closure(): AffiliateNetworkSignalRecorder $affiliateNetwork */
+    public function __construct(
+        ResolveTrackedProperty $trackedPropertyResolver,
+        IngestSignalEvent $ingestSignalEvent,
+        private readonly Closure $affiliateNetwork,
+    ) {
         $this->support = new SignalRecorderSupport($trackedPropertyResolver, $ingestSignalEvent);
         $this->checkout = new CheckoutSignalRecorder($this->support);
         $this->orders = new OrderSignalRecorder($this->support);
@@ -55,8 +61,8 @@ final class CommerceSignalsRecorder
         $this->filamentCart = new FilamentCartSignalRecorder($this->support);
         $this->vouchers = new VoucherSignalRecorder($this->support);
         $this->affiliates = new AffiliateSignalRecorder($this->support);
-        $this->affiliateNetwork = new AffiliateNetworkSignalRecorder($this->support);
         $this->links = new LinkSignalRecorder($this->support);
+        $this->lifecycle = new DomainLifecycleSignalRecorder($this->support);
     }
 
     public function recordCheckoutCompleted(Model $session): ?SignalEvent
@@ -69,29 +75,29 @@ final class CommerceSignalsRecorder
         return $this->checkout->recordStarted($session);
     }
 
-    public function recordOrderPaid(Model $order, string $transactionId, string $gateway, int $amount): ?SignalEvent
+    public function recordOrderPaid(Model $order, string $transactionId, string $gateway, int $amount, string $occurredAt): ?SignalEvent
     {
-        return $this->orders->recordPaid($order, $transactionId, $gateway, $amount);
+        return $this->orders->recordPaid($order, $transactionId, $gateway, $amount, $occurredAt);
     }
 
-    public function recordOrderRefunded(Model $order, string $refundId, int $amount, ?string $reason = null): ?SignalEvent
+    public function recordOrderRefunded(Model $order, string $refundId, int $amount, string $occurredAt, ?string $reason = null): ?SignalEvent
     {
-        return $this->orders->recordRefunded($order, $refundId, $amount, $reason);
+        return $this->orders->recordRefunded($order, $refundId, $amount, $occurredAt, $reason);
     }
 
-    public function recordCartItemAdded(object $cart, object $item): ?SignalEvent
+    public function recordCartItemAdded(object $cart, object $item, object $event): ?SignalEvent
     {
-        return $this->cart->recordItemAdded($cart, $item);
+        return $this->cart->recordItemAdded($cart, $item, $event);
     }
 
-    public function recordCartItemRemoved(object $cart, object $item): ?SignalEvent
+    public function recordCartItemRemoved(object $cart, object $item, object $event): ?SignalEvent
     {
-        return $this->cart->recordItemRemoved($cart, $item);
+        return $this->cart->recordItemRemoved($cart, $item, $event);
     }
 
-    public function recordCartCleared(object $cart): ?SignalEvent
+    public function recordCartCleared(object $cart, object $event): ?SignalEvent
     {
-        return $this->cart->recordCleared($cart);
+        return $this->cart->recordCleared($cart, $event);
     }
 
     public function recordCartSnapshotSynced(object $event): ?SignalEvent
@@ -126,14 +132,14 @@ final class CommerceSignalsRecorder
         );
     }
 
-    public function recordVoucherApplied(object $cart, object $voucher): ?SignalEvent
+    public function recordVoucherApplied(object $cart, object $voucher, object $event): ?SignalEvent
     {
-        return $this->vouchers->recordApplied($cart, $voucher);
+        return $this->vouchers->recordApplied($cart, $voucher, $event);
     }
 
-    public function recordVoucherRemoved(object $cart, object $voucher): ?SignalEvent
+    public function recordVoucherRemoved(object $cart, object $voucher, object $event): ?SignalEvent
     {
-        return $this->vouchers->recordRemoved($cart, $voucher);
+        return $this->vouchers->recordRemoved($cart, $voucher, $event);
     }
 
     public function recordAffiliateAttributed(object $attribution): ?SignalEvent
@@ -163,32 +169,37 @@ final class CommerceSignalsRecorder
 
     public function recordOfferCreated(object $event): ?SignalEvent
     {
-        return $this->affiliateNetwork->recordOfferCreated($event);
+        return ($this->affiliateNetwork)()->recordOfferCreated($event);
     }
 
     public function recordOfferUpdated(object $event): ?SignalEvent
     {
-        return $this->affiliateNetwork->recordOfferUpdated($event);
+        return ($this->affiliateNetwork)()->recordOfferUpdated($event);
     }
 
     public function recordApplicationSubmitted(object $event): ?SignalEvent
     {
-        return $this->affiliateNetwork->recordApplicationSubmitted($event);
+        return ($this->affiliateNetwork)()->recordApplicationSubmitted($event);
     }
 
     public function recordApplicationApproved(object $event): ?SignalEvent
     {
-        return $this->affiliateNetwork->recordApplicationApproved($event);
+        return ($this->affiliateNetwork)()->recordApplicationApproved($event);
     }
 
     public function recordNetworkConversionRecorded(object $event): ?SignalEvent
     {
-        return $this->affiliateNetwork->recordNetworkConversion($event);
+        return ($this->affiliateNetwork)()->recordNetworkConversion($event);
     }
 
     public function recordLinkClicked(Model $link, Model $click): ?SignalEvent
     {
         return $this->links->recordClicked($link, $click);
+    }
+
+    public function recordDomainLifecycle(object $event): ?SignalEvent
+    {
+        return $this->lifecycle->record($event);
     }
 
     /**
@@ -206,19 +217,27 @@ final class CommerceSignalsRecorder
         }
 
         return $this->support->ingest($trackedProperty, [
+            'consent_token' => $data['consent_token'] ?? null,
             'event_name' => $eventName,
             'event_category' => $data['event_category'] ?? 'commerce',
             'occurred_at' => $this->support->timestampValue($data['occurred_at'] ?? CarbonImmutable::now()),
             'revenue_minor' => $data['revenue_minor'] ?? 0,
-            'currency' => (string) ($data['currency'] ?? config('signals.defaults.currency', 'MYR')),
+            'refunded_minor' => $data['refunded_minor'] ?? 0,
+            'source_event_id' => $data['source_event_id'] ?? null,
+            'idempotency_key' => $data['idempotency_key'] ?? null,
+            'currency' => (string) ($data['currency'] ?? $trackedProperty->currency),
             'external_id' => $data['external_id'] ?? null,
             'anonymous_id' => $data['anonymous_id'] ?? null,
             'properties' => $data['properties'] ?? array_filter(
                 $data,
                 static fn (mixed $value, string | int $key): bool => ! in_array($key, [
+                    'consent_token',
                     'event_category',
                     'occurred_at',
                     'revenue_minor',
+                    'refunded_minor',
+                    'source_event_id',
+                    'idempotency_key',
                     'currency',
                     'external_id',
                     'anonymous_id',

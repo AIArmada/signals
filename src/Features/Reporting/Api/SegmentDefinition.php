@@ -10,5 +10,8 @@ final readonly class SegmentDefinition
     public function __construct(
         public ?array $conditions,
         public string $matchType,
+        public string $membershipType = 'event',
+        public int $lookbackDays = 30,
+        public int $minimumEvents = 1,
     ) {}
 }

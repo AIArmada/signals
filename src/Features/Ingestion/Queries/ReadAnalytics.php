@@ -1,0 +1,279 @@
+<?php
+
+declare(strict_types=1);
+
+namespace AIArmada\Signals\Features\Ingestion\Queries;
+
+use AIArmada\CommerceSupport\Support\IdentifierExpression;
+use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
+use AIArmada\Signals\Features\Ingestion\Api\AnalyticsRead;
+use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
+use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
+use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
+use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Support\SignalCondition;
+use Carbon\CarbonImmutable;
+use Illuminate\Database\Query\Builder;
+use Illuminate\Database\Query\JoinClause;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
+
+final readonly class ReadAnalytics implements AnalyticsRead
+{
+    public function __construct(private SignalSegmentReportFilter $segments) {}
+
+    public function query(AnalyticsQuery $specification): array
+    {
+        return $this->read($specification, $specification->limit);
+    }
+
+    public function queryForExport(AnalyticsQuery $specification): array
+    {
+        $specification->assertExportable();
+
+        return $this->read($specification, 10000);
+    }
+
+    /** @return array{rows: list<array{dimensions: array<string, string|null>, value: string|null}>, truncated: bool, currency: string|null} */
+    private function read(AnalyticsQuery $specification, int $limit): array
+    {
+        OwnerContext::assertResolvedOrExplicitGlobal(OwnerContext::resolve(), 'Signals analytics requires an owner context or explicit global context.');
+        if (! config('signals.features.monetary.enabled', true) && in_array($specification->field, ['revenue_minor', 'refunded_minor', 'net_revenue_minor'], true)) {
+            throw new InvalidArgumentException('Monetary reporting is disabled.');
+        }
+
+        if ($specification->propertyId !== null && ! Str::isUuid($specification->propertyId)) {
+            throw new InvalidArgumentException('Invalid tracked property identifier.');
+        }
+
+        $property = $specification->propertyId === null ? null : TrackedProperty::query()->forOwner()->whereKey($specification->propertyId)->firstOrFail();
+        $heatmap = in_array('heatmap_cell', $specification->dimensions, true) || in_array('scroll_depth', $specification->dimensions, true);
+        $query = SignalEvent::query()->forOwner();
+
+        if (! $heatmap) {
+            $query = $this->segments->applyToEventQuery($query, $specification->segmentId);
+        }
+
+        if ($property !== null) {
+            $query->where('tracked_property_id', $property->id);
+        }
+
+        if ($specification->eventNames !== []) {
+            $query->whereIn('event_name', $specification->eventNames);
+        }
+
+        $query = $property === null
+            ? ReportDateRange::apply($query, 'occurred_at', $specification->from, $specification->until)
+            : ReportDateRange::forProperty($query, 'occurred_at', $specification->from, $specification->until, $property);
+        $base = SignalCondition::applyToQuery($query, $specification->conditions)->toBase();
+
+        $preciseGeography = array_intersect($specification->dimensions, AnalyticsQuery::PRECISE_GEOGRAPHY) !== [];
+        $sessionDimensions = array_intersect([...$specification->dimensions, $specification->field], AnalyticsQuery::SESSION_DIMENSIONS);
+
+        if ($sessionDimensions !== []) {
+            $this->joinSessions($base, $preciseGeography);
+
+            if ($preciseGeography) {
+                foreach ($specification->dimensions as $dimension) {
+                    $base->whereNotNull($this->dimension($dimension));
+                }
+
+                $base->havingRaw('COUNT(DISTINCT consent_id) >= 5');
+            }
+        }
+
+        foreach ($specification->dimensions as $index => $dimension) {
+            $alias = $index === 0 ? 'dimension_0' : 'dimension_1';
+
+            if ($dimension === 'day') {
+                $base->selectRaw('timezone(?, occurred_at)::date AS ' . $alias, [$property?->timezone]);
+            } else {
+                $base->selectRaw($this->dimension($dimension) . ' AS ' . $alias);
+            }
+
+            $base->groupByRaw($index === 0 ? '1' : '2');
+        }
+
+        [$expression, $bindings] = $this->metric($specification, $property?->timezone);
+        $base->selectRaw($expression . ' AS metric_value', $bindings);
+
+        if ($heatmap) {
+            $event = new SignalEvent;
+            $grants = SignalConsent::query()->forOwner();
+            $grant = $grants->getModel();
+            $grants->selectRaw('1')->where('status', 'granted')->where('expires_at', '>', CarbonImmutable::now())
+                ->whereJsonContains('purposes', 'analytics')->whereJsonContains('purposes', 'experience_recording')
+                ->whereColumn($grant->qualifyColumn('id'), $event->qualifyColumn('consent_id'))
+                ->whereColumn($grant->qualifyColumn('tracked_property_id'), $event->qualifyColumn('tracked_property_id'))
+                ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_type'), $event->qualifyColumn('owner_type')]))
+                ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_id'), $event->qualifyColumn('owner_id')]));
+
+            $base->whereExists($grants->toBase())->whereNotNull('signal_identity_id')
+                ->whereRaw(in_array('heatmap_cell', $specification->dimensions, true) ? "properties->>'heatmap_cell' IS NOT NULL" : "properties->>'depth_percent' IS NOT NULL")
+                ->havingRaw('COUNT(DISTINCT consent_id) >= 5');
+        }
+
+        if ($specification->dimensions !== []) {
+            if (in_array('day', $specification->dimensions, true)) {
+                $base->orderBy($specification->dimensions[0] === 'day' ? 'dimension_0' : 'dimension_1');
+            } else {
+                $base->orderByRaw('metric_value DESC NULLS LAST');
+            }
+
+            $base->orderBy('dimension_0');
+
+            if (count($specification->dimensions) === 2) {
+                $base->orderBy('dimension_1');
+            }
+        }
+
+        $results = $base->limit($limit + 1)->get();
+        $rows = [];
+
+        foreach ($results->take($limit) as $result) {
+            $dimensions = [];
+
+            foreach ($specification->dimensions as $index => $dimension) {
+                $value = $index === 0 ? $result->dimension_0 : $result->dimension_1;
+                $dimensions[$dimension] = $value === null ? null : (string) $value;
+            }
+
+            $rows[] = ['dimensions' => $dimensions, 'value' => $result->metric_value === null ? null : (string) $result->metric_value];
+        }
+
+        return ['rows' => $rows, 'truncated' => $results->count() > $limit, 'currency' => $property?->currency];
+    }
+
+    private function joinSessions(Builder $query, bool $precise): void
+    {
+        $sessions = SignalSession::query()->forOwner();
+        $session = $sessions->getModel();
+        $event = new SignalEvent;
+        $sessions->select([
+            'id as dimension_session_id', 'tracked_property_id as dimension_property_id',
+            'owner_type as dimension_owner_type', 'owner_id as dimension_owner_id',
+            'consent_id as dimension_consent_id', 'country_code as approximate_country',
+            'country_source as approximate_country_source', 'device_type as session_device_type',
+            'browser as session_browser', 'os as session_os',
+        ]);
+
+        if ($precise) {
+            if (! config('signals.features.geolocation.enabled', false) || ! config('signals.features.geolocation.reverse_geocode.enabled', false)) {
+                throw new InvalidArgumentException('Resolved geography is disabled.');
+            }
+
+            $grants = SignalConsent::query()->forOwner();
+            $grant = $grants->getModel();
+            $grants->selectRaw('1')->where('status', 'granted')->where('expires_at', '>', CarbonImmutable::now())
+                ->whereJsonContains('purposes', 'analytics')->whereJsonContains('purposes', 'precise_location')
+                ->whereColumn($grant->qualifyColumn('id'), $session->qualifyColumn('consent_id'))
+                ->whereColumn($grant->qualifyColumn('tracked_property_id'), $session->qualifyColumn('tracked_property_id'))
+                ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_type'), $session->qualifyColumn('owner_type')]))
+                ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_id'), $session->qualifyColumn('owner_id')]))
+                ->whereColumn($session->qualifyColumn('geolocation_captured_at'), '>=', $grant->qualifyColumn('decided_at'));
+
+            $sessions->addSelect(['resolved_country_code as resolved_country', 'resolved_state as resolved_region', 'resolved_city as resolved_city'])
+                ->whereExists($grants->toBase());
+        }
+
+        $query->leftJoinSub($sessions->toBase(), 'session_dimensions', function (JoinClause $join) use ($event): void {
+            $join->on($event->qualifyColumn('signal_session_id'), '=', 'session_dimensions.dimension_session_id')
+                ->on($event->qualifyColumn('tracked_property_id'), '=', 'session_dimensions.dimension_property_id')
+                ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$event->qualifyColumn('owner_type'), 'session_dimensions.dimension_owner_type']))
+                ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$event->qualifyColumn('owner_id'), 'session_dimensions.dimension_owner_id']))
+                ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$event->qualifyColumn('consent_id'), 'session_dimensions.dimension_consent_id']));
+        });
+    }
+
+    /** @return literal-string */
+    private function dimension(string $dimension): string
+    {
+        return match ($dimension) {
+            'event_name' => 'event_name',
+            'event_category' => 'event_category',
+            'tracked_property_id' => 'tracked_property_id',
+            'path' => 'path',
+            'source' => 'source',
+            'medium' => 'medium',
+            'campaign' => 'campaign',
+            'currency' => 'currency',
+            'heatmap_cell' => "CASE WHEN event_name = 'custom.engagement.heatmap_click' THEN properties->>'heatmap_cell' END",
+            'scroll_depth' => "CASE WHEN event_name = 'custom.engagement.heatmap_scroll' THEN properties->>'depth_percent' END",
+            'viewport_class' => "properties->>'viewport_class'",
+            'page_version' => "properties->>'page_version'",
+            'metric_name' => "properties->>'metric_name'",
+            'metric_unit' => "properties->>'metric_unit'",
+            'release_version' => "properties->>'release_version'",
+            'client_platform' => "properties->>'client_platform'",
+            'app_version' => "properties->>'app_version'",
+            'app_build' => "properties->>'app_build'",
+            'screen' => "properties->>'screen'",
+            'network_type' => "properties->>'network_type'",
+            'interaction_key' => "properties->>'interaction_key'",
+            'error_kind' => "properties->>'error_kind'",
+            'approximate_country' => 'approximate_country',
+            'country_source' => 'approximate_country_source',
+            'resolved_country' => 'resolved_country',
+            'region' => 'resolved_region',
+            'city' => 'resolved_city',
+            'device_type' => 'session_device_type',
+            'browser' => 'session_browser',
+            'os' => 'session_os',
+            default => throw new InvalidArgumentException('Unsupported analytics dimension.'),
+        };
+    }
+
+    /** @return array{literal-string, list<string|float>} */
+    private function metric(AnalyticsQuery $specification, ?string $timezone): array
+    {
+        return match ($specification->metric) {
+            'count' => ['COUNT(*)', []],
+            'visitors' => ['COUNT(DISTINCT (' . ReportActor::EVENT_KEY . '))', []],
+            'sessions' => ['COUNT(DISTINCT (tracked_property_id, signal_session_id)) FILTER (WHERE signal_session_id IS NOT NULL)', []],
+            'conversions' => ["COUNT(*) FILTER (WHERE event_category = 'conversion')", []],
+            'conversion_rate' => ['COALESCE(ROUND(100.0 * ' . ReportActor::CONVERTED_VISITORS . ' / NULLIF(COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')), 0), 2), 0)', []],
+            'event_ratio' => ['ROUND(COUNT(*) FILTER (WHERE event_name = ?)::numeric / NULLIF(COUNT(*) FILTER (WHERE event_name = ?), 0), 6)', [$specification->eventNames[0] ?? '', $specification->eventNames[1] ?? '']],
+            'frequency' => ['ROUND(COUNT(*)::numeric / NULLIF(COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')), 0), 6)', []],
+            'dau_wau', 'dau_mau' => ['ROUND(100.0 * COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) FILTER (WHERE occurred_at >= timezone(?, ?::date::timestamp)) / NULLIF(COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')), 0), 2)', [$timezone ?? 'UTC', $specification->until]],
+            'distinct' => ['COUNT(DISTINCT ' . $this->dimension($specification->field ?? '') . ')', []],
+            default => $this->numericMetric($specification),
+        };
+    }
+
+    /** @return array{literal-string, list<string|float>} */
+    private function numericMetric(AnalyticsQuery $specification): array
+    {
+        [$expression, $bindings] = match ($specification->field) {
+            'active_duration_milliseconds' => ['active_duration_milliseconds', []],
+            'revenue_minor' => ['revenue_minor', []],
+            'refunded_minor' => ['refunded_minor', []],
+            'net_revenue_minor' => ['(revenue_minor - refunded_minor)', []],
+            default => $this->propertyExpression($specification->field ?? ''),
+        };
+
+        return match ($specification->metric) {
+            'sum' => ['SUM(' . $expression . ')', $bindings],
+            'avg' => ['AVG(' . $expression . ')', $bindings],
+            'min' => ['MIN(' . $expression . ')', $bindings],
+            'max' => ['MAX(' . $expression . ')', $bindings],
+            'median' => ['PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY ' . $expression . ')', $bindings],
+            'percentile' => ['PERCENTILE_CONT(CAST(? AS double precision)) WITHIN GROUP (ORDER BY ' . $expression . ')', [$specification->percentile / 100, ...$bindings]],
+            default => throw new InvalidArgumentException('Unsupported analytics metric.'),
+        };
+    }
+
+    /** @return array{literal-string, list<string>} */
+    private function propertyExpression(string $field): array
+    {
+        $segments = SignalCondition::propertySegments($field);
+
+        if ($segments === null) {
+            throw new InvalidArgumentException('Invalid analytics property path.');
+        }
+
+        $path = '{' . implode(',', $segments) . '}';
+
+        return ["CASE WHEN jsonb_typeof(properties #> CAST(? AS text[])) = 'number' THEN (properties #>> CAST(? AS text[]))::numeric END", [$path, $path]];
+    }
+}

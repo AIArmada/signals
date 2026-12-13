@@ -19,12 +19,19 @@ use InvalidArgumentException;
  * @property string|null $owner_id
  * @property string $date
  * @property int $unique_identities
+ * @property int $unique_visitors
+ * @property int $unlinked_visitors
  * @property int $sessions
  * @property int $bounced_sessions
  * @property int $page_views
+ * @property int $screen_views
  * @property int $events
  * @property int $conversions
+ * @property int $converted_visitors
+ * @property int $unlinked_converted_visitors
+ * @property int $active_duration_milliseconds
  * @property int $revenue_minor
+ * @property int $refunded_minor
  * @property string $currency
  */
 final class SignalDailyMetric extends Model
@@ -42,12 +49,19 @@ final class SignalDailyMetric extends Model
         'tracked_property_id',
         'date',
         'unique_identities',
+        'unique_visitors',
+        'unlinked_visitors',
         'sessions',
         'bounced_sessions',
         'page_views',
+        'screen_views',
         'events',
         'conversions',
+        'converted_visitors',
+        'unlinked_converted_visitors',
+        'active_duration_milliseconds',
         'revenue_minor',
+        'refunded_minor',
         'currency',
         'owner_type',
         'owner_id',
@@ -56,12 +70,19 @@ final class SignalDailyMetric extends Model
     /** @var array<string, string> */
     protected $casts = [
         'unique_identities' => 'integer',
+        'unique_visitors' => 'integer',
+        'unlinked_visitors' => 'integer',
         'sessions' => 'integer',
         'bounced_sessions' => 'integer',
         'page_views' => 'integer',
+        'screen_views' => 'integer',
         'events' => 'integer',
         'conversions' => 'integer',
+        'converted_visitors' => 'integer',
+        'unlinked_converted_visitors' => 'integer',
+        'active_duration_milliseconds' => 'integer',
         'revenue_minor' => 'integer',
+        'refunded_minor' => 'integer',
         'date' => 'date:Y-m-d',
     ];
 
@@ -79,7 +100,7 @@ final class SignalDailyMetric extends Model
             $propertyCurrency = app(TelemetryRead::class)->propertyCurrencyForWrite((string) $metric->tracked_property_id);
             $metricCurrency = SignalCurrency::normalize($metric->currency);
 
-            if ($metricCurrency !== null && $metricCurrency !== $propertyCurrency && (int) $metric->revenue_minor !== 0) {
+            if ($metricCurrency !== null && $metricCurrency !== $propertyCurrency && ((int) $metric->revenue_minor !== 0 || (int) ($metric->refunded_minor ?? 0) !== 0)) {
                 throw new InvalidArgumentException(sprintf(
                     'Signal daily metric revenue in [%s] cannot be recorded on a tracked property reporting in [%s].',
                     $metricCurrency,

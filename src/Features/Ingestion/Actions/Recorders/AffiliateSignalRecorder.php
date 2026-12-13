@@ -49,6 +49,8 @@ final class AffiliateSignalRecorder
             'anonymous_id' => $cartIdentifier,
             'session_identifier' => $this->support->buildAffiliateSessionIdentifier($cartIdentifier, $record->cartInstance),
             'occurred_at' => $record->occurredAt,
+            'idempotency_key' => 'affiliate-attributed:' . $reference->id,
+            'source_event_id' => $reference->id,
             'path' => $record->landingUrl,
             'url' => $record->landingUrl,
             'referrer' => $record->referrerUrl,

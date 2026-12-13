@@ -4,120 +4,149 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Actions\Recorders;
 
+use AIArmada\AffiliateNetwork\Events\ApplicationApproved;
+use AIArmada\AffiliateNetwork\Events\ApplicationSubmitted;
+use AIArmada\AffiliateNetwork\Events\NetworkConversionRecorded;
+use AIArmada\AffiliateNetwork\Events\OfferCreated;
+use AIArmada\AffiliateNetwork\Events\OfferUpdated;
+use AIArmada\AffiliateNetwork\Features\Catalog\Api\OfferSignalReader;
+use AIArmada\AffiliateNetwork\Features\Enrollment\Api\ApplicationSignalReader;
+use AIArmada\AffiliateNetwork\Features\Ledger\Api\ConversionSignalReader;
+use AIArmada\AffiliateNetwork\Features\Sites\Api\SitesApi;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
-use BackedEnum;
-use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Str;
 
-final class AffiliateNetworkSignalRecorder
+final readonly class AffiliateNetworkSignalRecorder
 {
-    public function __construct(private readonly SignalRecorderSupport $support) {}
+    public function __construct(
+        private SignalRecorderSupport $support,
+        private ConversionSignalReader $conversions,
+        private OfferSignalReader $offers,
+        private ApplicationSignalReader $applications,
+        private SitesApi $sites,
+    ) {}
 
-    public function recordOfferCreated(object $subject, int $revenueMinor = 0): ?SignalEvent
+    public function recordOfferCreated(object $event): ?SignalEvent
     {
-        return $this->record($subject, 'offer.created', 'affiliate_network', $revenueMinor);
+        return $event instanceof OfferCreated ? $this->offer($event, 'offer.created') : null;
     }
 
-    public function recordOfferUpdated(object $subject, int $revenueMinor = 0): ?SignalEvent
+    public function recordOfferUpdated(object $event): ?SignalEvent
     {
-        return $this->record($subject, 'offer.updated', 'affiliate_network', $revenueMinor);
+        return $event instanceof OfferUpdated ? $this->offer($event, 'offer.updated') : null;
     }
 
-    public function recordApplicationSubmitted(object $subject, int $revenueMinor = 0): ?SignalEvent
+    public function recordApplicationSubmitted(object $event): ?SignalEvent
     {
-        return $this->record($subject, 'application.submitted', 'affiliate_network', $revenueMinor);
+        return $event instanceof ApplicationSubmitted ? $this->application($event, 'application.submitted') : null;
     }
 
-    public function recordApplicationApproved(object $subject, int $revenueMinor = 0): ?SignalEvent
+    public function recordApplicationApproved(object $event): ?SignalEvent
     {
-        return $this->record($subject, 'application.approved', 'affiliate_network', $revenueMinor);
+        return $event instanceof ApplicationApproved ? $this->application($event, 'application.approved') : null;
     }
 
-    public function recordNetworkConversion(object $subject, int $revenueMinor = 0): ?SignalEvent
+    public function recordNetworkConversion(object $event): ?SignalEvent
     {
-        return $this->record($subject, 'network.conversion.recorded', 'affiliate_network', $revenueMinor);
-    }
-
-    private function record(object $subject, string $eventName, string $category, int $revenueMinor): ?SignalEvent
-    {
-        if ($subject instanceof Model) {
-            return $this->recordModel($subject, $eventName, $category, $revenueMinor);
-        }
-
-        return $this->recordEvent($subject, $eventName, $category, $revenueMinor);
-    }
-
-    private function recordModel(Model $subject, string $eventName, string $category, int $revenueMinor): ?SignalEvent
-    {
-        $ownerType = $this->support->stringValue($subject->getAttribute('owner_type'))
-            ?? $this->support->stringValue($subject->getAttribute('ownerType'));
-        $ownerId = $this->support->stringValue($subject->getAttribute('owner_id'))
-            ?? $this->support->stringValue($subject->getAttribute('ownerId'));
-        $trackedProperty = $this->support->resolveTrackedPropertyForOwnerReference($ownerType, $ownerId, null, 'affiliate_network');
-
-        if ($trackedProperty === null) {
+        if (! $event instanceof NetworkConversionRecorded || ! Str::isUuid($event->leg->id)) {
             return null;
         }
 
-        return $this->support->ingest($trackedProperty, [
-            'event_name' => $eventName,
-            'event_category' => $category,
-            'occurred_at' => now()->toAtomString(),
-            'revenue_minor' => $revenueMinor,
-            'currency' => (string) config('signals.defaults.currency', 'MYR'),
-            'properties' => array_filter([
-                'subject_id' => $this->support->stringValue($subject->getKey()),
-                'status' => $this->statusValue($subject->getAttribute('status')),
-            ], static fn (mixed $value): bool => $value !== null),
-        ]);
-    }
+        $leg = $this->conversions->findSignalConversion($event->leg->id);
 
-    private function recordEvent(object $event, string $eventName, string $category, int $revenueMinor): ?SignalEvent
-    {
-        $leg = $this->property($event, 'leg');
-
-        $ownerType = $this->support->stringValue($this->property($event, 'ownerType'));
-        $ownerId = $this->support->stringValue($this->property($event, 'ownerId'));
-        $trackedProperty = $this->support->resolveTrackedPropertyForOwnerReference($ownerType, $ownerId, null, 'affiliate_network');
-
-        if ($trackedProperty === null) {
+        if ($leg === null || $leg['site_id'] === null || $leg['offer_id'] !== $event->leg->offerId
+            || $leg['affiliate_id'] !== $event->leg->affiliateId || $leg['site_id'] !== $event->leg->siteId) {
             return null;
         }
 
-        $subjectId = $this->support->stringValue($this->property($event, 'offerId'))
-            ?? $this->support->stringValue($this->property($event, 'applicationId'))
-            ?? $this->support->stringValue($this->property($leg, 'id'));
+        $offer = $this->offers->findSignalOffer($leg['offer_id']);
 
-        $status = $this->statusValue($this->property($event, 'status'))
-            ?? $this->statusValue($this->property($leg, 'status'));
-
-        $counterRevenue = $this->support->optionalPublicInt($event, 'counterRevenueMinor') ?? $revenueMinor;
-        $currency = $this->support->stringValue($this->property($event, 'currency'))
-            ?? (string) config('signals.defaults.currency', 'MYR');
-
-        return $this->support->ingest($trackedProperty, [
-            'event_name' => $eventName,
-            'event_category' => $category,
-            'occurred_at' => now()->toAtomString(),
-            'revenue_minor' => $counterRevenue,
-            'currency' => $currency,
-            'properties' => array_filter([
-                'subject_id' => $subjectId,
-                'status' => $status,
-            ], static fn (mixed $value): bool => $value !== null),
-        ]);
-    }
-
-    private function property(object $subject, string $property): mixed
-    {
-        return property_exists($subject, $property) ? $subject->{$property} : null;
-    }
-
-    private function statusValue(mixed $value): ?string
-    {
-        if ($value instanceof BackedEnum) {
-            return (string) $value->value;
+        if ($offer === null || $offer['site_id'] !== $leg['site_id']) {
+            return null;
         }
 
-        return $this->support->normalizeStateValue($value);
+        $site = $this->sites->findByIdUnscoped($leg['site_id']);
+
+        if ($site === null || (($event->ownerType !== null || $event->ownerId !== null)
+            && ($event->ownerType !== $site->ownerType || (string) $event->ownerId !== (string) $site->ownerId))) {
+            return null;
+        }
+
+        return $this->record('network.conversion.recorded', $event->leg->id, $event->leg->id, $leg['occurred_at'], $leg['status'], $site->ownerType, $site->ownerId);
+    }
+
+    private function offer(OfferCreated | OfferUpdated $event, string $name): ?SignalEvent
+    {
+        if (! Str::isUuid($event->offerId)) {
+            return null;
+        }
+
+        $offer = $this->offers->findSignalOffer($event->offerId);
+
+        if ($offer === null || $offer['site_id'] !== $event->siteId || $offer['status'] !== $event->status) {
+            return null;
+        }
+
+        $at = $event instanceof OfferCreated ? $offer['created_at'] : $offer['updated_at'];
+        $site = $this->sites->findByIdUnscoped($offer['site_id']);
+
+        if ($site === null || $event->occurredAt !== $at || $event->ownerType !== $site->ownerType || (string) $event->ownerId !== (string) $site->ownerId) {
+            return null;
+        }
+
+        $key = $event instanceof OfferUpdated ? $event->occurrenceId : $event->offerId;
+
+        return $this->record($name, $event->offerId, $key, $at, $offer['status'], $site->ownerType, $site->ownerId);
+    }
+
+    private function application(ApplicationSubmitted | ApplicationApproved $event, string $name): ?SignalEvent
+    {
+        if (! Str::isUuid($event->applicationId)) {
+            return null;
+        }
+
+        $application = $this->applications->findSignalApplication($event->applicationId);
+
+        if ($application === null || $application['offer_id'] !== $event->offerId || $application['affiliate_id'] !== $event->affiliateId
+            || $application['status'] !== $event->status || ($event instanceof ApplicationApproved && $application['status'] !== 'approved')) {
+            return null;
+        }
+
+        $at = $event instanceof ApplicationApproved ? $application['approved_at'] : $application['updated_at'];
+        $offer = $this->offers->findSignalOffer($application['offer_id']);
+
+        if ($at === null || $offer === null || $offer['site_id'] !== $event->siteId) {
+            return null;
+        }
+
+        $site = $this->sites->findByIdUnscoped($offer['site_id']);
+
+        if ($site === null || $event->occurredAt !== $at || $event->ownerType !== $site->ownerType || (string) $event->ownerId !== (string) $site->ownerId) {
+            return null;
+        }
+
+        $key = $event instanceof ApplicationSubmitted ? $event->occurrenceId : hash('sha256', $event->applicationId . ':' . $at);
+
+        return $this->record($name, $event->applicationId, $key, $at, $application['status'], $site->ownerType, $site->ownerId);
+    }
+
+    private function record(string $name, string $subjectId, string $key, string $at, string $status, ?string $ownerType, string | int | null $ownerId): ?SignalEvent
+    {
+        $property = $this->support->resolveTrackedPropertyForOwnerReference($ownerType, $ownerId, source: 'affiliate_network');
+
+        if ($property === null) {
+            return null;
+        }
+
+        return $this->support->ingest($property, [
+            'event_name' => $name,
+            'event_category' => 'affiliate_network',
+            'occurred_at' => $at,
+            'source_event_id' => $key,
+            'idempotency_key' => $name . ':' . $key,
+            'revenue_minor' => 0,
+            'currency' => $property->currency,
+            'properties' => ['subject_id' => $subjectId, 'status' => $status],
+        ]);
     }
 }

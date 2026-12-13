@@ -12,6 +12,10 @@ final class FilamentCartSignalRecorder
 
     public function record(object $event, string $eventName): ?SignalEvent
     {
+        if (! $this->support->isEventRecordingEnabled($eventName)) {
+            return null;
+        }
+
         $ownerType = $this->support->optionalPublicScalar($event, 'ownerType');
         $ownerId = $this->support->optionalPublicScalar($event, 'ownerId');
         $trackedProperty = $this->support->resolveTrackedPropertyForOwnerReference($ownerType, $ownerId, null, 'filament_cart');
@@ -36,6 +40,7 @@ final class FilamentCartSignalRecorder
             'revenue_minor' => 0,
             'currency' => $currency,
             'source_event_id' => $sourceEventId,
+            'idempotency_key' => $eventName . ':' . hash('sha256', $sourceEventId),
             'properties' => array_filter([
                 'source_event_id' => $sourceEventId,
                 'cart_id' => $this->support->optionalPublicScalar($event, 'cartId'),

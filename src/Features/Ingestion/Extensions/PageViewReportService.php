@@ -6,6 +6,8 @@ namespace AIArmada\Signals\Features\Ingestion\Extensions;
 
 use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
@@ -33,28 +35,15 @@ final class PageViewReportService implements ReportInterface
         ?CarbonImmutable $from = null,
         ?CarbonImmutable $until = null,
     ): Builder {
-        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId)
+        return $this->baseQuery($trackedPropertyId, $from?->toDateString(), $until?->toDateString(), $signalSegmentId)
             ->select('tracked_property_id')
             ->selectRaw('MIN(CAST(id AS text)) as id')
             ->selectRaw("COALESCE(path, '/') as page_path")
             ->selectRaw('MAX(url) as page_url')
             ->selectRaw('COUNT(*) as views')
-            ->selectRaw('COUNT(DISTINCT COALESCE(signal_identity_id, signal_session_id, id)) as visitors')
+            ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
             ->selectRaw('MIN(occurred_at) as first_seen_at')
             ->selectRaw('MAX(occurred_at) as last_seen_at')
-            ->where('event_category', 'page_view')
-            ->when(
-                filled($trackedPropertyId),
-                fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
-            )
-            ->when(
-                $from,
-                fn (Builder $query, CarbonImmutable $date): Builder => $query->where('occurred_at', '>=', $date->startOfDay())
-            )
-            ->when(
-                $until,
-                fn (Builder $query, CarbonImmutable $date): Builder => $query->where('occurred_at', '<', $date->startOfDay()->addDay())
-            )
             ->with('trackedProperty')
             ->groupBy('tracked_property_id')
             ->groupByRaw("COALESCE(path, '/')");
@@ -63,13 +52,13 @@ final class PageViewReportService implements ReportInterface
     /**
      * @return array{total_page_views: int, total_visitors: int, total_pages: int}
      */
-    public function summary(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null): array
+    public function summary(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null): array
     {
-        $row = $this->baseQuery($trackedPropertyId, $from, $until)
+        $row = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId)
             ->toBase()
             ->selectRaw('COUNT(*) as total_page_views')
-            ->selectRaw('COUNT(DISTINCT COALESCE(signal_identity_id, signal_session_id, id)) as total_visitors')
-            ->selectRaw("COUNT(DISTINCT COALESCE(path, '/')) as total_pages")
+            ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as total_visitors')
+            ->selectRaw("COUNT(DISTINCT (tracked_property_id, COALESCE(path, '/'))) as total_pages")
             ->first();
 
         return [
@@ -82,12 +71,11 @@ final class PageViewReportService implements ReportInterface
     /**
      * @return Builder<SignalEvent>
      */
-    private function baseQuery(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null): Builder
+    private function baseQuery(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null): Builder
     {
-        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), null)
+        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId)
             ->where('event_category', 'page_view')
             ->when($trackedPropertyId !== null, fn (Builder $q): Builder => $q->where('tracked_property_id', $trackedPropertyId))
-            ->when($from !== null, fn (Builder $q): Builder => $q->where('occurred_at', '>=', $from))
-            ->when($until !== null, fn (Builder $q): Builder => $q->where('occurred_at', '<=', $until));
+            ->when($from !== null || $until !== null, fn (Builder $q): Builder => ReportDateRange::apply($q, 'occurred_at', $from, $until));
     }
 }
