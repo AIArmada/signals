@@ -4,7 +4,8 @@ import * as SQLite from 'expo-sqlite';
 import * as Application from 'expo-application';
 import * as Network from 'expo-network';
 import { AppState, Platform } from 'react-native';
-import { attachMobileLifecycle, createMobileSignals, type MobileSignalsOptions, type SecureQueueStorage } from './mobile';
+import { fetch as expoFetch } from 'expo/fetch';
+import { attachMobileLifecycle, createMobileSignals, type MobileSignalsOptions, type SecureQueueStorage } from './mobile.js';
 
 const keyOptions = { keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY };
 const keyLoads = new Map<string, Promise<string>>();
@@ -72,7 +73,10 @@ export async function createExpoQueueStorage(writeKey: string): Promise<ExpoQueu
             await database.runAsync('DELETE FROM signals_queue WHERE id = 1');
         },
         close() {
-            return closing ??= database.closeAsync();
+            return closing ??= database.closeAsync().catch(error => {
+                closing = null;
+                throw error;
+            });
         },
     };
 }
@@ -80,22 +84,33 @@ export async function createExpoQueueStorage(writeKey: string): Promise<ExpoQueu
 export type ExpoSignalsOptions = Omit<MobileSignalsOptions, 'platform' | 'appVersion' | 'appBuild' | 'storage' | 'identifier' | 'fetch' | 'online' | 'initialForegrounded'> & {
     fetch?: typeof fetch;
     onError: (error: unknown) => void;
+    observeNetwork?: boolean;
 };
 
 type ExpoLease = { client: Awaited<ReturnType<typeof initializeExpoSignals>>; retire: () => Promise<void> };
 const expoLeases = new Map<string, Promise<ExpoLease>>();
+const expoDiscards = new Map<string, { operation: Promise<void>; failed: boolean; discard: () => Promise<void> }>();
 
-export async function createExpoSignals(options: ExpoSignalsOptions) {
+export async function createExpoSignals(options: ExpoSignalsOptions): Promise<ExpoLease['client']> {
     const key = options.writeKey;
+    const discard = expoDiscards.get(key);
+    if (discard) {
+        await discard.operation;
+        return createExpoSignals(options);
+    }
     const previous = expoLeases.get(key);
-    const lease: Promise<ExpoLease> = (async () => {
-        const old = await previous?.catch(() => null);
-        await old?.retire();
+    const lease: Promise<ExpoLease> = Promise.resolve(previous).catch(() => null).then(async old => {
+        try {
+            await old?.retire();
+        } catch (error) {
+            if (previous && expoLeases.get(key) === lease) expoLeases.set(key, previous);
+            throw error;
+        }
         const client = await initializeExpoSignals(options, () => {
             if (expoLeases.get(key) === lease) expoLeases.delete(key);
         });
         return { client, retire: client.suspend };
-    })();
+    });
     expoLeases.set(key, lease);
     try {
         return (await lease).client;
@@ -105,24 +120,71 @@ export async function createExpoSignals(options: ExpoSignalsOptions) {
     }
 }
 
+export async function discardExpoSignals(writeKey: string): Promise<void> {
+    const existing = expoDiscards.get(writeKey);
+    if (existing && !existing.failed) return existing.operation;
+
+    const previous = expoLeases.get(writeKey);
+    let storage: ExpoQueueStorage | null = null;
+    let removed = false;
+    const discard = existing?.discard ?? (async () => {
+        let prior = await previous?.catch(() => null);
+        const current = expoLeases.get(writeKey);
+        if (!prior && current && current !== previous) prior = await current.catch(() => null);
+        if (prior) await prior.client.revoke();
+        storage ??= await createExpoQueueStorage(writeKey);
+        if (!removed) {
+            await storage.removeItem('signals:mobile:' + writeKey);
+            removed = true;
+        }
+        await storage.close();
+    });
+    const state = {
+        failed: false,
+        discard,
+        operation: Promise.resolve().then(discard).then(() => {
+            if (expoDiscards.get(writeKey) === state) expoDiscards.delete(writeKey);
+        }, error => {
+            state.failed = true;
+            throw error;
+        }),
+    };
+    expoDiscards.set(writeKey, state);
+    return state.operation;
+}
+
 async function initializeExpoSignals(options: ExpoSignalsOptions, release: () => void) {
-    const platform = Platform.OS;
+    const platform = Platform.OS === 'ios' && Platform.isPad ? 'ipados' : Platform.OS;
     const appVersion = Application.nativeApplicationVersion;
     const appBuild = Application.nativeBuildVersion;
-    if ((platform !== 'ios' && platform !== 'android') || !appVersion || !appBuild) throw new Error('Signals requires native application metadata.');
+    if ((platform !== 'ios' && platform !== 'ipados' && platform !== 'android') || !appVersion || !appBuild) throw new Error('Signals requires native application metadata.');
     const storage = await createExpoQueueStorage(options.writeKey);
     const connected = (state: Network.NetworkState) => state.isConnected === true && state.isInternetReachable !== false;
     try {
-        let online = connected(await Network.getNetworkStateAsync());
+        const initialNetwork = await Network.getNetworkStateAsync();
+        let online = connected(initialNetwork);
+        const networkKind = (state: Network.NetworkState): 'wifi' | 'cellular' | 'ethernet' | 'other' | 'unknown' => {
+            switch (String(state.type).toLowerCase()) {
+                case 'wifi': return 'wifi';
+                case 'cellular': return 'cellular';
+                case 'ethernet': return 'ethernet';
+                case 'none': case 'unknown': case 'undefined': return 'unknown';
+                default: return 'other';
+            }
+        };
+        let previousKind = networkKind(initialNetwork);
         const client = await createMobileSignals({
             ...options, platform, appVersion, appBuild, storage,
             identifier: () => Crypto.randomUUID(),
-            fetch: options.fetch ?? globalThis.fetch,
+            fetch: options.fetch ?? expoFetch,
             online: () => online,
             initialForegrounded: AppState.currentState !== 'background' && AppState.currentState !== 'inactive',
         });
         const detach = attachMobileLifecycle(client, AppState, options.onError);
         const subscription = Network.addNetworkStateListener(state => {
+            const kind = networkKind(state);
+            if (options.observeNetwork && kind !== previousKind) void client.network(kind).catch(options.onError);
+            previousKind = kind;
             const wasOnline = online;
             online = connected(state);
             if (online && !wasOnline) void client.flush().catch(options.onError);

@@ -84,7 +84,7 @@ final readonly class PrepareSignalEvent
             $properties = [$field => $cell, 'viewport_class' => $viewport, 'page_version' => $version];
         }
 
-        $normalized = $this->performanceProperties($name, $this->mobileProperties($name, $this->engagementProperties($name, $properties)));
+        $normalized = $this->performanceProperties($name, $this->mobileProperties($name, $this->engagementProperties($name, $properties), $trusted));
 
         if ($normalized !== $properties) {
             $this->catalog->assertPayload($name, $ingestionSource, $normalized ?? []);
@@ -265,23 +265,17 @@ final readonly class PrepareSignalEvent
      * @param  array<string, mixed>|null  $properties
      * @return array<string, mixed>|null
      */
-    private function mobileProperties(string $name, ?array $properties): ?array
+    private function mobileProperties(string $name, ?array $properties, bool $trusted): ?array
     {
         if (! str_starts_with($name, 'custom.mobile.')) {
+            if (! $trusted && $properties !== null && ($properties['client_origin'] ?? null) === 'mobile') {
+                return array_replace($properties, EventCatalog::mobileMetadata($properties));
+            }
+
             return $properties;
         }
 
-        $platform = $properties['client_platform'] ?? null;
-        $version = $properties['app_version'] ?? null;
-        $build = $properties['app_build'] ?? null;
-
-        if (($properties['client_origin'] ?? null) !== 'mobile' || ! in_array($platform, ['ios', 'android'], true)
-            || ! is_string($version) || preg_match('/\\A[A-Za-z0-9._-]{1,64}\\z/', $version) !== 1
-            || ! is_string($build) || preg_match('/\\A[A-Za-z0-9._-]{1,64}\\z/', $build) !== 1) {
-            throw new InvalidArgumentException('Invalid mobile telemetry metadata.');
-        }
-
-        $result = ['client_origin' => 'mobile', 'client_platform' => $platform, 'app_version' => $version, 'app_build' => $build];
+        $result = EventCatalog::mobileMetadata($properties ?? []);
         $field = match ($name) {
             'custom.mobile.install', 'custom.mobile.launch', 'custom.mobile.foreground', 'custom.mobile.background' => null,
             'custom.mobile.screen' => 'screen',

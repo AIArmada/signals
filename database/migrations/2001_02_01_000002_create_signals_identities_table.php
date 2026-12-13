@@ -31,12 +31,14 @@ return new class extends Migration
             $table->index(['tracked_property_id', 'last_seen_at']);
             $table->index('anonymous_id');
             $table->index(['auth_user_type', 'auth_user_id']);
-            $table->unique(['tracked_property_id', 'external_id']);
+            $table->index(['tracked_property_id', 'external_id']);
             $table->unique(['tracked_property_id', 'consent_id', 'anonymous_id'], 'signal_identity_consent_anon_unique');
         });
 
         $grammar = DB::connection()->getQueryGrammar();
         $table = $grammar->wrapTable($tableName);
+        DB::statement('CREATE UNIQUE INDEX ' . $grammar->wrap('signal_identity_consent_external_unique') . ' ON ' . $table . ' (tracked_property_id, consent_id, external_id) WHERE external_id IS NOT NULL');
+        DB::statement('CREATE UNIQUE INDEX ' . $grammar->wrap('signal_identity_unbound_external_unique') . ' ON ' . $table . ' (tracked_property_id, external_id) WHERE consent_id IS NULL AND external_id IS NOT NULL');
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_identity_aliases_gin') . ' ON ' . $table . ' USING GIN (anonymous_aliases jsonb_path_ops)');
     }
 };

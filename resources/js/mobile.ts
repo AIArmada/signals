@@ -14,7 +14,7 @@ export interface MobileSignalsOptions {
     anonymousId: string;
     sessionId: string;
     sessionStartedAt: string;
-    platform: 'ios' | 'android';
+    platform: 'ios' | 'ipados' | 'android';
     appVersion: string;
     appBuild: string;
     storage: SecureQueueStorage;
@@ -42,7 +42,7 @@ export async function createMobileSignals(options: MobileSignalsOptions) {
         !/^[a-f0-9]{64}$/.test(options.consentRevision) || !/^[a-f0-9]{64}$/.test(options.consentToken) ||
         !identifier.test(options.writeKey) || !identifier.test(options.anonymousId) || !identifier.test(options.sessionId) ||
         !Number.isFinite(Date.parse(options.sessionStartedAt)) || !marker.test(options.appVersion) || !marker.test(options.appBuild) ||
-        !['ios', 'android'].includes(options.platform)) {
+        !['ios', 'ipados', 'android'].includes(options.platform)) {
         throw new Error('Mobile telemetry requires HTTPS, valid host identifiers and an active consent grant.');
     }
 
@@ -112,7 +112,7 @@ async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: 
         fetch: (input, init) => {
             const headers = new Headers(init?.headers);
             headers.set('Origin', endpoint.origin);
-            return options.fetch(input, { ...init, headers });
+            return options.fetch(input, { ...init, credentials: 'omit', headers });
         },
         identifier: options.identifier, now,
         online: options.online,
@@ -142,8 +142,8 @@ async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: 
         const queued = transport.enqueue({
             event_name: name, event_category: category, occurred_at: new Date(now()).toISOString(),
             anonymous_id: options.anonymousId, session_identifier: sessionId,
-            session_started_at: sessionStartedAt, os: options.platform, device_type: 'mobile',
-            properties: { ...properties, client_origin: 'mobile', client_platform: options.platform, app_version: options.appVersion, app_build: options.appBuild },
+            session_started_at: sessionStartedAt, os: options.platform, device_type: options.platform === 'ipados' ? 'tablet' : 'mobile',
+            properties: { ...properties, client_origin: 'mobile', client_platform: options.platform, client_family: 'mobile', client_transport: 'api', app_version: options.appVersion, app_build: options.appBuild },
         });
         await persist();
         return queued;
@@ -253,4 +253,26 @@ export function attachMobileLifecycle(client: MobileSignals, appState: MobileLif
         }).catch(onError);
     });
     return () => { disposed = true; subscription.remove(); };
+}
+
+export function createMobileContextRetirement(client: Pick<MobileSignals, 'revoke'>, withdraw: () => Promise<void>): () => Promise<void> {
+    let localCleared = false;
+    let serverWithdrawn = false;
+    let running: Promise<void> | null = null;
+
+    return () => {
+        if (running !== null) return running;
+        let local: Promise<void>;
+        try {
+            local = localCleared ? Promise.resolve() : client.revoke().then(() => { localCleared = true; });
+        } catch (error) {
+            local = Promise.reject(error);
+        }
+        const server = serverWithdrawn ? Promise.resolve() : Promise.resolve().then(withdraw).then(() => { serverWithdrawn = true; });
+        running = Promise.allSettled([local, server]).then(results => {
+            const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+            if (errors.length > 0) throw new AggregateError(errors, 'Signals context retirement is incomplete.');
+        }).finally(() => { running = null; });
+        return running;
+    };
 }

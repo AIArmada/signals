@@ -11,12 +11,18 @@ use Illuminate\Console\Command;
 
 final class DiscoverSignalCatalogCommand extends Command
 {
-    protected $signature = 'signals:catalog';
+    protected $signature = 'signals:catalog {--typescript : Emit client event types}';
 
     protected $description = 'Discover declared event schemas and supported analytics operations as JSON';
 
     public function handle(EventCatalog $catalog): int
     {
+        if ($this->option('typescript')) {
+            $this->output->write($catalog->clientTypes());
+
+            return self::SUCCESS;
+        }
+
         $this->line(json_encode([
             'unknown_event_policy' => config('signals.ingestion.unknown_event_policy', 'allow'),
             'events' => $catalog->definitions(),

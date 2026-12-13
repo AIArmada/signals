@@ -78,6 +78,7 @@ export function createSignalsTransport(options) {
         headers: { 'Content-Type': 'application/json' },
         body: envelope(selected),
         credentials: 'same-origin',
+        redirect: 'error',
         keepalive: true,
         signal: controller.signal
       });

@@ -59,10 +59,11 @@ final readonly class LinkSignalIdentity implements IdentityLinkAdministration
 
             $this->mergeAnonymousIdentity($property, $grant, $accountReference, $anonymousId);
 
-            return $this->identities->handle(
+            return $this->identities->associateAccount(
                 $property,
-                ['external_id' => $accountReference, 'anonymous_id' => $anonymousId],
-                proof: new ConsentProof($grant->id, $revision),
+                $accountReference,
+                $anonymousId,
+                new ConsentProof($grant->id, $revision),
             )->id;
         }, attempts: 5, connection: $property->getConnection());
     }

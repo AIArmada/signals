@@ -773,7 +773,7 @@ final readonly class ProcessSignalInbox
      * @param  list<string>  $consentIds
      * @param  list<string>  $externalIds
      * @param  list<string>  $anonymousIds
-     * @return array{by_id: array<string, array<string, mixed>>, by_external: array<string, string>, by_anonymous: array<string, string>}
+     * @return array{by_id: array<string, array<string, mixed>>, by_external: array<string, array<string, string>>, by_anonymous: array<string, string>}
      */
     private function prefetchIdentities(TrackedProperty $property, array $consentIds, array $externalIds, array $anonymousIds): array
     {
@@ -839,7 +839,7 @@ final readonly class ProcessSignalInbox
     }
 
     /**
-     * @param  array{by_id: array<string, array<string, mixed>>, by_external: array<string, string>, by_anonymous: array<string, string>}  $pool
+     * @param  array{by_id: array<string, array<string, mixed>>, by_external: array<string, array<string, string>>, by_anonymous: array<string, string>}  $pool
      * @param  array<string, mixed>  $state
      */
     private function indexIdentityState(array &$pool, array $state): void
@@ -849,7 +849,7 @@ final readonly class ProcessSignalInbox
         $consentId = (string) $state['consent_id'];
 
         if (is_string($state['external_id'])) {
-            $pool['by_external'][$state['external_id']] = $id;
+            $pool['by_external'][$state['external_id']][$consentId] = $id;
         }
 
         if (is_string($state['anonymous_id'])) {
@@ -866,7 +866,7 @@ final readonly class ProcessSignalInbox
     /**
      * @param  array<string, mixed>  $payload
      * @param  array<string, mixed>|null  $traits
-     * @param  array{by_id: array<string, array<string, mixed>>, by_external: array<string, string>, by_anonymous: array<string, string>}  $pool
+     * @param  array{by_id: array<string, array<string, mixed>>, by_external: array<string, array<string, string>>, by_anonymous: array<string, string>}  $pool
      * @param  array<string, array<string, true>>  $dirtyIdentities
      */
     private function resolveStagedIdentity(
@@ -893,9 +893,10 @@ final readonly class ProcessSignalInbox
 
         if ($externalId !== null) {
             CrossTenantQuery::assertExternalIdentityAvailable($property, $grant->id, $externalId);
-            $identityId = $pool['by_external'][$externalId] ?? null;
+            $claims = $pool['by_external'][$externalId] ?? [];
+            $identityId = $claims[$grant->id] ?? null;
 
-            if ($identityId !== null && $pool['by_id'][$identityId]['consent_id'] !== $grant->id) {
+            if ($identityId === null && $claims !== []) {
                 throw new SignalConsentDenied;
             }
         }
@@ -998,7 +999,7 @@ final readonly class ProcessSignalInbox
     /**
      * @param  array<string, mixed>  $payload
      * @param  array<string, mixed>|null  $traits
-     * @param  array{by_id: array<string, array<string, mixed>>, by_external: array<string, string>, by_anonymous: array<string, string>}  $pool
+     * @param  array{by_id: array<string, array<string, mixed>>, by_external: array<string, array<string, string>>, by_anonymous: array<string, string>}  $pool
      * @param  array<string, array<string, true>>  $dirtyIdentities
      */
     private function applyIdentityObservation(

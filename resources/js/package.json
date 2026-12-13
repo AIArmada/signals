@@ -1,4 +1,72 @@
 {
-  "private": true,
-  "type": "module"
+  "name": "@aiarmada/signals",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Consent-first Signals mobile and Expo SDK",
+  "license": "MIT",
+  "exports": {
+    ".": {
+      "types": "./dist/mobile.d.ts",
+      "import": "./dist/mobile.js"
+    },
+    "./expo": {
+      "types": "./dist/expo.d.ts",
+      "import": "./dist/expo.js"
+    },
+    "./transport": {
+      "types": "./dist/transport.d.ts",
+      "import": "./dist/transport.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.json && node build.mjs",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "expo": "^58.0.0",
+    "expo-application": "*",
+    "expo-crypto": "*",
+    "expo-network": "*",
+    "expo-secure-store": "*",
+    "expo-sqlite": "*",
+    "react-native": "*"
+  },
+  "peerDependenciesMeta": {
+    "expo": {
+      "optional": true
+    },
+    "expo-application": {
+      "optional": true
+    },
+    "expo-crypto": {
+      "optional": true
+    },
+    "expo-network": {
+      "optional": true
+    },
+    "expo-secure-store": {
+      "optional": true
+    },
+    "expo-sqlite": {
+      "optional": true
+    },
+    "react-native": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "expo": "58.1.3",
+    "expo-application": "58.1.2",
+    "expo-crypto": "58.0.9",
+    "expo-network": "58.0.6",
+    "expo-secure-store": "58.0.4",
+    "expo-sqlite": "58.0.19",
+    "react": "19.3.0",
+    "react-native": "0.88.2",
+    "typescript": "6.0.3"
+  }
 }

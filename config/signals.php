@@ -112,6 +112,8 @@ return [
                 'result_count',
                 'client_origin',
                 'client_platform',
+                'client_family',
+                'client_transport',
                 'app_version',
                 'app_build',
                 'network_type',

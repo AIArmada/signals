@@ -209,8 +209,10 @@ final class CrossTenantQuery
 
     public static function assertExternalIdentityAvailable(TrackedProperty $property, string $consentId, string $externalId): void
     {
+        $ownClaim = self::identityQuery($property, $externalId)->where('consent_id', $consentId)->toBase();
         $claimedElsewhere = self::identityQuery($property, $externalId)
             ->where(fn (Builder $scope): Builder => $scope->whereNull('consent_id')->orWhere('consent_id', '!=', $consentId))
+            ->whereNotExists($ownClaim)
             ->exists();
 
         if ($claimedElsewhere) {

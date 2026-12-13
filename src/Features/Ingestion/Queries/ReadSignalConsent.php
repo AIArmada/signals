@@ -19,9 +19,9 @@ final readonly class ReadSignalConsent implements ConsentRead
 {
     public function __construct(private ConsentTokenResolver $tokens) {}
 
-    public function revision(string $propertyId): ?string
+    public function revision(string $propertyId, ?string $token = null): ?string
     {
-        $consent = $this->current($propertyId);
+        $consent = $this->current($propertyId, $token);
 
         return $consent !== null && $consent->allows('analytics', CarbonImmutable::now()) && $consent->revision() !== null
             ? $consent->revision()
@@ -35,7 +35,7 @@ final readonly class ReadSignalConsent implements ConsentRead
         return $consent !== null && $consent->allows($purpose, CarbonImmutable::now());
     }
 
-    private function current(string $propertyId): ?SignalConsent
+    private function current(string $propertyId, ?string $token = null): ?SignalConsent
     {
         $query = TrackedProperty::query()->whereKey($propertyId)->where('is_active', true);
         $property = SignalOwnershipGuard::ownerScopingEnabled()
@@ -46,7 +46,9 @@ final readonly class ReadSignalConsent implements ConsentRead
             return null;
         }
 
-        $hash = $this->tokenHash($property, []);
+        $hash = $token === null
+            ? $this->tokenHash($property, [])
+            : (preg_match('/\\A[a-f0-9]{64}\\z/', $token) === 1 ? hash('sha256', $token) : null);
 
         return $hash === null ? null : $this->propertyGrants($property)->where('token_hash', $hash)->first();
     }

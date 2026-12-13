@@ -49,9 +49,30 @@ final readonly class ManageSignalConsent implements ConsentAdministration
         $this->decide($propertyId, $subject, 'rejected', [], null, null);
     }
 
-    public function withdraw(string $propertyId, string $subject): void
+    public function withdraw(string $propertyId, string $subject): bool
     {
-        $this->decide($propertyId, $subject, 'withdrawn', [], null, null);
+        return $this->decide($propertyId, $subject, 'withdrawn', [], null, null);
+    }
+
+    public function withdrawSubject(string $subject): int
+    {
+        $this->assertSubject($subject);
+        $owner = SignalOwnershipGuard::resolveOwnerOrFail('withdraw signal consent');
+        $properties = TrackedProperty::query()->withoutOwnerScope()
+            ->where('owner_type', $owner?->getMorphClass())
+            ->where('owner_id', $owner?->getKey());
+
+        return $properties->getModel()->getConnection()->transaction(function () use ($properties, $subject): int {
+            $withdrawn = 0;
+
+            foreach ($properties->orderBy('id')->pluck('id') as $propertyId) {
+                if ($this->withdraw((string) $propertyId, $subject)) {
+                    $withdrawn++;
+                }
+            }
+
+            return $withdrawn;
+        });
     }
 
     public function expire(string $propertyId, string $subject): void
@@ -61,9 +82,7 @@ final readonly class ManageSignalConsent implements ConsentAdministration
 
     public function subjectHash(string $propertyId, string $subject): string
     {
-        if ($subject === '' || mb_strlen($subject, '8bit') > 255) {
-            throw new InvalidArgumentException('Signals consent requires a stable opaque subject identifier.');
-        }
+        $this->assertSubject($subject);
 
         $key = config('app.key');
 
@@ -74,21 +93,47 @@ final readonly class ManageSignalConsent implements ConsentAdministration
         return hash_hmac('sha256', $propertyId . ':' . $subject, $key);
     }
 
+    private function assertSubject(string $subject): void
+    {
+        if ($subject === '' || mb_strlen($subject, '8bit') > 255) {
+            throw new InvalidArgumentException('Signals consent requires a stable opaque subject identifier.');
+        }
+    }
+
     /** @param list<string> $purposes */
-    private function decide(string $propertyId, string $subject, string $status, array $purposes, ?CarbonImmutable $expiresAt, ?string $tokenHash): void
+    private function decide(string $propertyId, string $subject, string $status, array $purposes, ?CarbonImmutable $expiresAt, ?string $tokenHash): bool
     {
         $owner = SignalOwnershipGuard::resolveOwnerOrFail('manage signal consent');
         $property = SignalOwnershipGuard::findPropertyOrFail($propertyId, $owner);
 
-        $property->getConnection()->transaction(function () use ($property, $subject, $status, $purposes, $expiresAt, $tokenHash): void {
+        return $property->getConnection()->transaction(function () use ($property, $subject, $status, $purposes, $expiresAt, $tokenHash): bool {
             $lockedProperty = TrackedProperty::query()->forOwner()->whereKey($property->id)->lockForUpdate()->firstOrFail();
             $hash = $this->subjectHash((string) $lockedProperty->id, $subject);
             $consent = SignalConsent::query()->forOwner()
                 ->where('tracked_property_id', $lockedProperty->id)
                 ->where('subject_hash', $hash)
-                ->lockForUpdate()->first() ?? new SignalConsent;
+                ->lockForUpdate()->first();
 
-            if ($consent->exists && ! in_array('identity_linkage', $purposes, true)) {
+            if ($status === 'withdrawn' && ($consent === null || in_array($consent->status, ['withdrawn', 'rejected', 'expired'], true))) {
+                return false;
+            }
+
+            $consent ??= new SignalConsent;
+
+            $previouslyActive = $consent->exists && $consent->allows('analytics', CarbonImmutable::now());
+            $previouslyLinked = $consent->exists && $consent->allows('identity_linkage', CarbonImmutable::now());
+            $nextLinked = $status === 'granted' && in_array('identity_linkage', $purposes, true);
+            $retireIdentity = $consent->exists && (! $previouslyActive || $status !== 'granted' || $previouslyLinked !== $nextLinked);
+
+            if ($retireIdentity) {
+                SignalIdentity::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
+                    ->where('consent_id', $consent->id)->update([
+                        'external_id' => null, 'anonymous_id' => null, 'anonymous_aliases' => null,
+                        'email' => null, 'traits' => null, 'auth_user_type' => null, 'auth_user_id' => null,
+                    ]);
+                SignalSession::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
+                    ->where('consent_id', $consent->id)->update(['session_identifier' => null]);
+            } elseif ($consent->exists && ! $nextLinked) {
                 SignalIdentity::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)->update([
                         'external_id' => null, 'email' => null, 'traits' => null, 'anonymous_aliases' => null,
@@ -131,7 +176,7 @@ final readonly class ManageSignalConsent implements ConsentAdministration
             }
 
             if ($consent->exists) {
-                if ($status !== 'granted' || array_diff($consent->purposes ?? [], $purposes) !== []) {
+                if ($retireIdentity || $status !== 'granted' || array_diff($consent->purposes ?? [], $purposes) !== []) {
                     $this->exports->invalidate($lockedProperty->id);
                 }
 
@@ -152,6 +197,8 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                 'decided_at' => CarbonImmutable::now(),
                 'expires_at' => $expiresAt,
             ])->save();
+
+            return true;
         });
     }
 
