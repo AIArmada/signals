@@ -83,6 +83,7 @@ protected function schedule(Schedule $schedule): void
     $schedule->command('signals:process-inbox')->everyMinute();
     $schedule->command('signals:process-projections')->everyMinute();
     $schedule->command('signals:process-report-exports')->everyMinute();
+    $schedule->command('signals:cleanup-report-export-artifacts')->everyFiveMinutes()->withoutOverlapping();
     $schedule->command('signals:prune')->daily();
     $schedule->command('signals:process-alerts')->everyFifteenMinutes();
 }

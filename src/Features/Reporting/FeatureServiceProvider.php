@@ -33,6 +33,8 @@ use AIArmada\Signals\Features\Reporting\Api\ReportScheduleRead;
 use AIArmada\Signals\Features\Reporting\Api\SavedReportAdministration;
 use AIArmada\Signals\Features\Reporting\Api\SegmentAdministration;
 use AIArmada\Signals\Features\Reporting\Api\SegmentOptions;
+use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
+use AIArmada\Signals\Features\Reporting\Models\SignalSegment;
 use AIArmada\Signals\Features\Reporting\Queries\ReadDashboardLayout;
 use AIArmada\Signals\Features\Reporting\Queries\ReadProjectionHealth;
 use AIArmada\Signals\Features\Reporting\Queries\ReadReportConfiguration;
@@ -64,8 +66,9 @@ final class FeatureServiceProvider extends ServiceProvider
         $app->bind(SegmentAdministration::class, AdministerSegment::class);
         $app->bind(GoalAdministration::class, AdministerGoal::class);
         $app->singleton(DashboardRead::class, SignalsDashboardService::class);
-        $app->bind(SegmentOptions::class, ReadReportConfiguration::class);
-        $app->bind(ReportConfiguration::class, ReadReportConfiguration::class);
+        $app->scoped(ReadReportConfiguration::class);
+        $app->bind(SegmentOptions::class, fn (Application $app): ReadReportConfiguration => $app->make(ReadReportConfiguration::class));
+        $app->bind(ReportConfiguration::class, fn (Application $app): ReadReportConfiguration => $app->make(ReadReportConfiguration::class));
         $app->singleton(AggregateDailyMetrics::class);
         $app->bind(DetachPropertyReports::class, DetachReportsFromProperty::class);
         $app->singleton(ReportRegistry::class, function (Application $app): ReportRegistry {
@@ -79,5 +82,20 @@ final class FeatureServiceProvider extends ServiceProvider
 
             return $registry;
         });
+    }
+
+    public function boot(): void
+    {
+        $forgetSaved = static function (SavedSignalReport $report): void {
+            app(ReadReportConfiguration::class)->forgetSavedReport((string) $report->getKey(), $report->report_type);
+        };
+        SavedSignalReport::saved($forgetSaved);
+        SavedSignalReport::deleted($forgetSaved);
+
+        $forgetSegment = static function (SignalSegment $segment): void {
+            app(ReadReportConfiguration::class)->forgetSegment((string) $segment->getKey());
+        };
+        SignalSegment::saved($forgetSegment);
+        SignalSegment::deleted($forgetSegment);
     }
 }

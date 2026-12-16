@@ -13,6 +13,7 @@ use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
+use AIArmada\Signals\Support\ReportStatementTimeout;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use AIArmada\Signals\Support\SignalCurrency;
 use AIArmada\Signals\Support\SignalReportRevenue;
@@ -42,41 +43,42 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
     public function summary(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null, ?string $savedReportId = null): array
     {
         $context = $this->resolveReportContext($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId);
-        $actors = $this->baseQuery($context['tracked_property_id'], $context['from'], $context['until'], $context['signal_segment_id'])
-            ->whereNotNull('path')
-            ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
-            ->selectRaw(ReportActor::CONVERTED_VISITORS . ' as converted_visitors')
-            ->toBase()
-            ->first();
-        $visitors = (int) ($actors->visitors ?? 0);
-        $convertedVisitors = (int) ($actors->converted_visitors ?? 0);
-        $grouped = $this->getTableQuery($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId)->toBase();
-
-        $totals = $grouped->newQuery()
-            ->fromSub($grouped, 'content_groups')
+        $groupColumn = $this->groupByExpression($context['breakdown_dimension']);
+        $base = $this->baseQuery($context['tracked_property_id'], $context['from'], $context['until'], $context['signal_segment_id'])->whereNotNull('path');
+        $query = SignalReportRevenue::joinReportingCurrency(clone $base);
+        $connection = $query->getModel()->getConnection();
+        $rows = ReportStatementTimeout::run($connection, fn () => $query->toBase()
             ->select('tracked_property_id')
-            ->selectRaw('COUNT(*) as paths')
-            ->selectRaw('SUM(views) as views')
-            ->selectRaw('SUM(conversions) as conversions')
-            ->selectRaw('SUM(revenue_minor) as revenue_minor')
+            ->addSelect(new IdentifierExpression('COUNT(DISTINCT %s) + CASE WHEN BOOL_OR(%s IS NULL) THEN 1 ELSE 0 END as paths', [$groupColumn, $groupColumn]))
+            ->selectRaw("SUM(CASE WHEN event_category = 'page_view' THEN 1 ELSE 0 END) as views")
+            ->selectRaw("SUM(CASE WHEN event_category = 'conversion' THEN 1 ELSE 0 END) as conversions")
+            ->addSelect(SignalReportRevenue::conditionalRevenueSum($query->getModel()->getTable()))
             ->groupBy('tracked_property_id')
-            ->get();
-
-        $currencies = TrackedProperty::query()
-            ->whereKey($totals->pluck('tracked_property_id')->all())
-            ->pluck('currency', 'id');
-
+            ->get());
         $paths = 0;
         $views = 0;
         $conversions = 0;
+        $revenueByProperty = [];
+
+        foreach ($rows as $row) {
+            $paths += (int) $row->paths;
+            $views += (int) $row->views;
+            $conversions += (int) $row->conversions;
+            $revenueByProperty[(string) $row->tracked_property_id] = ($revenueByProperty[(string) $row->tracked_property_id] ?? 0) + (int) $row->revenue_minor;
+        }
+
+        $actors = ReportStatementTimeout::run($connection, fn () => ReportActor::countGroupedActors(ReportActor::groupedEvents((clone $base)->toBase()))->first());
+        $visitors = (int) ($actors->visitors ?? 0);
+        $convertedVisitors = (int) ($actors->converted_visitors ?? 0);
+
+        $currencies = TrackedProperty::query()
+            ->whereKey(array_keys($revenueByProperty))
+            ->pluck('currency', 'id');
         $revenue = [];
 
-        foreach ($totals as $total) {
-            $paths += (int) $total->paths;
-            $views += (int) $total->views;
-            $conversions += (int) $total->conversions;
-            $currency = SignalCurrency::code($currencies[$total->tracked_property_id] ?? null);
-            $revenue[$currency] = ($revenue[$currency] ?? 0) + (int) $total->revenue_minor;
+        foreach ($revenueByProperty as $propertyId => $amount) {
+            $currency = SignalCurrency::code($currencies[$propertyId] ?? null);
+            $revenue[$currency] = ($revenue[$currency] ?? 0) + (int) $amount;
         }
 
         ksort($revenue);
@@ -100,7 +102,9 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
         $context = $this->resolveReportContext($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId);
         $dimension = $context['breakdown_dimension'];
 
-        return $this->baseQuery($context['tracked_property_id'], $context['from'], $context['until'], $context['signal_segment_id'])
+        $query = SignalReportRevenue::joinReportingCurrency($this->baseQuery($context['tracked_property_id'], $context['from'], $context['until'], $context['signal_segment_id']));
+
+        return $query
             ->select('tracked_property_id')
             ->selectRaw('MIN(CAST(id AS text)) as id')
             ->selectRaw('MIN(path) as content_path')
@@ -109,7 +113,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             ->selectRaw($this->breakdownValueExpression($dimension) . ' as content_breakdown_value')
             ->selectRaw("SUM(CASE WHEN event_category = 'page_view' THEN 1 ELSE 0 END) as views")
             ->selectRaw("SUM(CASE WHEN event_category = 'conversion' THEN 1 ELSE 0 END) as conversions")
-            ->addSelect(new IdentifierExpression('%s as revenue_minor', [SignalReportRevenue::conditionalRevenueExpression()]))
+            ->addSelect(SignalReportRevenue::conditionalRevenueSum($query->getModel()->getTable()))
             ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
             ->selectRaw(ReportActor::CONVERTED_VISITORS . ' as converted_visitors')
             ->selectRaw('MAX(occurred_at) as last_seen_at')
@@ -136,7 +140,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
     }
 
     /**
-     * Stream all grouped rows in bounded pages, including eager-loaded currencies.
+     * Stream all grouped rows in a single pass.
      *
      * @return LazyCollection<int, array{tracked_property_id:string,content_path:string,views:int,conversions:int,revenue_minor:int,currency:string,visitors:int,converted_visitors:int,conversion_rate:float}>
      */
@@ -145,7 +149,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
         return $this->getTableQuery($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId)
             ->orderByDesc('views')
             ->orderBy('id')
-            ->lazy(500)
+            ->cursor()
             ->map($this->mapRow(...));
     }
 
@@ -183,15 +187,10 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
      */
     private function baseQuery(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId): Builder
     {
-        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId)
-            ->when(
-                filled($trackedPropertyId),
-                fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
-            )
-            ->when(
-                filled($from) || filled($until),
-                fn (Builder $query): Builder => ReportDateRange::apply($query, 'occurred_at', $from, $until)
-            );
+        $query = $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId, $trackedPropertyId);
+        ReportDateRange::forPropertyId($query, 'occurred_at', $from, $until, $trackedPropertyId);
+
+        return $query;
     }
 
     /**

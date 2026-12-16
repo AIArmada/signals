@@ -29,8 +29,9 @@ return new class extends Migration
             $table->uuid('last_export_id')->nullable();
             $table->string('failure_code', 64)->nullable();
             $table->timestampsTz();
-            $table->index(['owner_scope', 'is_active', 'available_at', 'id'], 'signal_schedule_ready_idx');
-            $table->index(['owner_scope', 'requester_type', 'requester_id'], 'signal_schedule_requester_idx');
+            $table->index(['owner_type', 'owner_id', 'is_active', 'available_at', 'id'], 'signal_schedule_ready_idx');
+            $table->index(['owner_type', 'owner_id', 'requester_type', 'requester_id'], 'signal_schedule_requester_idx');
+            $table->index('tracked_property_id');
         });
     }
 };

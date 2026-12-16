@@ -12,6 +12,7 @@ use AIArmada\Signals\Features\Browser\EntryPoints\Http\SignalsBrowserContextReso
 use AIArmada\Signals\Features\Browser\EntryPoints\Listeners\InjectSignalsTrackerIntoHtmlResponse;
 use AIArmada\Signals\Features\Browser\Queries\BrowserPagePropertyRegistry;
 use AIArmada\Signals\Features\Browser\Queries\SignalsTrackerRenderer;
+use AIArmada\Signals\Features\Browser\Support\TrackerBundleCache;
 use AIArmada\Signals\Support\Http\SignalsBrowserContextManager;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Contracts\Http\Kernel;
@@ -29,6 +30,7 @@ final class FeatureServiceProvider extends ServiceProvider
         $app->scoped(SignalsBrowserContextManager::class);
         $app->bind(TrackerMarkup::class, SignalsTrackerRenderer::class);
         $app->singleton(BrowserPageProperties::class, BrowserPagePropertyRegistry::class);
+        $app->singleton(TrackerBundleCache::class);
         $app->bind(BrowserContextResolverInterface::class, SignalsBrowserContextResolver::class);
     }
 
@@ -85,6 +87,14 @@ final class FeatureServiceProvider extends ServiceProvider
     private function registerBrowserAutoInjection(Application $app): void
     {
         Event::listen(RequestHandled::class, function (RequestHandled $event): void {
+            if (! (bool) config('signals.integrations.browser.enabled', false)) {
+                return;
+            }
+
+            if (! (bool) config('signals.integrations.browser.auto_inject', true)) {
+                return;
+            }
+
             app(InjectSignalsTrackerIntoHtmlResponse::class)->handle($event);
         });
     }

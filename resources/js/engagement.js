@@ -1,14 +1,18 @@
 export function createSignalsEngagement(options) {
   var forms = new Map();
   var seen = new WeakSet();
+  var observed = new WeakSet();
   var media = new WeakMap();
   var clickStates = new WeakMap();
   var observer = null;
   var mutations = null;
   var scanTimer = null;
   var pending = new Set();
+  var pendingNodes = new Set();
+  var fullScanPending = false;
   var revision = 0;
   var stopped = false;
+  var observedCount = 0;
   var MAX_TRACKED = 100;
 
   function active() { return !stopped && options.enabled(); }
@@ -22,6 +26,13 @@ export function createSignalsEngagement(options) {
   function emit(name, properties, context) {
     if (active()) options.emit('custom.engagement.' + name, properties, context);
   }
+  function pruneForms() {
+    var stale = [];
+    forms.forEach(function (record, form) {
+      if (!form.isConnected) stale.push(form);
+    });
+    stale.forEach(function (form) { forms.delete(form); });
+  }
   function start(form) {
     var key = marker(form, 'data-signal-form');
     if (!active() || privateElement(form) || !key || forms.has(form) || forms.size >= MAX_TRACKED) return;
@@ -30,6 +41,7 @@ export function createSignalsEngagement(options) {
     emit('form_start', { interaction_key: key }, context);
   }
   function abandon() {
+    pruneForms();
     forms.forEach(function (record) {
       emit('form_abandon', { interaction_key: record.key }, record.context);
     });
@@ -42,7 +54,6 @@ export function createSignalsEngagement(options) {
     if (!key) return;
     start(form);
     emit('form_submit', { interaction_key: key });
-    // Submission attempts are not confirmation of a successful business action.
     forms.delete(form);
   }
   function formCompleted(key) {
@@ -57,18 +68,48 @@ export function createSignalsEngagement(options) {
     if (count === 0) emit('search_empty', { result_count: 0 });
     return true;
   }
+  function trackElement(element) {
+    if (!active() || !observer || observedCount >= MAX_TRACKED) return;
+    if (!element || element.nodeType !== 1 || observed.has(element) || seen.has(element)) return;
+    if (privateElement(element) || !marker(element, 'data-signal-impression')) return;
+    observed.add(element);
+    observedCount++;
+    observer.observe(element);
+  }
+  function inspectRoot(root) {
+    if (!active() || !observer || !root) return;
+    if (root.nodeType === 1) {
+      if (root.matches && root.matches('[data-signal-impression]')) trackElement(root);
+      if (observedCount >= MAX_TRACKED || !root.querySelectorAll) return;
+      var elements = root.querySelectorAll('[data-signal-impression]');
+      for (var i = 0; i < elements.length && observedCount < MAX_TRACKED; i++) trackElement(elements[i]);
+    }
+  }
   function scan() {
     if (!active() || !observer) return;
-    Array.from(document.querySelectorAll('[data-signal-impression]')).slice(0, MAX_TRACKED).forEach(function (element) {
-      if (!seen.has(element) && !privateElement(element) && marker(element, 'data-signal-impression')) observer.observe(element);
-    });
+    var elements = document.querySelectorAll('[data-signal-impression]');
+    for (var i = 0; i < elements.length && observedCount < MAX_TRACKED; i++) trackElement(elements[i]);
   }
-  function scheduleScan() {
+  function scanPending() {
+    if (!active() || !observer) return;
+    var nodes = Array.from(pendingNodes);
+    pendingNodes.clear();
+    for (var i = 0; i < nodes.length && observedCount < MAX_TRACKED; i++) inspectRoot(nodes[i]);
+  }
+  function scheduleScan(full) {
+    if (full === true) fullScanPending = true;
     if (scanTimer !== null || !active()) return;
-    scanTimer = setTimeout(function () { scanTimer = null; scan(); }, 100);
+    scanTimer = setTimeout(function () {
+      scanTimer = null;
+      var runFull = fullScanPending;
+      fullScanPending = false;
+      if (runFull) scan();
+      else scanPending();
+    }, 100);
   }
   function progress(event) {
     var element = event.target;
+    if (!element || media.get(element) === 100) return;
     if (!active() || !(element instanceof HTMLMediaElement) || privateElement(element)) return;
     var key = marker(element, 'data-signal-media');
     if (!key || !Number.isFinite(element.duration) || element.duration <= 0) return;
@@ -120,17 +161,22 @@ export function createSignalsEngagement(options) {
     revision++;
     pending.forEach(clearTimeout);
     pending.clear();
+    pendingNodes.clear();
+    fullScanPending = false;
     seen = new WeakSet();
+    observed = new WeakSet();
+    observedCount = 0;
     media = new WeakMap();
     clickStates = new WeakMap();
     if (observer) observer.disconnect();
-    scheduleScan();
+    scheduleScan(true);
   }
   function stop() {
     stopped = true;
     forms.clear();
     pending.forEach(clearTimeout);
     pending.clear();
+    pendingNodes.clear();
     if (scanTimer !== null) clearTimeout(scanTimer);
     if (observer) observer.disconnect();
     if (mutations) mutations.disconnect();
@@ -158,8 +204,33 @@ export function createSignalsEngagement(options) {
     }, { threshold: 0.5 });
   }
   if (typeof MutationObserver === 'function') {
-    mutations = new MutationObserver(function () { revision++; scheduleScan(); });
-    mutations.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-signal-impression', 'data-signal-private', 'class', 'aria-expanded', 'hidden'] });
+    mutations = new MutationObserver(function (records) {
+      revision++;
+      var queued = false;
+      for (var i = 0; i < records.length; i++) {
+        var record = records[i];
+        if (record.type === 'childList') {
+          if (record.removedNodes && record.removedNodes.length > 0) pruneForms();
+          if (record.addedNodes && record.addedNodes.length > 0) {
+            for (var j = 0; j < record.addedNodes.length; j++) {
+              var added = record.addedNodes[j];
+              if (added && added.nodeType === 1 && pendingNodes.size < MAX_TRACKED) {
+                pendingNodes.add(added);
+                queued = true;
+              }
+            }
+          }
+        } else if (record.type === 'attributes') {
+          var target = record.target;
+          if (target && target.nodeType === 1 && pendingNodes.size < MAX_TRACKED) {
+            pendingNodes.add(target);
+            queued = true;
+          }
+        }
+      }
+      if (queued) scheduleScan(false);
+    });
+    mutations.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-signal-impression', 'data-signal-private', 'aria-expanded', 'hidden'] });
   }
   document.addEventListener('focusin', focus, true);
   document.addEventListener('submit', submitted, true);

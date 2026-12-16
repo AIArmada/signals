@@ -71,7 +71,10 @@ final class SignalAlertDelivery extends Model
             if (OwnerScopeConfigFactory::fromConfig('signals.owner')->enabled) {
                 $owner = OwnerContext::resolve();
                 OwnerContext::assertResolvedOrExplicitGlobal($owner, 'Owner context is required to save signal alert deliveries.');
-                OwnerWriteGuard::findOrFailForOwner(SignalAlertLog::class, (string) $delivery->signal_alert_log_id, $owner, includeGlobal: false);
+
+                if ($delivery->exists === false || $delivery->isDirty('signal_alert_log_id')) {
+                    OwnerWriteGuard::findOrFailForOwner(SignalAlertLog::class, (string) $delivery->signal_alert_log_id, $owner, includeGlobal: false);
+                }
             }
         });
     }

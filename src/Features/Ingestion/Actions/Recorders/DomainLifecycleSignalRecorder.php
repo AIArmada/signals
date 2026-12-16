@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Actions\Recorders;
 
-use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Support\SignalEventMap;
 use Illuminate\Database\Eloquent\Model;
@@ -12,9 +11,15 @@ use InvalidArgumentException;
 
 final readonly class DomainLifecycleSignalRecorder
 {
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
     public function __construct(private SignalRecorderSupport $support) {}
 
-    public function record(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function record(object $event): ?array
     {
         $definition = SignalEventMap::lifecycle()[$event::class] ?? null;
 

@@ -69,16 +69,16 @@ final class InjectSignalsTrackerIntoHtmlResponse
 
     private function injectMarkup(string $content, string $markup): string
     {
-        $bodyPosition = mb_strripos($content, '</body>');
+        $bodyPosition = mb_strripos($content, '</body>', 0, '8bit');
 
         if ($bodyPosition !== false) {
-            return mb_substr($content, 0, $bodyPosition) . $markup . PHP_EOL . mb_substr($content, $bodyPosition);
+            return substr_replace($content, $markup . PHP_EOL, $bodyPosition, 0);
         }
 
-        $htmlPosition = mb_strripos($content, '</html>');
+        $htmlPosition = mb_strripos($content, '</html>', 0, '8bit');
 
         if ($htmlPosition !== false) {
-            return mb_substr($content, 0, $htmlPosition) . $markup . PHP_EOL . mb_substr($content, $htmlPosition);
+            return substr_replace($content, $markup . PHP_EOL, $htmlPosition, 0);
         }
 
         return $content . PHP_EOL . $markup;

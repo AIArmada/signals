@@ -17,7 +17,7 @@ return new class extends Migration
             $table->string('name', 100);
             $table->jsonb('widgets');
             $table->timestampsTz();
-            $table->index(['owner_scope', 'name']);
+            $table->index(['owner_type', 'owner_id', 'name']);
         });
     }
 };

@@ -33,13 +33,30 @@ final class LiveActivityReportService implements LiveActivityReportRead, ReportI
      */
     public function summary(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null): array
     {
-        $query = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId);
+        $rows = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId)->toBase()
+            ->selectRaw('UPPER(currency) as currency')
+            ->selectRaw('COUNT(*) as events')
+            ->selectRaw("COUNT(*) FILTER (WHERE event_category = 'page_view') as page_views")
+            ->selectRaw("COUNT(*) FILTER (WHERE event_category = 'conversion') as conversions")
+            ->selectRaw('COALESCE(SUM(revenue_minor), 0) as revenue_minor')
+            ->groupByRaw('UPPER(currency)')
+            ->get();
+
+        $events = 0;
+        $pageViews = 0;
+        $conversions = 0;
+
+        foreach ($rows as $row) {
+            $events += (int) $row->events;
+            $pageViews += (int) $row->page_views;
+            $conversions += (int) $row->conversions;
+        }
 
         return [
-            'events' => (int) (clone $query)->count(),
-            'page_views' => (int) (clone $query)->where('event_category', 'page_view')->count(),
-            'conversions' => (int) (clone $query)->where('event_category', 'conversion')->count(),
-            ...SignalReportRevenue::shape($trackedPropertyId, SignalReportRevenue::byCurrency(clone $query)),
+            'events' => $events,
+            'page_views' => $pageViews,
+            'conversions' => $conversions,
+            ...SignalReportRevenue::shape($trackedPropertyId, SignalReportRevenue::fromCurrencyRows($rows->all())),
         ];
     }
 
@@ -90,14 +107,9 @@ final class LiveActivityReportService implements LiveActivityReportRead, ReportI
      */
     private function baseQuery(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId): Builder
     {
-        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query()->forOwner(), $signalSegmentId)
-            ->when(
-                filled($trackedPropertyId),
-                fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
-            )
-            ->when(
-                filled($from) || filled($until),
-                fn (Builder $query): Builder => ReportDateRange::apply($query, 'occurred_at', $from, $until)
-            );
+        $query = $this->segmentReportFilter->applyToEventQuery(SignalEvent::query()->forOwner(), $signalSegmentId, $trackedPropertyId);
+        ReportDateRange::forPropertyId($query, 'occurred_at', $from, $until, $trackedPropertyId);
+
+        return $query;
     }
 }

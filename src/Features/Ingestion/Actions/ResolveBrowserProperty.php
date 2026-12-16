@@ -4,15 +4,24 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
+use AIArmada\CommerceSupport\Persistence\OwnerCache;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\CommerceSupport\Support\OwnerScopeConfigFactory;
+use AIArmada\CommerceSupport\Support\OwnerScopeKey;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserProperty;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserPropertyResolver;
+use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Features\Ingestion\Support\BrowserContextCache;
 use Illuminate\Database\Eloquent\Model;
 
 final readonly class ResolveBrowserProperty implements BrowserPropertyResolver
 {
-    public function __construct(private ResolveTrackedProperty $properties) {}
+    private const int CACHE_TTL_SECONDS = 300;
+
+    public function __construct(
+        private ResolveTrackedProperty $properties,
+        private BrowserContextCache $cache,
+    ) {}
 
     public function resolve(): ?BrowserProperty
     {
@@ -23,8 +32,50 @@ final readonly class ResolveBrowserProperty implements BrowserPropertyResolver
             return null;
         }
 
-        $property = $this->properties->resolveConfiguredForOwner($owner, 'browser');
+        $scope = $scoped ? OwnerScopeKey::forOwner($owner) : OwnerScopeKey::GLOBAL;
+        $cacheKey = self::cacheKey();
 
-        return $property === null ? null : new BrowserProperty((string) $property->getKey(), $property->write_key);
+        return $this->cache->rememberBrowserProperty($scope, $cacheKey, function () use ($owner, $scope, $cacheKey): ?BrowserProperty {
+            $property = OwnerCache::remember(
+                $owner,
+                $cacheKey,
+                self::CACHE_TTL_SECONDS,
+                function () use ($owner, $scope): ?BrowserProperty {
+                    $loaded = $this->properties->resolveConfiguredForOwner($owner, 'browser');
+
+                    if (! $loaded instanceof TrackedProperty) {
+                        return null;
+                    }
+
+                    $this->cache->putTrackedProperty($scope, $loaded);
+
+                    return new BrowserProperty((string) $loaded->getKey(), $loaded->write_key);
+                },
+            );
+
+            return $property instanceof BrowserProperty ? $property : null;
+        });
+    }
+
+    public static function forgetCached(?string $ownerType, string | int | null $ownerId): void
+    {
+        $scoped = OwnerScopeConfigFactory::fromConfig('signals.owner')->enabled;
+        $owner = $scoped ? OwnerContext::fromTypeAndId($ownerType, $ownerId) : null;
+
+        OwnerCache::forget($owner, self::cacheKey());
+    }
+
+    private static function cacheKey(): string
+    {
+        return 'signals.browser.property.' . hash('sha256', serialize([
+            'id' => config('signals.integrations.browser.tracked_property.id'),
+            'slug' => config('signals.integrations.browser.tracked_property.slug'),
+            'auto_create' => (bool) config('signals.integrations.browser.tracked_property.auto_create', false),
+            'enabled' => (bool) config('signals.integrations.browser.enabled', false),
+            'name' => config('signals.integrations.browser.tracked_property.name', 'Commerce Browser'),
+            'property_type' => config('signals.defaults.property_type', 'website'),
+            'timezone' => config('signals.defaults.timezone', 'UTC'),
+            'currency' => config('signals.defaults.currency', 'MYR'),
+        ]));
     }
 }

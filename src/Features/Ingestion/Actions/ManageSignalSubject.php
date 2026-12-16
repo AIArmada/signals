@@ -9,6 +9,9 @@ use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalInbox;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
+use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
+use AIArmada\Signals\Features\Ingestion\Support\BrowserContextCache;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
 use AIArmada\Signals\Features\Reporting\Api\InvalidatePropertyExports;
 use Carbon\CarbonImmutable;
@@ -21,6 +24,7 @@ final readonly class ManageSignalSubject
         private ManageSignalConsent $consents,
         private MarkSubjectProjectionWork $projectionWork,
         private InvalidatePropertyExports $exports,
+        private BrowserContextCache $cache,
     ) {}
 
     /** @return array{records: list<array<string, mixed>>, next: string|null} */
@@ -76,22 +80,25 @@ final readonly class ManageSignalSubject
         $property = SignalOwnershipGuard::findPropertyOrFail($propertyId, $owner);
 
         $property->getConnection()->transaction(function () use ($property, $subject, $status): void {
-            $property->newQuery()->forOwner()->whereKey($property->id)->lockForUpdate()->firstOrFail();
-            $consent = SignalConsent::query()->forOwner()->where('tracked_property_id', $property->id)
-                ->where('subject_hash', $this->consents->subjectHash($property->id, $subject))->lockForUpdate()->firstOrFail();
+            $lockedProperty = TrackedProperty::query()->forOwner()->whereKey($property->id)->sharedLock()->firstOrFail();
+            $this->cache->forgetConsent((string) $lockedProperty->id);
+            $hash = $this->consents->subjectHash($lockedProperty->id, $subject);
+            CrossTenantQuery::lockConsentSubject($lockedProperty, $hash);
+            $consent = SignalConsent::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
+                ->where('subject_hash', $hash)->lockForUpdate()->firstOrFail();
 
             $consent->update([
                 'status' => $status, 'token_hash' => null, 'purposes' => [],
                 'decided_at' => CarbonImmutable::now(), 'expires_at' => null,
             ]);
 
-            $this->projectionWork->handle($property, $consent->id);
+            $this->projectionWork->handle($lockedProperty, $consent->id);
 
-            SignalInbox::query()->forOwner()->where('tracked_property_id', $property->id)->where('consent_id', $consent->id)->delete();
-            SignalEvent::query()->forOwner()->where('tracked_property_id', $property->id)->where('consent_id', $consent->id)->delete();
-            SignalSession::query()->forOwner()->where('tracked_property_id', $property->id)->where('consent_id', $consent->id)->delete();
-            SignalIdentity::query()->forOwner()->where('tracked_property_id', $property->id)->where('consent_id', $consent->id)->delete();
-            $this->exports->invalidate($property->id);
+            SignalInbox::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)->where('consent_id', $consent->id)->delete();
+            SignalIdentity::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)->where('consent_id', $consent->id)->delete();
+            SignalSession::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)->where('consent_id', $consent->id)->delete();
+            SignalEvent::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)->where('consent_id', $consent->id)->delete();
+            $this->exports->invalidate($lockedProperty->id);
         });
     }
 }

@@ -24,17 +24,28 @@ final readonly class ReadProjectionHealth implements ProjectionHealth
             $hourly->where('tracked_property_id', $propertyId);
         }
 
-        $row = $work->toBase()->selectRaw('COUNT(*) AS pending, MIN(created_at) AS oldest')->first();
-        $oldest = $row?->oldest === null ? null : CarbonImmutable::parse((string) $row->oldest);
+        $pending = $work->count();
+        $oldestValue = (clone $work)->min('created_at');
+        $oldest = $oldestValue === null ? null : CarbonImmutable::parse((string) $oldestValue);
         $lastDaily = $daily->max('updated_at');
         $lastHourly = $hourly->max('updated_at');
 
         return [
-            'pending' => (int) ($row->pending ?? 0),
+            'pending' => $pending,
             'oldest_pending_at' => $oldest?->toIso8601String(),
             'oldest_pending_seconds' => $oldest === null ? null : max(0, (int) $oldest->diffInSeconds(CarbonImmutable::now())),
             'last_daily_refresh_at' => $lastDaily === null ? null : CarbonImmutable::parse((string) $lastDaily)->toIso8601String(),
             'last_hourly_refresh_at' => $lastHourly === null ? null : CarbonImmutable::parse((string) $lastHourly)->toIso8601String(),
         ];
+    }
+
+    public function hasPendingDailyWorkInRange(string $propertyId, CarbonImmutable $fromUtc, CarbonImmutable $untilUtc): bool
+    {
+        return SignalProjectionWork::query()->forOwner()
+            ->where('tracked_property_id', $propertyId)
+            ->where('daily_pending', true)
+            ->where('occurred_at', '>=', $fromUtc->toIso8601String())
+            ->where('occurred_at', '<', $untilUtc->toIso8601String())
+            ->exists();
     }
 }

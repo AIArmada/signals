@@ -13,6 +13,7 @@ use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
+use AIArmada\Signals\Support\ReportStatementTimeout;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use AIArmada\Signals\Support\SignalReportRevenue;
 use Illuminate\Database\Eloquent\Builder;
@@ -52,20 +53,59 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             $context['lookback_days'],
         );
         $campaignExpression = $this->dimensionExpression('campaign', $context['attribution_model']);
+        $revenueColumn = $this->revenueColumn($context['attribution_model']);
+        $connection = $query->getModel()->getConnection();
 
-        $totals = (clone $query)->toBase()
-            ->selectRaw('COUNT(DISTINCT id) as attributed_events')
-            ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
-            ->selectRaw("COUNT(DISTINCT id) FILTER (WHERE event_category = 'conversion') as conversions")
-            ->addSelect(new IdentifierExpression('COUNT(DISTINCT %s) as campaigns', [$campaignExpression]))
-            ->first();
+        if ($context['attribution_model'] === SavedSignalReportDefinition::ATTRIBUTION_MODEL_EVENT) {
+            [$rows, $campaigns, $actorTotals] = ReportStatementTimeout::run($connection, static function () use ($query): array {
+                $rows = (clone $query)->toBase()
+                    ->selectRaw('UPPER(currency) as currency')
+                    ->selectRaw('COUNT(*) as attributed_events')
+                    ->selectRaw("COUNT(*) FILTER (WHERE event_category = 'conversion') as conversions")
+                    ->selectRaw('COALESCE(SUM(revenue_minor), 0) as revenue_minor')
+                    ->groupByRaw('UPPER(currency)')
+                    ->get();
+                $campaignQuery = (clone $query)->toBase()->whereNotNull('campaign')->select('campaign')->distinct();
+                $campaigns = $campaignQuery->newQuery()->fromSub($campaignQuery, 'campaigns')->count();
+                $actorTotals = ReportActor::countGroupedActors(ReportActor::groupedEvents((clone $query)->toBase()))->first();
+
+                return [$rows, $campaigns, $actorTotals];
+            });
+            $attributedEvents = 0;
+            $conversions = 0;
+
+            foreach ($rows as $row) {
+                $attributedEvents += (int) $row->attributed_events;
+                $conversions += (int) $row->conversions;
+            }
+
+            return [
+                'attributed_events' => $attributedEvents,
+                'visitors' => (int) ($actorTotals->visitors ?? 0),
+                'conversions' => $conversions,
+                'campaigns' => (int) $campaigns,
+                ...SignalReportRevenue::shape($context['tracked_property_id'], SignalReportRevenue::fromCurrencyRows($rows->all())),
+            ];
+        }
+
+        [$totals, $revenueByCurrency] = ReportStatementTimeout::run($connection, static function () use ($query, $campaignExpression, $revenueColumn): array {
+            $totals = (clone $query)->toBase()
+                ->selectRaw('COUNT(DISTINCT id) as attributed_events')
+                ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
+                ->selectRaw("COUNT(DISTINCT id) FILTER (WHERE event_category = 'conversion') as conversions")
+                ->addSelect(new IdentifierExpression('COUNT(DISTINCT %s) as campaigns', [$campaignExpression]))
+                ->first();
+            $revenue = SignalReportRevenue::byCurrency(clone $query, $revenueColumn);
+
+            return [$totals, $revenue];
+        });
 
         return [
             'attributed_events' => (int) ($totals->attributed_events ?? 0),
             'visitors' => (int) ($totals->visitors ?? 0),
             'conversions' => (int) ($totals->conversions ?? 0),
             'campaigns' => (int) ($totals->campaigns ?? 0),
-            ...SignalReportRevenue::shape($context['tracked_property_id'], SignalReportRevenue::byCurrency(clone $query, $this->revenueColumn($context['attribution_model']))),
+            ...SignalReportRevenue::shape($context['tracked_property_id'], $revenueByCurrency),
         ];
     }
 
@@ -107,6 +147,7 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
         $referrerExpression = $this->dimensionExpression('referrer', $context['attribution_model']);
 
         $attributed = $context['attribution_model'] !== SavedSignalReportDefinition::ATTRIBUTION_MODEL_EVENT;
+        $query = SignalReportRevenue::joinReportingCurrency($query);
 
         return $query
             ->select('tracked_property_id')
@@ -120,7 +161,7 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             ->selectRaw($attributed ? 'SUM(attribution_credit) as events' : 'COUNT(*) as events')
             ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
             ->selectRaw($attributed ? "COALESCE(SUM(attribution_credit) FILTER (WHERE event_category = 'conversion'), 0) as conversions" : "COUNT(*) FILTER (WHERE event_category = 'conversion') as conversions")
-            ->addSelect(new IdentifierExpression('%s as revenue_minor', [SignalReportRevenue::conditionalRevenueExpression($this->revenueColumn($context['attribution_model']))]))
+            ->addSelect(SignalReportRevenue::conditionalRevenueSum($query->getModel()->getTable(), $this->revenueColumn($context['attribution_model'])))
             ->selectRaw('MAX(occurred_at) as last_seen_at')
             ->with('trackedProperty')
             ->groupBy('tracked_property_id')
@@ -143,7 +184,7 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             $query = $this->withAttributionDimensions($query, $trackedPropertyId, $from, $until, $attributionModel, $conversionEventName, $lookbackDays);
         }
 
-        return $this->segmentReportFilter->applyToEventQuery($query, $signalSegmentId)
+        $query = $this->segmentReportFilter->applyToEventQuery($query, $signalSegmentId, $trackedPropertyId)
             ->when(
                 $attributionModel !== SavedSignalReportDefinition::ATTRIBUTION_MODEL_EVENT,
                 fn (Builder $query): Builder => $query->where('event_name', $conversionEventName)
@@ -157,15 +198,10 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
                     ->orWhereNotNull('term')
                     ->orWhereNotNull('referrer')
                     ->orWhereIn('event_category', ['page_view', 'screen_view']);
-            }))
-            ->when(
-                filled($trackedPropertyId),
-                fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
-            )
-            ->when(
-                filled($from) || filled($until),
-                fn (Builder $query): Builder => ReportDateRange::apply($query, 'occurred_at', $from, $until)
-            );
+            }));
+        ReportDateRange::forPropertyId($query, 'occurred_at', $from, $until, $trackedPropertyId);
+
+        return $query;
     }
 
     /**
@@ -178,33 +214,46 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
         $outcomes = SignalEvent::query()->where('event_name', $conversionEventName)
             ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)
             ->when(filled($trackedPropertyId), fn (Builder $history): Builder => $history->where('tracked_property_id', $trackedPropertyId))
-            ->when(filled($from) || filled($until), fn (Builder $history): Builder => ReportDateRange::apply($history, 'occurred_at', $from, $until))
+            ->tap(fn (Builder $history) => ReportDateRange::forPropertyId($history, 'occurred_at', $from, $until, $trackedPropertyId))
             ->select($table . '.*')
             ->toBase();
 
         $direction = $attributionModel === SavedSignalReportDefinition::ATTRIBUTION_MODEL_FIRST_TOUCH ? 'asc' : 'desc';
-        $touch = SignalEvent::query()->select(['id', 'occurred_at', ...self::DIMENSIONS])
-            ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)
-            ->whereColumn('tracked_property_id', 'outcome.tracked_property_id')
-            ->whereRaw('owner_type IS NOT DISTINCT FROM outcome.owner_type')
-            ->whereRaw('owner_id IS NOT DISTINCT FROM outcome.owner_id')
-            ->whereRaw('consent_id IS NOT DISTINCT FROM outcome.consent_id')
-            ->where(fn (Builder $actor): Builder => $actor->whereColumn('signal_identity_id', 'outcome.signal_identity_id')
-                ->orWhere(fn (Builder $session): Builder => $session->whereNull('signal_identity_id')
-                    ->whereNull('outcome.signal_identity_id')->whereColumn('signal_session_id', 'outcome.signal_session_id')))
-            ->whereIn('event_category', ['page_view', 'screen_view'])
-            ->whereRaw('(occurred_at, id) < (outcome.occurred_at, outcome.id)')
-            ->whereRaw("occurred_at >= outcome.occurred_at - CAST(? AS integer) * INTERVAL '1 day'", [$lookbackDays])
-            ->when($attributionModel === SavedSignalReportDefinition::ATTRIBUTION_MODEL_LAST_NON_DIRECT, fn (Builder $touch): Builder => $touch->where(function (Builder $nonDirect): void {
-                $nonDirect->whereRaw("NULLIF(LOWER(source), 'direct') IS NOT NULL AND source <> ''")
-                    ->orWhereRaw("LOWER(medium) NOT IN ('direct', '(none)', 'none', '')")
-                    ->orWhereNotNull('campaign')
-                    ->orWhereNotNull('referrer');
-            }))
-            ->orderBy('occurred_at', $direction)
-            ->orderBy('id', $direction)
-            ->when(! SavedSignalReportDefinition::usesWeightedAttribution($attributionModel), fn (Builder $touch): Builder => $touch->limit(1))
-            ->toBase();
+        $makeTouch = function (bool $byIdentity) use ($attributionModel, $direction, $lookbackDays): Builder {
+            $touch = SignalEvent::query()->select(['id', 'occurred_at', ...self::DIMENSIONS])
+                ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)
+                ->whereColumn('tracked_property_id', 'outcome.tracked_property_id')
+                ->whereRaw('owner_type IS NOT DISTINCT FROM outcome.owner_type')
+                ->whereRaw('owner_id IS NOT DISTINCT FROM outcome.owner_id')
+                ->whereRaw('consent_id IS NOT DISTINCT FROM outcome.consent_id');
+
+            if ($byIdentity) {
+                $touch->whereColumn('signal_identity_id', 'outcome.signal_identity_id');
+            } else {
+                $touch->whereNull('signal_identity_id')
+                    ->whereRaw('outcome.signal_identity_id IS NULL')
+                    ->whereColumn('signal_session_id', 'outcome.signal_session_id');
+            }
+
+            $touch->whereIn('event_category', ['page_view', 'screen_view'])
+                ->whereRaw('(occurred_at, id) < (outcome.occurred_at, outcome.id)')
+                ->whereRaw("occurred_at >= outcome.occurred_at - CAST(? AS integer) * INTERVAL '1 day'", [$lookbackDays])
+                ->when($attributionModel === SavedSignalReportDefinition::ATTRIBUTION_MODEL_LAST_NON_DIRECT, fn (Builder $touch): Builder => $touch->where(function (Builder $nonDirect): void {
+                    $nonDirect->whereRaw("NULLIF(LOWER(source), 'direct') IS NOT NULL AND source <> ''")
+                        ->orWhereRaw("LOWER(medium) NOT IN ('direct', '(none)', 'none', '')")
+                        ->orWhereNotNull('campaign')
+                        ->orWhereNotNull('referrer');
+                }))
+                ->orderBy('occurred_at', $direction)
+                ->orderBy('id', $direction)
+                ->when(! SavedSignalReportDefinition::usesWeightedAttribution($attributionModel), fn (Builder $touch): Builder => $touch->limit(1));
+
+            return $touch;
+        };
+        $identityTouch = $makeTouch(true)->toBase();
+        $sessionTouch = $makeTouch(false)->toBase();
+        $touch = $identityTouch->newQuery()->fromSub($identityTouch, 'touch_identity')->select('*')
+            ->unionAll($sessionTouch->newQuery()->fromSub($sessionTouch, 'touch_session')->select('*'));
 
         $ranked = $touch->newQuery()->fromSub($touch, 'candidate')->select('candidate.*')
             ->selectRaw('ROW_NUMBER() OVER (ORDER BY occurred_at, id) AS touch_position')

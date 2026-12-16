@@ -26,23 +26,24 @@ final readonly class PruneDailyMetrics implements PruneRollups
         return (new SignalDailyMetric)->getConnection()->transaction(function () use ($propertyId, $cutoff, $limit): int {
             $query = SignalDailyMetric::query()->forOwner()->where('tracked_property_id', $propertyId)
                 ->where('date', '<', $cutoff->toDateString());
-            $ids = (clone $query)->orderBy('id')->limit($limit)->lockForUpdate()->pluck('id');
+            $ids = (clone $query)->orderBy('date')->orderBy('id')->limit($limit)->lock('FOR UPDATE SKIP LOCKED')->pluck('id');
 
-            $daily = $query->whereIn('id', $ids)->delete();
+            $daily = $ids->isNotEmpty() ? $query->whereIn('id', $ids)->delete() : 0;
 
             $dailyActors = SignalDailyActor::query()->forOwner()->where('tracked_property_id', $propertyId)
                 ->where('date', '<', $cutoff->toDateString());
-            $dailyActorIds = (clone $dailyActors)->orderBy('id')->limit($limit)->lockForUpdate()->pluck('id');
-            $dailyActors->whereIn('id', $dailyActorIds)->delete();
+            $dailyActorIds = (clone $dailyActors)->orderBy('date')->orderBy('id')->limit($limit)->lock('FOR UPDATE SKIP LOCKED')->pluck('id');
+            $dailyActorCount = $dailyActorIds->isNotEmpty() ? $dailyActors->whereIn('id', $dailyActorIds)->delete() : 0;
 
             $hourly = SignalHourlyMetric::query()->forOwner()->where('tracked_property_id', $propertyId)->where('hour_start', '<', $cutoff);
-            $hourIds = (clone $hourly)->orderBy('id')->limit($limit)->lockForUpdate()->pluck('id');
+            $hourIds = (clone $hourly)->orderBy('hour_start')->orderBy('id')->limit($limit)->lock('FOR UPDATE SKIP LOCKED')->pluck('id');
+            $hourlyCount = $hourIds->isNotEmpty() ? $hourly->whereIn('id', $hourIds)->delete() : 0;
 
             $hourlyActors = SignalHourlyActor::query()->forOwner()->where('tracked_property_id', $propertyId)->where('hour_start', '<', $cutoff);
-            $hourlyActorIds = (clone $hourlyActors)->orderBy('id')->limit($limit)->lockForUpdate()->pluck('id');
-            $hourlyActors->whereIn('id', $hourlyActorIds)->delete();
+            $hourlyActorIds = (clone $hourlyActors)->orderBy('hour_start')->orderBy('id')->limit($limit)->lock('FOR UPDATE SKIP LOCKED')->pluck('id');
+            $hourlyActorCount = $hourlyActorIds->isNotEmpty() ? $hourlyActors->whereIn('id', $hourlyActorIds)->delete() : 0;
 
-            return $daily + $hourly->whereIn('id', $hourIds)->delete();
+            return $daily + $dailyActorCount + $hourlyCount + $hourlyActorCount;
         });
     }
 }

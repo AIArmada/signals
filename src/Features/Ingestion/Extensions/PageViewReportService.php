@@ -73,9 +73,10 @@ final class PageViewReportService implements ReportInterface
      */
     private function baseQuery(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null): Builder
     {
-        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId)
-            ->where('event_category', 'page_view')
-            ->when($trackedPropertyId !== null, fn (Builder $q): Builder => $q->where('tracked_property_id', $trackedPropertyId))
-            ->when($from !== null || $until !== null, fn (Builder $q): Builder => ReportDateRange::apply($q, 'occurred_at', $from, $until));
+        $query = $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId, $trackedPropertyId)
+            ->where('event_category', 'page_view');
+        ReportDateRange::forPropertyId($query, 'occurred_at', $from, $until, $trackedPropertyId);
+
+        return $query;
     }
 }

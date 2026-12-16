@@ -4,16 +4,21 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Actions\Recorders;
 
-use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use DateTimeImmutable;
 use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
 
 final class OrderSignalRecorder
 {
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
     public function __construct(private readonly SignalRecorderSupport $support) {}
 
-    public function recordPaid(Model $order, string $transactionId, string $gateway, int $amount, string $occurredAt): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordPaid(Model $order, string $transactionId, string $gateway, int $amount, string $occurredAt): ?array
     {
         if ($transactionId === '' || $gateway === '') {
             throw new InvalidArgumentException('Trusted order paid signal requires a stable transaction id and gateway.');
@@ -46,7 +51,10 @@ final class OrderSignalRecorder
         );
     }
 
-    public function recordRefunded(Model $order, string $refundId, int $amount, string $occurredAt, ?string $reason = null): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordRefunded(Model $order, string $refundId, int $amount, string $occurredAt, ?string $reason = null): ?array
     {
         if ($refundId === '') {
             throw new InvalidArgumentException('Trusted order refunded signal requires a stable refund id.');
@@ -80,6 +88,7 @@ final class OrderSignalRecorder
 
     /**
      * @param  array<string, mixed>  $extraProperties
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
      */
     private function record(
         Model $order,
@@ -91,7 +100,7 @@ final class OrderSignalRecorder
         int $revenueMinor,
         int $refundedMinor,
         array $extraProperties,
-    ): ?SignalEvent {
+    ): ?array {
         if (! $this->support->isEventRecordingEnabled($eventKey)) {
             return null;
         }

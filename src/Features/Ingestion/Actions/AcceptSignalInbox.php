@@ -61,7 +61,24 @@ final readonly class AcceptSignalInbox
             return $results;
         }
 
-        return OwnerContext::withOwner($owner, fn (): array => $property->getConnection()->transaction(function () use ($property, $payloads, $trusted, $results): array {
+        $preparedPayloads = [];
+
+        foreach ($payloads as $index => $payload) {
+            try {
+                $preparedPayloads[$index] = $this->prepare->prepare($property, $payload, $trusted);
+            } catch (InvalidArgumentException) {
+                $results[$index] = ['status' => 'rejected', 'code' => 'invalid_event'];
+                unset($payloads[$index]);
+            }
+        }
+
+        if ($payloads === []) {
+            ksort($results);
+
+            return $results;
+        }
+
+        return OwnerContext::withOwner($owner, fn (): array => $property->getConnection()->transaction(function () use ($property, $payloads, $preparedPayloads, $trusted, $results): array {
             try {
                 ['property' => $lockedProperty, 'grants' => $grants] = $this->consent->lockBatchEventContexts($property, $payloads);
             } catch (SignalConsentDenied) {
@@ -83,7 +100,7 @@ final readonly class AcceptSignalInbox
 
             foreach ($payloads as $index => $payload) {
                 try {
-                    $prepared = $this->prepare->prepare($property, $payload, $trusted);
+                    $prepared = $preparedPayloads[$index];
                     $grant = $grants[$index] ?? null;
 
                     if ($grant === null || ! $grant->allows('analytics', $now)) {
@@ -142,7 +159,7 @@ final readonly class AcceptSignalInbox
             ['property' => $lockedProperty, 'grant' => $grant] = $this->consent->lockEventContext($property, $payload);
 
             return $this->acceptPrepared($property, $lockedProperty, $grant, $prepared, $trusted);
-        }, connection: $property->getConnection()));
+        }, attempts: 5, connection: $property->getConnection()));
     }
 
     /**
@@ -242,6 +259,7 @@ final readonly class AcceptSignalInbox
             'ingestion_source' => $source, 'idempotency_key' => $key,
             'payload' => json_encode($safe, JSON_THROW_ON_ERROR),
             'status' => 'pending', 'attempts' => 0, 'available_at' => $nowIso,
+            'occurred_at' => $prepared['occurredAt']->utc()->toIso8601String(),
             'created_at' => $nowIso, 'updated_at' => $nowIso,
         ];
 

@@ -4,13 +4,17 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Actions\Recorders;
 
-use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
-
 final class VoucherSignalRecorder
 {
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
     public function __construct(private readonly SignalRecorderSupport $support) {}
 
-    public function recordApplied(object $cart, object $voucher, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordApplied(object $cart, object $voucher, object $event): ?array
     {
         return $this->record(
             cart: $cart,
@@ -20,7 +24,10 @@ final class VoucherSignalRecorder
         );
     }
 
-    public function recordRemoved(object $cart, object $voucher, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordRemoved(object $cart, object $voucher, object $event): ?array
     {
         return $this->record(
             cart: $cart,
@@ -30,7 +37,10 @@ final class VoucherSignalRecorder
         );
     }
 
-    private function record(object $cart, object $voucher, object $event, string $eventName): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    private function record(object $cart, object $voucher, object $event, string $eventName): ?array
     {
         $trackedProperty = $this->support->resolveTrackedPropertyForCart($cart, 'vouchers');
 

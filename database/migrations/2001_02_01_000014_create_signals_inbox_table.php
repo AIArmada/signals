@@ -28,14 +28,17 @@ return new class extends Migration
             $table->timestampTz('processed_at')->nullable();
             $table->uuid('event_id')->nullable();
             $table->string('failure_code', 64)->nullable();
+            $table->timestampTz('occurred_at');
             $table->timestampsTz();
             $table->unique(['tracked_property_id', 'ingestion_source', 'idempotency_key'], 'signal_inbox_idem_unique');
         });
 
         $grammar = DB::connection()->getQueryGrammar();
         $quotedTable = $grammar->wrapTable($tableName);
-        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_ready_idx') . ' ON ' . $quotedTable . " (tracked_property_id, status, available_at, id) WHERE status = 'pending'");
-        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_global_ready_idx') . ' ON ' . $quotedTable . " (status, available_at, id) WHERE status = 'pending'");
-        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_owner_ready_idx') . ' ON ' . $quotedTable . " (owner_type, owner_id, status, available_at, id) WHERE status = 'pending'");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_ready_idx') . ' ON ' . $quotedTable . " (tracked_property_id, available_at, id) WHERE status = 'pending'");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_global_ready_idx') . ' ON ' . $quotedTable . " (available_at, id) WHERE status = 'pending'");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_owner_ready_idx') . ' ON ' . $quotedTable . " (owner_type, owner_id, available_at, id) WHERE status = 'pending'");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_processed_idx') . ' ON ' . $quotedTable . " (tracked_property_id, processed_at, id) WHERE status IN ('processed', 'discarded', 'quarantined')");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_pending_occurred_idx') . ' ON ' . $quotedTable . " (tracked_property_id, occurred_at) WHERE status = 'pending'");
     }
 };

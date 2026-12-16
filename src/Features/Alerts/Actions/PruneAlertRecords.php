@@ -19,11 +19,11 @@ final readonly class PruneAlertRecords implements PruneAlertHistory
                 ->whereIn('signal_alert_log_id', (clone $logs)->select('id'))
                 ->whereIn('status', ['sent', 'dead'])
                 ->where('created_at', '<', $deliveriesBefore);
-            $ids = (clone $deliveries)->orderBy('id')->limit($limit)->lockForUpdate()->pluck('id');
+            $ids = (clone $deliveries)->orderBy('created_at')->orderBy('id')->limit($limit)->lock('FOR UPDATE SKIP LOCKED')->pluck('id');
             $count = $deliveries->whereIn('id', $ids)->delete();
 
             $expired = $logs->where('created_at', '<', $logsBefore)->whereDoesntHave('deliveries');
-            $ids = (clone $expired)->orderBy('id')->limit($limit)->lockForUpdate()->pluck('id');
+            $ids = (clone $expired)->orderBy('created_at')->orderBy('id')->limit($limit)->lock('FOR UPDATE SKIP LOCKED')->pluck('id');
 
             return $count + $expired->whereIn('id', $ids)->delete();
         });

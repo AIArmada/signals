@@ -13,7 +13,6 @@ use AIArmada\AffiliateNetwork\Features\Catalog\Api\OfferSignalReader;
 use AIArmada\AffiliateNetwork\Features\Enrollment\Api\ApplicationSignalReader;
 use AIArmada\AffiliateNetwork\Features\Ledger\Api\ConversionSignalReader;
 use AIArmada\AffiliateNetwork\Features\Sites\Api\SitesApi;
-use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use Illuminate\Support\Str;
 
 final readonly class AffiliateNetworkSignalRecorder
@@ -26,27 +25,42 @@ final readonly class AffiliateNetworkSignalRecorder
         private SitesApi $sites,
     ) {}
 
-    public function recordOfferCreated(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordOfferCreated(object $event): ?array
     {
         return $event instanceof OfferCreated ? $this->offer($event, 'offer.created') : null;
     }
 
-    public function recordOfferUpdated(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordOfferUpdated(object $event): ?array
     {
         return $event instanceof OfferUpdated ? $this->offer($event, 'offer.updated') : null;
     }
 
-    public function recordApplicationSubmitted(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordApplicationSubmitted(object $event): ?array
     {
         return $event instanceof ApplicationSubmitted ? $this->application($event, 'application.submitted') : null;
     }
 
-    public function recordApplicationApproved(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordApplicationApproved(object $event): ?array
     {
         return $event instanceof ApplicationApproved ? $this->application($event, 'application.approved') : null;
     }
 
-    public function recordNetworkConversion(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordNetworkConversion(object $event): ?array
     {
         if (! $event instanceof NetworkConversionRecorded || ! Str::isUuid($event->leg->id)) {
             return null;
@@ -75,7 +89,10 @@ final readonly class AffiliateNetworkSignalRecorder
         return $this->record('network.conversion.recorded', $event->leg->id, $event->leg->id, $leg['occurred_at'], $leg['status'], $site->ownerType, $site->ownerId);
     }
 
-    private function offer(OfferCreated | OfferUpdated $event, string $name): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    private function offer(OfferCreated | OfferUpdated $event, string $name): ?array
     {
         if (! Str::isUuid($event->offerId)) {
             return null;
@@ -99,7 +116,10 @@ final readonly class AffiliateNetworkSignalRecorder
         return $this->record($name, $event->offerId, $key, $at, $offer['status'], $site->ownerType, $site->ownerId);
     }
 
-    private function application(ApplicationSubmitted | ApplicationApproved $event, string $name): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    private function application(ApplicationSubmitted | ApplicationApproved $event, string $name): ?array
     {
         if (! Str::isUuid($event->applicationId)) {
             return null;
@@ -130,11 +150,18 @@ final readonly class AffiliateNetworkSignalRecorder
         return $this->record($name, $event->applicationId, $key, $at, $application['status'], $site->ownerType, $site->ownerId);
     }
 
-    private function record(string $name, string $subjectId, string $key, string $at, string $status, ?string $ownerType, string | int | null $ownerId): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    private function record(string $name, string $subjectId, string $key, string $at, string $status, ?string $ownerType, string | int | null $ownerId): ?array
     {
         $property = $this->support->resolveTrackedPropertyForOwnerReference($ownerType, $ownerId, source: 'affiliate_network');
 
         if ($property === null) {
+            return null;
+        }
+
+        if (! $this->support->hasActiveConsent($property)) {
             return null;
         }
 

@@ -8,6 +8,7 @@ use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Features\Reporting\Api\DashboardLayoutAdministration;
 use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
 use AIArmada\Signals\Features\Reporting\Models\SignalDashboard;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
 
@@ -28,6 +29,7 @@ final class AdministerDashboardLayout implements DashboardLayoutAdministration
 
         return (new SignalDashboard)->getConnection()->transaction(function () use ($id, $name, $widgets): string {
             $normalized = [];
+            $reportIds = [];
 
             foreach ($widgets as $widget) {
                 if (! is_array($widget) || ! is_string($widget['report_id'] ?? null) || ! Str::isUuid($widget['report_id'])
@@ -35,8 +37,22 @@ final class AdministerDashboardLayout implements DashboardLayoutAdministration
                     throw new InvalidArgumentException('Invalid dashboard widget.');
                 }
 
-                SavedSignalReport::query()->forOwner()->where('report_type', 'event_explorer')->where('is_active', true)->whereKey($widget['report_id'])->firstOrFail(['id']);
+                $reportIds[] = $widget['report_id'];
                 $normalized[] = ['report_id' => $widget['report_id'], 'width' => (int) $widget['width'], 'compare' => $widget['compare']];
+            }
+
+            $uniqueReportIds = array_values(array_unique($reportIds));
+            $foundReportIds = SavedSignalReport::query()->forOwner()->where('report_type', 'event_explorer')->where('is_active', true)
+                ->whereKey($uniqueReportIds)->pluck('id')->all();
+
+            if (count($foundReportIds) !== count($uniqueReportIds)) {
+                $missingReportId = array_values(array_diff($uniqueReportIds, $foundReportIds))[0] ?? null;
+
+                if ($missingReportId === null) {
+                    throw new ModelNotFoundException;
+                }
+
+                throw (new ModelNotFoundException)->setModel(SavedSignalReport::class, $missingReportId);
             }
 
             $dashboard = $id === null ? new SignalDashboard : SignalDashboard::query()->forOwner()->whereKey($id)->lockForUpdate()->firstOrFail();

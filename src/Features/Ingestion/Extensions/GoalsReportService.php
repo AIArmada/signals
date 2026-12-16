@@ -45,7 +45,9 @@ final class GoalsReportService implements GoalsReportRead, ReportInterface
     public function report(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null): array
     {
         $goals = $this->configuration->goals($trackedPropertyId);
+        $cohortCte = $this->segmentReportFilter->cohortCte($signalSegmentId, $trackedPropertyId);
         $base = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId);
+        $matchedBase = $cohortCte === null ? $base : $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $cohortCte['name']);
         $eligibleByProperty = [];
         $byGoal = [];
         $overall = [];
@@ -77,7 +79,7 @@ final class GoalsReportService implements GoalsReportRead, ReportInterface
             $matched = null;
 
             foreach ($goals as $goal) {
-                $query = (clone $base)->where('event_name', $goal->eventName)
+                $query = (clone $matchedBase)->where('event_name', $goal->eventName)
                     ->when(filled($goal->eventCategory), fn (Builder $query): Builder => $query->where('event_category', $goal->eventCategory))
                     ->when(filled($goal->trackedPropertyId), fn (Builder $query): Builder => $query->where('tracked_property_id', $goal->trackedPropertyId));
 
@@ -90,7 +92,7 @@ final class GoalsReportService implements GoalsReportRead, ReportInterface
                 $matched = $matched === null ? $candidate : $matched->unionAll($candidate);
             }
 
-            $sql = 'WITH matched AS (' . $matched->toSql() . '), ranked AS (SELECT matched.*,'
+            $sql = ($cohortCte === null ? 'WITH ' : 'WITH ' . $cohortCte['sql'] . ', ') . 'matched AS (' . $matched->toSql() . '), ranked AS (SELECT matched.*,'
                 . ' ROW_NUMBER() OVER (PARTITION BY goal_id, ' . ReportActor::EVENT_KEY . ' ORDER BY id) AS goal_actor_rank,'
                 . ' ROW_NUMBER() OVER (PARTITION BY id ORDER BY goal_id) AS event_rank,'
                 . ' ROW_NUMBER() OVER (PARTITION BY ' . ReportActor::EVENT_KEY . ' ORDER BY id, goal_id) AS actor_rank FROM matched)'
@@ -103,7 +105,7 @@ final class GoalsReportService implements GoalsReportRead, ReportInterface
                 . ' SUM(revenue_minor) AS revenue_minor, MAX(occurred_at) AS last_hit_at'
                 . ' FROM ranked WHERE event_rank = 1 GROUP BY UPPER(currency)';
 
-            foreach ($matched->getConnection()->select($sql, $matched->getBindings()) as $metric) {
+            foreach ($matched->getConnection()->select($sql, [...($cohortCte['bindings'] ?? []), ...$matched->getBindings()]) as $metric) {
                 if ($metric->goal_id === null) {
                     $overall[] = $metric;
                 } else {
@@ -160,11 +162,12 @@ final class GoalsReportService implements GoalsReportRead, ReportInterface
     }
 
     /** @return Builder<SignalEvent> */
-    private function baseQuery(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId): Builder
+    private function baseQuery(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId, ?string $cohortCteName = null): Builder
     {
-        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId)
-            ->when(filled($trackedPropertyId), fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId))
-            ->when(filled($from) || filled($until), fn (Builder $query): Builder => ReportDateRange::apply($query, 'occurred_at', $from, $until));
+        $query = $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId, $trackedPropertyId, $cohortCteName);
+        ReportDateRange::forPropertyId($query, 'occurred_at', $from, $until, $trackedPropertyId);
+
+        return $query;
     }
 
     private function rate(int $converted, int $eligible): float

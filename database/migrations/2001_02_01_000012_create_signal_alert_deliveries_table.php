@@ -31,6 +31,7 @@ return new class extends Migration
 
             $table->unique(['signal_alert_log_id', 'channel', 'destination_key'], 'signal_alert_delivery_unique');
             $table->index(['status', 'available_at']);
+            $table->index(['status', 'created_at', 'id']);
             $table->index(['signal_alert_log_id', 'status']);
         });
     }

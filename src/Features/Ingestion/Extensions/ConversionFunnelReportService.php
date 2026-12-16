@@ -7,7 +7,6 @@ namespace AIArmada\Signals\Features\Ingestion\Extensions;
 use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Features\Ingestion\Api\ConversionFunnelReportRead;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
-use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalEventConditionQueryService;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
@@ -15,6 +14,7 @@ use AIArmada\Signals\Features\Ingestion\Queries\UnorderedFunnelStages;
 use AIArmada\Signals\Features\Reporting\Api\GoalDefinition;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
 use AIArmada\Signals\Features\Reporting\Api\SavedReportSnapshot;
+use AIArmada\Signals\Support\ReportStatementTimeout;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use AIArmada\Signals\Support\SignalCurrency;
 use AIArmada\Signals\Support\SignalReportRevenue;
@@ -250,10 +250,12 @@ final class ConversionFunnelReportService implements ConversionFunnelReportRead,
         $breakdowns = array_fill(0, count($steps), []);
 
         [$from, $until] = $this->resolveBounds($from, $until);
-        $base = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId);
-        $ctes = [];
-        $bindings = [];
+        $cohortCte = $this->segmentReportFilter->cohortCte($signalSegmentId, $trackedPropertyId);
+        $base = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $cohortCte['name'] ?? null);
+        $ctes = $cohortCte === null ? [] : [$cohortCte['sql']];
+        $bindings = $cohortCte['bindings'] ?? [];
         $summaries = [];
+        $hasUnlinkedEntry = $actor === 'visitor';
         $columns = 'tracked_property_id, id, occurred_at, currency, revenue_minor, actor_kind, actor_id, dimension_value';
         $dimensionExpression = match ($dimension) {
             'property' => 'CAST(tracked_property_id AS text)',
@@ -287,14 +289,37 @@ final class ConversionFunnelReportService implements ConversionFunnelReportRead,
             }
 
             $this->conditionQueryService->apply($query, $step['conditions'], $step['condition_match_type']);
+
+            if ($hasUnlinkedEntry && $index === 0) {
+                $unlinked = (clone $query)
+                    ->whereNull('signal_identity_id')
+                    ->whereNull('signal_session_id')
+                    ->selectRaw('UPPER(currency) AS currency')
+                    ->selectRaw(($dimension === 'none' ? 'NULL::text' : $dimensionExpression) . ' AS breakdown_value')
+                    ->selectRaw('COUNT(*) AS event_count')
+                    ->selectRaw('COALESCE(SUM(revenue_minor), 0) AS revenue_minor')
+                    ->groupByRaw('UPPER(currency)');
+
+                if ($dimension !== 'none') {
+                    $unlinked->groupByRaw($dimensionExpression);
+                }
+
+                $unlinked = $unlinked->toBase();
+                $ctes[] = 'unlinked_entry AS (' . $unlinked->toSql() . ')';
+                $bindings = [...$bindings, ...$unlinked->getBindings()];
+            }
+
             $query->select(['tracked_property_id', 'id', 'occurred_at', 'currency', 'revenue_minor']);
 
             match ($actor) {
                 'identity' => $query->whereNotNull('signal_identity_id')->selectRaw("'identity' AS actor_kind, signal_identity_id AS actor_id"),
                 'session' => $query->whereNotNull('signal_session_id')->selectRaw("'session' AS actor_kind, signal_session_id AS actor_id"),
                 default => $query
-                    ->selectRaw(ReportActor::EVENT_KIND . ' AS actor_kind')
-                    ->selectRaw(ReportActor::EVENT_ID . ' AS actor_id'),
+                    ->where(static function (Builder $actorQuery): void {
+                        $actorQuery->whereNotNull('signal_identity_id')->orWhereNotNull('signal_session_id');
+                    })
+                    ->selectRaw("CASE WHEN signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END AS actor_kind")
+                    ->selectRaw('COALESCE(signal_identity_id, signal_session_id) AS actor_id'),
             };
 
             $candidates = $query->selectRaw($dimensionExpression . ' AS dimension_value')->toBase();
@@ -372,21 +397,48 @@ final class ConversionFunnelReportService implements ConversionFunnelReportRead,
             $dimensionJoin = $dimension === 'none' ? '' : ' JOIN entry_dimensions USING (' . $actors . ')';
             $dimensionGroup = $dimension === 'none' ? '' : ', entry_dimensions.dimension_value';
 
-            $summaries[] = 'SELECT ' . $index . ' AS stage_index, UPPER(currency) AS currency, ' . $dimensionSelect . ' AS breakdown_value,'
-                . ' COUNT(*) AS event_count, 0 AS matched_count, 0::numeric AS duration_seconds, 0::numeric AS revenue_minor'
-                . ' FROM (SELECT DISTINCT ON (' . $actors . ') ' . $actors . ', currency'
-                . ' FROM ' . $stage . ' ORDER BY ' . $actors . ', ' . $selectionOrder . ') AS reached'
-                . $dimensionJoin . ' GROUP BY UPPER(currency)' . $dimensionGroup;
-            $summaries[] = 'SELECT ' . $index . ' AS stage_index, UPPER(currency) AS currency, ' . $dimensionSelect . ' AS breakdown_value,'
-                . ' 0 AS event_count, COUNT(*) AS matched_count, SUM(EXTRACT(EPOCH FROM completed_at - started_at)) AS duration_seconds,'
-                . ' SUM(revenue_minor) AS revenue_minor'
-                . ' FROM (SELECT DISTINCT ON (' . $actors . ') ' . $actors . ', currency, revenue_minor, ' . $completion . ' AS completed_at, started_at'
-                . ' FROM ' . $matched . ' ORDER BY ' . $actors . ', ' . $selectionOrder . ') AS reached'
-                . $dimensionJoin . ' GROUP BY UPPER(currency)' . $dimensionGroup;
+            if (! $step['optional']) {
+                $summaries[] = 'SELECT ' . $index . ' AS stage_index, UPPER(currency) AS currency, ' . $dimensionSelect . ' AS breakdown_value,'
+                    . ' COUNT(*) AS event_count, COUNT(*) AS matched_count, SUM(EXTRACT(EPOCH FROM completed_at - started_at)) AS duration_seconds,'
+                    . ' SUM(revenue_minor) AS revenue_minor'
+                    . ' FROM (SELECT DISTINCT ON (' . $actors . ') ' . $actors . ', currency, revenue_minor, ' . $completion . ' AS completed_at, started_at'
+                    . ' FROM ' . $matched . ' ORDER BY ' . $actors . ', ' . $selectionOrder . ') AS reached'
+                    . $dimensionJoin . ' GROUP BY UPPER(currency)' . $dimensionGroup;
+            } else {
+                $summaries[] = 'SELECT ' . $index . ' AS stage_index, UPPER(currency) AS currency, ' . $dimensionSelect . ' AS breakdown_value,'
+                    . ' COUNT(*) AS event_count, 0 AS matched_count, 0::numeric AS duration_seconds, 0::numeric AS revenue_minor'
+                    . ' FROM (SELECT DISTINCT ON (' . $actors . ') ' . $actors . ', currency'
+                    . ' FROM ' . $stage . ' ORDER BY ' . $actors . ', ' . $selectionOrder . ') AS reached'
+                    . $dimensionJoin . ' GROUP BY UPPER(currency)' . $dimensionGroup;
+                $summaries[] = 'SELECT ' . $index . ' AS stage_index, UPPER(currency) AS currency, ' . $dimensionSelect . ' AS breakdown_value,'
+                    . ' 0 AS event_count, COUNT(*) AS matched_count, SUM(EXTRACT(EPOCH FROM completed_at - started_at)) AS duration_seconds,'
+                    . ' SUM(revenue_minor) AS revenue_minor'
+                    . ' FROM (SELECT DISTINCT ON (' . $actors . ') ' . $actors . ', currency, revenue_minor, ' . $completion . ' AS completed_at, started_at'
+                    . ' FROM ' . $matched . ' ORDER BY ' . $actors . ', ' . $selectionOrder . ') AS reached'
+                    . $dimensionJoin . ' GROUP BY UPPER(currency)' . $dimensionGroup;
+            }
+        }
+
+        if ($hasUnlinkedEntry) {
+            $summaries[] = 'SELECT 0 AS stage_index, currency, breakdown_value, event_count, event_count AS matched_count,'
+                . ' 0::double precision AS duration_seconds, revenue_minor FROM unlinked_entry';
+
+            foreach ($steps as $index => $step) {
+                if ($index === 0) {
+                    continue;
+                }
+
+                if (! $step['optional']) {
+                    break;
+                }
+
+                $summaries[] = 'SELECT ' . $index . ' AS stage_index, currency, breakdown_value, event_count, 0 AS matched_count,'
+                    . ' 0::double precision AS duration_seconds, 0::numeric AS revenue_minor FROM unlinked_entry';
+            }
         }
 
         $sql = 'WITH ' . implode(', ', $ctes) . ' ' . implode(' UNION ALL ', $summaries);
-        $rows = $base->getModel()->getConnection()->select($sql, $bindings);
+        $rows = ReportStatementTimeout::run($base->getModel()->getConnection(), fn (): array => $base->getModel()->getConnection()->select($sql, $bindings));
 
         foreach ($rows as $row) {
             $index = (int) $row->stage_index;
@@ -585,17 +637,12 @@ final class ConversionFunnelReportService implements ConversionFunnelReportRead,
     /**
      * @return Builder<SignalEvent>
      */
-    private function baseQuery(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId): Builder
+    private function baseQuery(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId, ?string $cohortCteName = null): Builder
     {
-        return $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId)
-            ->when(
-                filled($trackedPropertyId),
-                fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
-            )
-            ->when(
-                filled($from) || filled($until),
-                fn (Builder $query): Builder => ReportDateRange::apply($query, 'occurred_at', $from, $until)
-            );
+        $query = $this->segmentReportFilter->applyToEventQuery(SignalEvent::query(), $signalSegmentId, $trackedPropertyId, $cohortCteName);
+        ReportDateRange::forPropertyId($query, 'occurred_at', $from, $until, $trackedPropertyId);
+
+        return $query;
     }
 
     private function rate(int $numerator, int $denominator): float

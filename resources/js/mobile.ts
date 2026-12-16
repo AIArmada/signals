@@ -1,9 +1,11 @@
-import { createSignalsTransport, type QueuedSignal } from './transport.js';
+import { createSignalsTransport, type QueuedSignal, type QueueMutation } from './transport.js';
 
 export interface SecureQueueStorage {
-    getItem(key: string): Promise<string | null>;
-    setItem(key: string, value: string): Promise<void>;
-    removeItem(key: string): Promise<void>;
+    loadItems(key: string, revision: string, anonymousId: string): Promise<QueuedSignal[]>;
+    putItem(key: string, revision: string, anonymousId: string, item: QueuedSignal): Promise<void>;
+    updateItems(key: string, items: readonly QueuedSignal[]): Promise<void>;
+    deleteItems(key: string, ids: readonly string[]): Promise<void>;
+    clear(key: string): Promise<void>;
 }
 
 export interface MobileSignalsOptions {
@@ -53,6 +55,9 @@ export async function createMobileSignals(options: MobileSignalsOptions) {
         await old?.retire();
         return initializeMobileSignals(options, endpoint, key, () => {
             if (mobileQueueLeases.get(key) === lease) mobileQueueLeases.delete(key);
+        }, () => {
+            const current = mobileQueueLeases.get(key);
+            return current === undefined || current === lease;
         });
     })();
     mobileQueueLeases.set(key, lease);
@@ -65,23 +70,18 @@ export async function createMobileSignals(options: MobileSignalsOptions) {
     }
 }
 
-async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: URL, key: string, release: () => void) {
+async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: URL, key: string, release: () => void, ownsQueue: () => boolean) {
     const now = options.now ?? Date.now;
     const inactivity = Math.max(60000, Math.min(3600000, options.inactivityMilliseconds ?? 1800000));
-    const stored = await options.storage.getItem(key);
+    const loaded = await options.storage.loadItems(key, options.consentRevision, options.anonymousId);
+    const initialQueue: QueuedSignal[] = Array.isArray(loaded)
+        ? loaded.filter(item => item?.event?.anonymous_id === options.anonymousId)
+        : [];
     const customKeys = new Set((options.customPropertyKeys ?? []).filter(name => marker.test(name) && !forbiddenProperty.test(name)));
-    let initialQueue: QueuedSignal[] = [];
-    if (stored !== null) {
-        try {
-            const record = JSON.parse(stored);
-            if (record.revision === options.consentRevision && record.anonymousId === options.anonymousId && Array.isArray(record.queue)) {
-                initialQueue = record.queue.filter((item: QueuedSignal) => item?.event?.anonymous_id === options.anonymousId);
-            }
-        } catch { }
-    }
 
     let active = true;
-    let retired = false;
+    let revoked = false;
+    let suppressClearMutations = false;
     let revoking: Promise<void> | null = null;
     let foregrounded = options.initialForegrounded ?? true;
     let lastActivity = now();
@@ -89,16 +89,11 @@ async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: 
     let sessionStartedAt = options.sessionStartedAt;
     let persistence = Promise.resolve();
     let failure: unknown = null;
-    const save = (queue: QueuedSignal[]) => {
-        if (retired) return;
-        const keep = queue.length > 0 && active;
+    const queuePersistence = (operation: () => Promise<void>) => {
+        if (revoked) return;
         persistence = persistence.catch(() => {}).then(async () => {
             try {
-                if (keep) {
-                    await options.storage.setItem(key, JSON.stringify({ revision: options.consentRevision, anonymousId: options.anonymousId, queue }));
-                } else {
-                    await options.storage.removeItem(key);
-                }
+                await operation();
                 failure = null;
             } catch (error) {
                 failure = error;
@@ -106,10 +101,29 @@ async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: 
             }
         });
     };
+    const handleMutation = (mutation: QueueMutation) => {
+        if (revoked) return;
+        if (mutation.type === 'add') {
+            if (!active) return;
+            queuePersistence(() => options.storage.putItem(key, options.consentRevision, options.anonymousId, mutation.item));
+        } else if (mutation.type === 'update') {
+            if (!active) return;
+            const items = mutation.items;
+            queuePersistence(() => options.storage.updateItems(key, items));
+        } else if (mutation.type === 'remove') {
+            const keys = mutation.keys;
+            queuePersistence(() => options.storage.deleteItems(key, keys));
+        } else if (mutation.type === 'clear') {
+            if (suppressClearMutations) return;
+            queuePersistence(() => options.storage.clear(key));
+        }
+    };
     const transport = createSignalsTransport({
         endpoint: endpoint.href, writeKey: options.writeKey, consentRevision: options.consentRevision,
         consentToken: () => active ? options.consentToken : null,
-        fetch: (input, init) => {
+        fetch: async (input, init) => {
+            await persist();
+            if (!active) throw new Error('Signals transport is inactive.');
             const headers = new Headers(init?.headers);
             headers.set('Origin', endpoint.origin);
             return options.fetch(input, { ...init, credentials: 'omit', headers });
@@ -117,7 +131,7 @@ async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: 
         identifier: options.identifier, now,
         online: options.online,
         schedule: setTimeout, cancel: clearTimeout,
-        initialQueue, onQueueChanged: save, onConsentDenied: () => { active = false; save([]); },
+        initialQueue, onQueueMutation: handleMutation, onConsentDenied: () => { active = false; },
     });
 
     async function persist() {
@@ -181,10 +195,18 @@ async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: 
         return result;
     }
 
+    function stopTransport(suppressClear: boolean) {
+        suppressClearMutations = suppressClear;
+        try {
+            transport.clear();
+        } finally {
+            suppressClearMutations = false;
+        }
+    }
+
     async function retire() {
-        retired = true;
         active = false;
-        transport.clear();
+        stopTransport(true);
         await persist();
     }
 
@@ -194,12 +216,16 @@ async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: 
     }
 
     async function revoke() {
-        if (retired) return;
+        if (revoked) return;
         if (revoking !== null) return revoking;
+        if (!ownsQueue()) {
+            revoked = true;
+            return;
+        }
         active = false;
-        transport.clear();
+        stopTransport(false);
         revoking = persist().then(() => {
-            retired = true;
+            revoked = true;
             release();
         }).finally(() => { revoking = null; });
         return revoking;
@@ -209,7 +235,7 @@ async function initializeMobileSignals(options: MobileSignalsOptions, endpoint: 
         await persist();
     } catch (error) {
         active = false;
-        transport.clear();
+        stopTransport(false);
         throw error;
     }
 

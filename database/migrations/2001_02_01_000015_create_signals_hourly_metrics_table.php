@@ -33,7 +33,7 @@ return new class extends Migration
             $table->timestampsTz();
 
             $table->unique(['tracked_property_id', 'hour_start']);
-            $table->index(['hour_start', 'owner_type', 'owner_id']);
+            $table->index(['owner_type', 'owner_id', 'hour_start']);
         });
     }
 };

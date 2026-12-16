@@ -6,16 +6,65 @@ export function createSignalsTransport(options) {
   var inFlight = 0;
   var closed = false;
   var selected = [];
-  function byteLength(value) { return encodeURIComponent(value).replace(/%[A-Fa-f0-9]{2}/g, 'x').length; }
+  var itemBytes = new WeakMap();
+  var encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+  var writeKeyJson = JSON.stringify(options.writeKey);
+  var cachedToken = undefined;
+  var cachedTokenOverhead = 0;
+  var terminal = new Set(['pending', 'processed', 'discarded', 'quarantined', 'rejected']);
+  function byteLength(value) {
+    if (encoder) return encoder.encode(value).length;
+    return encodeURIComponent(value).replace(/%[A-Fa-f0-9]{2}/g, 'x').length;
+  }
+  function baseBytes() {
+    return byteLength('{"write_key":' + writeKeyJson + ',"events":[]}');
+  }
+  function tokenOverhead(token) {
+    if (!token) return 0;
+    if (token === cachedToken) return cachedTokenOverhead;
+    cachedToken = token;
+    cachedTokenOverhead = byteLength(JSON.stringify({ consent_token: token })) - 1;
+    return cachedTokenOverhead;
+  }
+  function currentToken() {
+    return typeof options.consentToken === 'function' ? options.consentToken() : null;
+  }
+  function snapshotItem(item) {
+    return { event: item.event, expiresAt: item.expiresAt, attempts: item.attempts };
+  }
+  function emitMutation(mutation) {
+    if (typeof options.onQueueMutation === 'function') options.onQueueMutation(mutation);
+  }
+  function measureItem(item) {
+    var bytes = itemBytes.get(item);
+    if (bytes === undefined) {
+      bytes = byteLength(JSON.stringify(item.event));
+      itemBytes.set(item, bytes);
+    }
+    return bytes;
+  }
+  function itemKey(item) {
+    return item.event.idempotency_key;
+  }
   function notify() {
     if (typeof options.onQueueChanged === 'function') options.onQueueChanged(closed ? [] : JSON.parse(JSON.stringify(selected.concat(queue))));
   }
   if (Array.isArray(options.initialQueue)) {
-    queue = options.initialQueue.slice(0, 200).filter(function (item) {
-      return item && item.event && typeof item.event.event_name === 'string' && typeof item.event.idempotency_key === 'string' && item.event.idempotency_key.length <= 255 && item.event.consent_revision === options.consentRevision && !('consent_token' in item.event) && !('write_key' in item.event) && Number.isInteger(item.attempts) && item.attempts >= 0 && item.attempts < 6 && Number.isFinite(item.expiresAt) && item.expiresAt > options.now() && item.expiresAt <= options.now() + 300000 && byteLength(JSON.stringify(item.event)) <= 24000;
+    var initialNow = options.now();
+    options.initialQueue.slice(0, 200).forEach(function (item) {
+      if (!item || !item.event || typeof item.event.event_name !== 'string' || typeof item.event.idempotency_key !== 'string' || item.event.idempotency_key.length > 255 || item.event.consent_revision !== options.consentRevision || ('consent_token' in item.event) || ('write_key' in item.event) || !Number.isInteger(item.attempts) || item.attempts < 0 || item.attempts >= 6 || !Number.isFinite(item.expiresAt) || item.expiresAt <= initialNow || item.expiresAt > initialNow + 300000) return;
+      var bytes;
+      try {
+        bytes = byteLength(JSON.stringify(item.event));
+      } catch (error) {
+        return;
+      }
+      if (bytes > 24000) return;
+      var entry = { event: item.event, expiresAt: item.expiresAt, attempts: item.attempts };
+      itemBytes.set(entry, bytes);
+      queue.push(entry);
     });
   }
-  var terminal = new Set(['pending', 'processed', 'discarded', 'quarantined', 'rejected']);
 
   function schedule(delay) {
     if (closed || timer !== null || running || !queue.length || (options.online && !options.online())) return;
@@ -25,48 +74,203 @@ export function createSignalsTransport(options) {
     }, delay);
   }
 
-  function envelope(items) {
-    var token = typeof options.consentToken === 'function' ? options.consentToken() : null;
-    return JSON.stringify({ write_key: options.writeKey, events: items.map(function (item) { return token ? Object.assign({}, item.event, { consent_token: token }) : item.event; }) });
+  function envelope(items, token) {
+    return JSON.stringify({
+      write_key: options.writeKey,
+      events: items.map(function (item) {
+        return token ? Object.assign({}, item.event, { consent_token: token }) : item.event;
+      })
+    });
+  }
+
+  function pruneQueue() {
+    var now = options.now();
+    var removed = [];
+    queue = queue.filter(function (item) {
+      if (item.expiresAt > now && item.attempts < 6) return true;
+      removed.push(itemKey(item));
+      return false;
+    });
+    if (removed.length) emitMutation({ type: 'remove', keys: removed });
+    return removed.length > 0;
+  }
+
+  function takeBatch(tokenBytes, base) {
+    var batch = [];
+    var bytes = base;
+    while (queue.length && batch.length < 20) {
+      var candidate = queue[0];
+      var size = measureItem(candidate);
+      var addition = size + tokenBytes + (batch.length ? 1 : 0);
+      if (bytes + addition > 60000) break;
+      bytes += addition;
+      batch.push(queue.shift());
+    }
+    return batch;
   }
 
   function enqueue(data) {
     if (closed || !data || typeof data.event_name !== 'string') return false;
-    var before = queue.length;
-    queue = queue.filter(function (item) { return item.expiresAt > options.now() && item.attempts < 6; });
-    if (before !== queue.length) notify();
-    if (queue.length + inFlight >= 200) return false;
+    var pruned = pruneQueue();
+    if (queue.length + inFlight >= 200) {
+      if (pruned) notify();
+      return false;
+    }
     var key = options.identifier();
-    if (!key) return false;
+    if (!key) {
+      if (pruned) notify();
+      return false;
+    }
     try {
       var event = JSON.parse(JSON.stringify(data));
       delete event.write_key;
       delete event.consent_token;
       event.consent_revision = options.consentRevision;
       event.idempotency_key = key;
-      if (byteLength(JSON.stringify(event)) > 24000) return false;
-      queue.push({ event: event, expiresAt: options.now() + 300000, attempts: 0 });
+      var bytes = byteLength(JSON.stringify(event));
+      if (bytes > 24000) {
+        if (pruned) notify();
+        return false;
+      }
+      var item = { event: event, expiresAt: options.now() + 300000, attempts: 0 };
+      itemBytes.set(item, bytes);
+      queue.push(item);
+      emitMutation({ type: 'add', item: snapshotItem(item) });
       notify();
       schedule(500);
       return true;
     } catch (error) {
+      if (pruned) notify();
       return false;
     }
   }
 
-  function flush() {
-    if (timer !== null) { options.cancel(timer); timer = null; }
-    if (closed || running || (options.online && !options.online())) return running || Promise.resolve();
-    queue = queue.filter(function (item) { return item.expiresAt > options.now() && item.attempts < 6; });
-    if (!queue.length) { notify(); return Promise.resolve(); }
-    selected = [];
+  function requeue(items) {
+    if (closed) return;
+    var now = options.now();
+    var removed = new Set();
+    var keep = items.filter(function (item) {
+      if (item.expiresAt > now && item.attempts < 6) return true;
+      removed.add(itemKey(item));
+      return false;
+    });
+    if (removed.size) emitMutation({ type: 'remove', keys: Array.from(removed) });
+    if (keep.length) queue = keep.concat(queue);
     notify();
-    while (queue.length && selected.length < 20) {
-      if (byteLength(envelope(selected.concat(queue[0]))) > 60000) break;
-      selected.push(queue.shift());
+    schedule(500);
+  }
+
+  function drainUrgent() {
+    var token = currentToken();
+    var overhead = tokenOverhead(token);
+    var base = baseBytes();
+    var batches = [];
+    while (queue.length) {
+      var batch = takeBatch(overhead, base);
+      if (!batch.length) {
+        var dropped = queue.shift();
+        if (dropped) emitMutation({ type: 'remove', keys: [itemKey(dropped)] });
+        continue;
+      }
+      batch.forEach(function (item) { item.attempts++; });
+      emitMutation({ type: 'update', items: batch.map(snapshotItem) });
+      batches.push(batch);
     }
-    if (!selected.length) { queue.shift(); notify(); schedule(500); return Promise.resolve(); }
+    if (!batches.length) {
+      notify();
+      return Promise.resolve();
+    }
+    notify();
+    function acknowledge(batch, statuses) {
+      var removed = new Set();
+      var keep = [];
+      batch.forEach(function (item, index) {
+        if (statuses.has(index)) removed.add(itemKey(item));
+        else keep.push(item);
+      });
+      if (removed.size) emitMutation({ type: 'remove', keys: Array.from(removed) });
+      if (keep.length) requeue(keep);
+    }
+    var pending = batches.map(function (batch) {
+      return Promise.resolve().then(function () {
+        if (closed) return null;
+        return options.fetch(options.endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: envelope(batch, token),
+          credentials: 'same-origin',
+          redirect: 'error',
+          keepalive: true
+        });
+      }).then(function (response) {
+        if (!response || closed) return;
+        if (response.status === 401 || response.status === 403) {
+          clear();
+          if (typeof options.onConsentDenied === 'function') options.onConsentDenied();
+          return;
+        }
+        if (!response.ok) {
+          if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+            emitMutation({ type: 'remove', keys: batch.map(itemKey) });
+            return;
+          }
+          requeue(batch);
+          return;
+        }
+        return response.json().then(function (data) {
+          if (!data || !Array.isArray(data.receipts)) {
+            requeue(batch);
+            return;
+          }
+          var statuses = new Map();
+          data.receipts.forEach(function (receipt) {
+            if (receipt && Number.isInteger(receipt.index) && receipt.index >= 0 && receipt.index < batch.length && terminal.has(receipt.status)) {
+              statuses.set(receipt.index, receipt);
+            }
+          });
+          if (Array.from(statuses.values()).some(function (receipt) { return receipt.code === 'consent_denied'; })) {
+            clear();
+            if (typeof options.onConsentDenied === 'function') options.onConsentDenied();
+            return;
+          }
+          acknowledge(batch, statuses);
+        });
+      }).catch(function () {
+        requeue(batch);
+      });
+    });
+    return Promise.all(pending).then(function () {});
+  }
+
+  function flush(urgent) {
+    if (timer !== null) {
+      options.cancel(timer);
+      timer = null;
+    }
+    if (closed || (options.online && !options.online())) return running || Promise.resolve();
+    if (urgent === true) {
+      pruneQueue();
+      return drainUrgent();
+    }
+    if (running) return running;
+    pruneQueue();
+    if (!queue.length) {
+      notify();
+      return Promise.resolve();
+    }
+    var token = currentToken();
+    var overhead = tokenOverhead(token);
+    var base = baseBytes();
+    selected = takeBatch(overhead, base);
+    if (!selected.length) {
+      var dropped = queue.shift();
+      if (dropped) emitMutation({ type: 'remove', keys: [itemKey(dropped)] });
+      notify();
+      schedule(500);
+      return Promise.resolve();
+    }
     selected.forEach(function (item) { item.attempts++; });
+    emitMutation({ type: 'update', items: selected.map(snapshotItem) });
     inFlight = selected.length;
     notify();
     controller = new AbortController();
@@ -76,7 +280,7 @@ export function createSignalsTransport(options) {
       return options.fetch(options.endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: envelope(selected),
+        body: envelope(selected, token),
         credentials: 'same-origin',
         redirect: 'error',
         keepalive: true,
@@ -111,11 +315,22 @@ export function createSignalsTransport(options) {
       });
     }).catch(function () {}).finally(function () {
       inFlight = 0;
+      var settled = selected;
       selected = [];
       controller = null;
       running = null;
       if (closed) return;
-      retry = retry.filter(function (item) { return item.expiresAt > options.now() && item.attempts < 6; });
+      var now = options.now();
+      var removed = new Set();
+      retry = retry.filter(function (item) {
+        if (item.expiresAt > now && item.attempts < 6) return true;
+        removed.add(itemKey(item));
+        return false;
+      });
+      settled.forEach(function (item) {
+        if (retry.indexOf(item) === -1) removed.add(itemKey(item));
+      });
+      if (removed.size) emitMutation({ type: 'remove', keys: Array.from(removed) });
       queue = retry.concat(queue);
       notify();
       var delay = retry.length ? Math.min(30000, 1000 * Math.pow(2, retry[0].attempts - 1)) : 500;
@@ -127,8 +342,12 @@ export function createSignalsTransport(options) {
   function clear() {
     closed = true;
     queue = [];
-    if (timer !== null) { options.cancel(timer); timer = null; }
+    if (timer !== null) {
+      options.cancel(timer);
+      timer = null;
+    }
     if (controller) controller.abort();
+    emitMutation({ type: 'clear' });
     notify();
   }
 

@@ -4,13 +4,17 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Actions\Recorders;
 
-use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
-
 final class CartSignalRecorder
 {
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
     public function __construct(private readonly SignalRecorderSupport $support) {}
 
-    public function recordItemAdded(object $cart, object $item, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordItemAdded(object $cart, object $item, object $event): ?array
     {
         return $this->recordItem(
             cart: $cart,
@@ -20,7 +24,10 @@ final class CartSignalRecorder
         );
     }
 
-    public function recordItemRemoved(object $cart, object $item, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordItemRemoved(object $cart, object $item, object $event): ?array
     {
         return $this->recordItem(
             cart: $cart,
@@ -30,7 +37,10 @@ final class CartSignalRecorder
         );
     }
 
-    public function recordCleared(object $cart, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCleared(object $cart, object $event): ?array
     {
         return $this->recordCart($cart, $event, (string) config('signals.integrations.cart.cleared_event_name', 'cart.cleared'));
     }
@@ -52,15 +62,19 @@ final class CartSignalRecorder
         ];
     }
 
-    private function recordItem(object $cart, object $item, object $event, string $eventName): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    private function recordItem(object $cart, object $item, object $event, string $eventName): ?array
     {
         return $this->recordCart($cart, $event, $eventName, $this->itemProperties($item));
     }
 
     /**
      * @param  array<string, mixed>  $properties
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
      */
-    private function recordCart(object $cart, object $event, string $eventName, array $properties = []): ?SignalEvent
+    private function recordCart(object $cart, object $event, string $eventName, array $properties = []): ?array
     {
         $trackedProperty = $this->support->resolveTrackedPropertyForCart($cart, 'cart');
 

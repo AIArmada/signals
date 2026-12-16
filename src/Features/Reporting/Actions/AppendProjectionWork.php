@@ -68,6 +68,8 @@ final readonly class AppendProjectionWork implements RecordProjectionWork
             ];
         }
 
-        SignalProjectionWork::query()->insertOrIgnore($rows);
+        foreach (array_chunk($rows, 1000) as $chunk) {
+            SignalProjectionWork::query()->insertOrIgnore($chunk);
+        }
     }
 }

@@ -225,7 +225,8 @@ final class SignalAlertRule extends Model implements Auditable
                 'Owner scoping is enabled but no owner was resolved while saving a signal alert rule.',
             );
 
-            if ($rule->tracked_property_id !== '' && $rule->tracked_property_id !== null) {
+            if (($rule->exists === false || $rule->isDirty('tracked_property_id'))
+                && $rule->tracked_property_id !== '' && $rule->tracked_property_id !== null) {
                 $exists = app(TelemetryRead::class)->propertyCurrency((string) $rule->tracked_property_id) !== null;
 
                 if (! $exists) {

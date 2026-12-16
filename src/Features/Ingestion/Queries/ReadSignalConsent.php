@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Queries;
 
+use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\CommerceSupport\Support\OwnerScopeKey;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Features\Ingestion\Api\ConsentRead;
 use AIArmada\Signals\Features\Ingestion\Api\ConsentTokenResolver;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Features\Ingestion\Support\BrowserContextCache;
 use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
 use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
@@ -17,7 +20,10 @@ use Illuminate\Database\Eloquent\Builder;
 
 final readonly class ReadSignalConsent implements ConsentRead
 {
-    public function __construct(private ConsentTokenResolver $tokens) {}
+    public function __construct(
+        private ConsentTokenResolver $tokens,
+        private BrowserContextCache $cache,
+    ) {}
 
     public function revision(string $propertyId, ?string $token = null): ?string
     {
@@ -35,22 +41,33 @@ final readonly class ReadSignalConsent implements ConsentRead
         return $consent !== null && $consent->allows($purpose, CarbonImmutable::now());
     }
 
-    private function current(string $propertyId, ?string $token = null): ?SignalConsent
+    public function current(string $propertyId, ?string $token = null): ?SignalConsent
     {
-        $query = TrackedProperty::query()->whereKey($propertyId)->where('is_active', true);
-        $property = SignalOwnershipGuard::ownerScopingEnabled()
-            ? $query->forOwner()->first()
-            : $query->withoutOwnerScope()->whereNull('owner_type')->whereNull('owner_id')->first();
+        $rawToken = $token ?? $this->tokens->resolve($propertyId, []);
 
-        if ($property === null) {
+        if ($rawToken === null || preg_match('/\\A[a-f0-9]{64}\\z/', $rawToken) !== 1) {
             return null;
         }
 
-        $hash = $token === null
-            ? $this->tokenHash($property, [])
-            : (preg_match('/\\A[a-f0-9]{64}\\z/', $token) === 1 ? hash('sha256', $token) : null);
+        $hash = hash('sha256', $rawToken);
+        $scoped = SignalOwnershipGuard::ownerScopingEnabled();
+        $scope = $scoped ? OwnerScopeKey::forOwner(OwnerContext::resolve()) : OwnerScopeKey::GLOBAL;
 
-        return $hash === null ? null : $this->propertyGrants($property)->where('token_hash', $hash)->first();
+        return $this->cache->rememberConsent($scope, $propertyId, $hash, function () use ($propertyId, $hash, $scoped, $scope): ?SignalConsent {
+            $property = $this->cache->rememberTrackedProperty($scope, $propertyId, function () use ($propertyId, $scoped): ?TrackedProperty {
+                $query = TrackedProperty::query()->whereKey($propertyId)->where('is_active', true);
+
+                return $scoped
+                    ? $query->forOwner()->first()
+                    : $query->withoutOwnerScope()->whereNull('owner_type')->whereNull('owner_id')->first();
+            });
+
+            if (! $property instanceof TrackedProperty) {
+                return null;
+            }
+
+            return $this->propertyGrants($property)->where('token_hash', $hash)->first();
+        });
     }
 
     /** @param  array<string, mixed>  $payload */
@@ -164,6 +181,55 @@ final readonly class ReadSignalConsent implements ConsentRead
         }
 
         return ['property' => $current, 'grants' => $grants];
+    }
+
+    /**
+     * @param  array<string, ConsentProof>  $proofs  receipt id => proof
+     * @return array{valid: array<string, SignalConsent>, deferred: list<string>, discardable: list<string>}
+     */
+    public function resolveLockedProofBatch(TrackedProperty $property, array $proofs): array
+    {
+        $consentIds = array_values(array_unique(array_map(static fn (ConsentProof $proof): string => $proof->consentId, $proofs)));
+        $locked = CrossTenantQuery::lockConsentsForShareSkipLocked($property, $consentIds)->keyBy('id');
+        $now = CarbonImmutable::now();
+        $missingIds = array_values(array_diff($consentIds, $locked->keys()->all()));
+
+        /** @var array<string, SignalConsent> $committed */
+        $committed = [];
+
+        if ($missingIds !== []) {
+            $committed = $this->propertyGrants($property)->whereIn('id', $missingIds)->get()->keyBy('id')->all();
+        }
+
+        $valid = [];
+        $deferred = [];
+        $discardable = [];
+
+        foreach ($proofs as $receiptId => $proof) {
+            $grant = $locked->get($proof->consentId);
+
+            if ($grant instanceof SignalConsent) {
+                $revision = $grant->allows('analytics', $now) ? $grant->revision() : null;
+
+                if ($revision !== null && hash_equals($revision, $proof->revision)) {
+                    $valid[$receiptId] = $grant;
+                } else {
+                    $discardable[] = $receiptId;
+                }
+
+                continue;
+            }
+
+            $committedGrant = $committed[$proof->consentId] ?? null;
+
+            if ($committedGrant instanceof SignalConsent && $committedGrant->allows('analytics', $now)) {
+                $deferred[] = $receiptId;
+            } else {
+                $discardable[] = $receiptId;
+            }
+        }
+
+        return ['valid' => $valid, 'deferred' => $deferred, 'discardable' => $discardable];
     }
 
     private function assertLockedActiveProperty(TrackedProperty $property): TrackedProperty

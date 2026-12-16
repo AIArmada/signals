@@ -6,6 +6,7 @@ namespace AIArmada\Signals\Features\Browser\Queries;
 
 use AIArmada\Signals\Features\Browser\Api\BrowserPageProperties;
 use AIArmada\Signals\Features\Browser\Api\TrackerMarkup;
+use AIArmada\Signals\Features\Browser\EntryPoints\Http\TrackerScriptController;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserInteractionRules;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserProperty;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserPropertyResolver;
@@ -62,9 +63,16 @@ final class SignalsTrackerRenderer implements TrackerMarkup
         $pageProperties = $this->pageProperties($overrides);
         $interactionRules = $this->browserInteractionRules->forProperty($trackedProperty->id);
         $release = config('signals.integrations.browser.performance.release');
+        $geolocationEnabled = (bool) config('signals.features.geolocation.enabled', false)
+            && $this->boolOverride(
+                $overrides,
+                'enableGeolocation',
+                (bool) config('signals.integrations.browser.geolocation.enabled', false),
+            );
+        $identifyEnabled = (bool) config('signals.integrations.browser.identify.enabled', false);
         $attributes = [
             'defer' => true,
-            'src' => $this->signalUrl((string) config('signals.http.tracker_script', 'tracker.js')),
+            'src' => $this->trackerScriptUrl(),
             'data-signals-tracker' => '1',
             'data-write-key' => $trackedProperty->writeKey,
             'data-consent-revision' => $revision,
@@ -79,14 +87,8 @@ final class SignalsTrackerRenderer implements TrackerMarkup
             'data-session-id' => $context->sessionId,
             'data-session-started-at' => $context->sessionStartedAt,
             'data-enable-marketing' => $this->consent->allows($trackedProperty->id, 'marketing') ? 'true' : 'false',
-            'data-enable-geolocation' => $this->consent->allows($trackedProperty->id, 'precise_location')
-                && (bool) config('signals.features.geolocation.enabled', false)
-                && $this->boolOverride(
-                    $overrides,
-                    'enableGeolocation',
-                    (bool) config('signals.integrations.browser.geolocation.enabled', false),
-                ) ? 'true' : 'false',
-            'data-external-id' => $this->consent->allows($trackedProperty->id, 'identity_linkage') ? $this->externalId($overrides) : null,
+            'data-enable-geolocation' => $geolocationEnabled && $this->consent->allows($trackedProperty->id, 'precise_location') ? 'true' : 'false',
+            'data-external-id' => $identifyEnabled && $this->consent->allows($trackedProperty->id, 'identity_linkage') ? $this->externalId($overrides) : null,
             'data-page-properties' => $pageProperties === [] ? null : $this->jsonEncode($pageProperties),
             'data-interaction-rules' => $interactionRules === [] ? null : $this->jsonEncode($interactionRules),
             'data-inline-tracking' => $this->boolOverride(
@@ -106,6 +108,12 @@ final class SignalsTrackerRenderer implements TrackerMarkup
         $prefix = '/' . mb_trim((string) config('signals.http.prefix', 'api/signals'), '/');
 
         return url($prefix . '/' . mb_ltrim($suffix, '/'));
+    }
+
+    private function trackerScriptUrl(): string
+    {
+        return $this->signalUrl((string) config('signals.http.tracker_script', 'tracker.js'))
+            . '?v=' . rawurlencode(TrackerScriptController::version());
     }
 
     /**

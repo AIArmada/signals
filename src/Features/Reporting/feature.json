@@ -12,6 +12,7 @@
         "table:signal_projection_work",
         "table:signal_dashboards",
         "table:signal_report_exports",
+        "table:signal_report_export_artifacts",
         "table:signal_report_schedules"
     ],
     "exports": [
@@ -22,6 +23,7 @@
         "EntryPoints/Console/AggregateDailyMetricsCommand.php",
         "Models/SignalDailyMetric.php",
         "EntryPoints/Console/ProcessReportExportsCommand.php",
+        "EntryPoints/Console/CleanupReportExportArtifactsCommand.php",
         "EntryPoints/Console/ProcessSignalProjectionsCommand.php"
     ]
 }

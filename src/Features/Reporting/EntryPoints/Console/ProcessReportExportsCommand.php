@@ -16,11 +16,15 @@ final class ProcessReportExportsCommand extends Command
 {
     protected $signature = 'signals:process-report-exports {--limit=10}';
 
-    protected $description = 'Generate bounded asynchronous analytics exports and remove expired artifacts';
+    protected $description = 'Generate bounded asynchronous analytics exports and retire expired exports';
 
     public function handle(ProcessReportExports $processor, ProcessReportSchedules $schedules, ProcessReportNotifications $notifications): int
     {
-        $counts = (new OwnerBatchRunner([SignalReportExport::class, SignalReportSchedule::class], 'signals.owner'))->run(fn (): array => [...$schedules->run((int) $this->option('limit')), ...$processor->run((int) $this->option('limit')), ...$notifications->run((int) $this->option('limit'))]);
+        $limit = (int) $this->option('limit');
+
+        $counts = (new OwnerBatchRunner([SignalReportExport::class, SignalReportSchedule::class], 'signals.owner'))->run(
+            fn (): array => [...$schedules->run($limit), ...$processor->run($limit), ...$notifications->run($limit)]
+        );
         $this->line(json_encode($counts, JSON_THROW_ON_ERROR));
 
         return self::SUCCESS;

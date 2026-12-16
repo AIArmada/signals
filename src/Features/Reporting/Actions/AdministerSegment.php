@@ -7,6 +7,7 @@ namespace AIArmada\Signals\Features\Reporting\Actions;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Features\Reporting\Api\SegmentAdministration;
 use AIArmada\Signals\Features\Reporting\Models\SignalSegment;
+use AIArmada\Signals\Features\Reporting\Queries\ReadReportConfiguration;
 use Illuminate\Support\Arr;
 
 final readonly class AdministerSegment implements SegmentAdministration
@@ -26,6 +27,7 @@ final readonly class AdministerSegment implements SegmentAdministration
             }
 
             $record->save();
+            app(ReadReportConfiguration::class)->forgetSegment(null);
 
             return (string) $record->getKey();
         }, attempts: 3);
@@ -36,14 +38,18 @@ final readonly class AdministerSegment implements SegmentAdministration
         (new SignalSegment)->getConnection()->transaction(function () use ($id, $data): void {
             $this->lockRecord($id)->update($this->attributes($data));
         }, attempts: 3);
+        app(ReadReportConfiguration::class)->forgetSegment($id);
     }
 
     public function delete(string $id): bool
     {
-        return (new SignalSegment)->getConnection()->transaction(
+        $result = (new SignalSegment)->getConnection()->transaction(
             fn (): bool => $this->lockRecord($id)->delete() === true,
             attempts: 3,
         );
+        app(ReadReportConfiguration::class)->forgetSegment($id);
+
+        return $result;
     }
 
     private function lockRecord(string $id): SignalSegment

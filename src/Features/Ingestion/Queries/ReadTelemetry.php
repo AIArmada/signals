@@ -12,12 +12,24 @@ use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
 use AIArmada\Signals\Support\SignalCurrency;
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
 
 final readonly class ReadTelemetry implements TelemetryRead
 {
     public function propertyOptions(): array
     {
         return TrackedProperty::query()->forOwner()->orderBy('name')->pluck('name', 'id')->all();
+    }
+
+    /**
+     * @template TModel of Model
+     *
+     * @param  Builder<TModel>  $query
+     */
+    public function constrainToOwnedProperties(Builder $query, string $propertyColumn): void
+    {
+        $query->whereIn($propertyColumn, TrackedProperty::query()->forOwner()->select('id')->toBase());
     }
 
     public function searchPropertyOptions(string $search): array

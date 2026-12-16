@@ -38,9 +38,11 @@ final readonly class ReadIngestionHealth implements IngestionHealthRead
         }
 
         $row = $receipts->toBase()->selectRaw(
-            "COUNT(*) FILTER (WHERE status = 'pending') AS pending, COUNT(*) FILTER (WHERE status = 'processed') AS processed, COUNT(*) FILTER (WHERE status = 'discarded') AS discarded, COUNT(*) FILTER (WHERE status = 'quarantined') AS quarantined, COALESCE(SUM(attempts), 0) AS attempts, MIN(created_at) FILTER (WHERE status = 'pending') AS oldest, MAX(processed_at) AS last_processed, MAX(EXTRACT(EPOCH FROM (processed_at - created_at))) FILTER (WHERE status = 'processed') AS max_processing_seconds"
+            "COUNT(*) FILTER (WHERE status = 'pending') AS pending, COUNT(*) FILTER (WHERE status = 'processed') AS processed, COUNT(*) FILTER (WHERE status = 'discarded') AS discarded, COUNT(*) FILTER (WHERE status = 'quarantined') AS quarantined, COALESCE(SUM(attempts), 0) AS attempts, MAX(EXTRACT(EPOCH FROM (processed_at - created_at))) FILTER (WHERE status = 'processed') AS max_processing_seconds"
         )->first();
-        $oldest = $row?->oldest === null ? null : CarbonImmutable::parse((string) $row->oldest);
+        $oldestValue = (clone $receipts)->where('status', 'pending')->min('created_at');
+        $oldest = $oldestValue === null ? null : CarbonImmutable::parse((string) $oldestValue);
+        $lastProcessedValue = (clone $receipts)->whereIn('status', ['processed', 'discarded', 'quarantined'])->max('processed_at');
 
         return [
             'pending' => (int) ($row->pending ?? 0),
@@ -50,7 +52,7 @@ final readonly class ReadIngestionHealth implements IngestionHealthRead
             'attempts' => (int) ($row->attempts ?? 0),
             'oldest_pending_at' => $oldest?->toIso8601String(),
             'oldest_pending_seconds' => $oldest === null ? null : max(0, (int) $oldest->diffInSeconds(CarbonImmutable::now())),
-            'last_processed_at' => $row?->last_processed === null ? null : CarbonImmutable::parse((string) $row->last_processed)->toIso8601String(),
+            'last_processed_at' => $lastProcessedValue === null ? null : CarbonImmutable::parse((string) $lastProcessedValue)->toIso8601String(),
             'max_processing_seconds' => $row?->max_processing_seconds === null ? null : (float) $row->max_processing_seconds,
             'retained_events' => $events->count(),
             'projections' => $this->projections->snapshot($propertyId),

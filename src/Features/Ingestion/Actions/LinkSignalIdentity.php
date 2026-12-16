@@ -10,12 +10,13 @@ use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
-use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
+use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
 use AIArmada\Signals\Features\Reporting\Api\InvalidatePropertyExports;
 use AIArmada\Signals\Support\RecordingTransaction;
 use AIArmada\Signals\Support\SignalIdentifier;
+use Carbon\CarbonImmutable;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -24,7 +25,6 @@ final readonly class LinkSignalIdentity implements IdentityLinkAdministration
     public function __construct(
         private IdentifySignalIdentity $identities,
         private ManageSignalConsent $consents,
-        private ReadSignalConsent $grants,
         private MarkSubjectProjectionWork $projectionWork,
         private InvalidatePropertyExports $exports,
     ) {}
@@ -41,38 +41,62 @@ final readonly class LinkSignalIdentity implements IdentityLinkAdministration
         $subjectHash = $this->consents->subjectHash($property->id, $subject);
 
         return RecordingTransaction::run(function () use ($property, $subjectHash, $consentToken, $accountReference, $anonymousId): string {
-            $property = TrackedProperty::query()->withoutOwnerScope()->whereKey($property->id)
+            $lockedProperty = TrackedProperty::query()->withoutOwnerScope()->whereKey($property->id)
                 ->where('owner_type', $property->owner_type)->where('owner_id', $property->owner_id)
-                ->where('is_active', true)->lockForUpdate()->first();
+                ->where('is_active', true)->sharedLock()->first();
 
-            if ($property === null) {
+            if ($lockedProperty === null) {
                 throw new SignalConsentDenied;
             }
 
-            $grant = $this->grants->lock($property, ['consent_token' => $consentToken], 'identity_linkage');
-            $revision = $grant->revision();
+            CrossTenantQuery::lockConsentSubject($lockedProperty, $subjectHash);
 
-            if ($grant->token_hash === null || ! hash_equals($grant->token_hash, hash('sha256', $consentToken))
-                || ! hash_equals($grant->subject_hash, $subjectHash) || $revision === null) {
+            $grant = SignalConsent::query()->withoutOwnerScope()
+                ->where('tracked_property_id', $lockedProperty->id)
+                ->where('owner_type', $lockedProperty->owner_type)->where('owner_id', $lockedProperty->owner_id)
+                ->where('subject_hash', $subjectHash)
+                ->lockForUpdate()->first();
+            $revision = $grant?->revision();
+
+            if ($grant === null || $revision === null
+                || ! $grant->allows('identity_linkage', CarbonImmutable::now())
+                || $grant->token_hash === null || ! hash_equals($grant->token_hash, hash('sha256', $consentToken))
+                || ! hash_equals($grant->subject_hash, $subjectHash)) {
                 throw new SignalConsentDenied;
             }
 
-            $this->mergeAnonymousIdentity($property, $grant, $accountReference, $anonymousId);
+            return LockedSignalContext::runLocked(
+                $lockedProperty,
+                $grant,
+                function (LockedSignalContext $context) use ($lockedProperty, $grant, $accountReference, $anonymousId, $revision): string {
+                    $this->mergeAnonymousIdentity($lockedProperty, $grant, $accountReference, $anonymousId, $context);
 
-            return $this->identities->associateAccount(
-                $property,
-                $accountReference,
-                $anonymousId,
-                new ConsentProof($grant->id, $revision),
-            )->id;
+                    return $this->identities->associateAccount(
+                        $lockedProperty,
+                        $accountReference,
+                        $anonymousId,
+                        new ConsentProof($grant->id, $revision),
+                        $context,
+                    )->id;
+                },
+            );
         }, attempts: 5, connection: $property->getConnection());
     }
 
-    private function mergeAnonymousIdentity(TrackedProperty $property, SignalConsent $grant, string $accountReference, string $anonymousId): void
+    private function mergeAnonymousIdentity(TrackedProperty $property, SignalConsent $grant, string $accountReference, string $anonymousId, ?LockedSignalContext $context = null): void
     {
+        CrossTenantQuery::lockExternalIdentities($property, [$accountReference]);
+        CrossTenantQuery::lockAnonymousIdentity($property, $grant->id, $anonymousId);
+
         $identities = CrossTenantQuery::identitiesForProperty($property)->where('consent_id', $grant->id);
-        $account = (clone $identities)->where('external_id', $accountReference)->lockForUpdate()->first();
-        $anonymous = (clone $identities)->matchingAnonymousIds([$anonymousId])->lockForUpdate()->first();
+        $lockedIdentities = (clone $identities)
+            ->where(static function ($query) use ($accountReference, $anonymousId): void {
+                $query->where('external_id', $accountReference)->orWhereRaw('(anonymous_id = ? OR (anonymous_aliases IS NOT NULL AND anonymous_aliases @> CAST(? AS jsonb)))', [$anonymousId, json_encode([$anonymousId], JSON_THROW_ON_ERROR)]);
+            })
+            ->orderBy('id')->lockForUpdate()->get();
+        $account = $lockedIdentities->first(static fn ($identity): bool => $identity->external_id === $accountReference);
+        $anonymous = $lockedIdentities->first(static fn ($identity): bool => $identity->id !== $account?->id
+            && ($identity->anonymous_id === $anonymousId || in_array($anonymousId, $identity->anonymous_aliases ?? [], true)));
 
         if ($account === null || $anonymous === null || $account->id === $anonymous->id) {
             return;
@@ -98,12 +122,12 @@ final readonly class LinkSignalIdentity implements IdentityLinkAdministration
 
         $this->projectionWork->handle($property, $grant->id, $anonymous->id);
 
+        CrossTenantQuery::sessionsForProperty($property)->where('consent_id', $grant->id)
+            ->where('signal_identity_id', $anonymous->id)->update(['signal_identity_id' => $account->id]);
         SignalEvent::query()->withoutOwnerScope()->where('tracked_property_id', $property->id)
             ->where('owner_type', $property->owner_type)->where('owner_id', $property->owner_id)
             ->where('consent_id', $grant->id)->where('signal_identity_id', $anonymous->id)
             ->update(['signal_identity_id' => $account->id]);
-        CrossTenantQuery::sessionsForProperty($property)->where('consent_id', $grant->id)
-            ->where('signal_identity_id', $anonymous->id)->update(['signal_identity_id' => $account->id]);
 
         if ((clone $identities)->whereKey($anonymous->id)->delete() !== 1) {
             throw new RuntimeException('Anonymous identity removal failed.');
@@ -120,7 +144,11 @@ final readonly class LinkSignalIdentity implements IdentityLinkAdministration
             $account->last_seen_at = $anonymous->last_seen_at;
         }
 
-        if (! $account->save()) {
+        $saved = $context === null
+            ? $account->save()
+            : SignalOwnershipGuard::withVerifiedContext($context, static fn (): bool => $account->save());
+
+        if (! $saved) {
             throw new RuntimeException('Merged identity persistence was cancelled.');
         }
 

@@ -11,6 +11,8 @@ use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalInbox;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
+use AIArmada\Signals\Features\Ingestion\Support\BrowserContextCache;
 use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
 use AIArmada\Signals\Features\Ingestion\Support\SignalEventPropertyTypeInferrer;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
@@ -26,6 +28,7 @@ final readonly class ManageSignalConsent implements ConsentAdministration
         private PrepareSignalEvent $prepare,
         private SignalEventPropertyTypeInferrer $propertyTypes,
         private InvalidatePropertyExports $exports,
+        private BrowserContextCache $cache,
     ) {}
 
     /** @param list<string> $purposes */
@@ -107,8 +110,10 @@ final readonly class ManageSignalConsent implements ConsentAdministration
         $property = SignalOwnershipGuard::findPropertyOrFail($propertyId, $owner);
 
         return $property->getConnection()->transaction(function () use ($property, $subject, $status, $purposes, $expiresAt, $tokenHash): bool {
-            $lockedProperty = TrackedProperty::query()->forOwner()->whereKey($property->id)->lockForUpdate()->firstOrFail();
+            $lockedProperty = TrackedProperty::query()->forOwner()->whereKey($property->id)->sharedLock()->firstOrFail();
+            $this->cache->forgetConsent((string) $lockedProperty->id);
             $hash = $this->subjectHash((string) $lockedProperty->id, $subject);
+            CrossTenantQuery::lockConsentSubject($lockedProperty, $hash);
             $consent = SignalConsent::query()->forOwner()
                 ->where('tracked_property_id', $lockedProperty->id)
                 ->where('subject_hash', $hash)
@@ -125,14 +130,19 @@ final readonly class ManageSignalConsent implements ConsentAdministration
             $nextLinked = $status === 'granted' && in_array('identity_linkage', $purposes, true);
             $retireIdentity = $consent->exists && (! $previouslyActive || $status !== 'granted' || $previouslyLinked !== $nextLinked);
 
+            if ($consent->exists) {
+                SignalInbox::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
+                    ->where('consent_id', $consent->id)->whereIn('status', ['pending', 'quarantined'])->update([
+                        'status' => 'discarded', 'payload' => null, 'failure_code' => 'consent_changed', 'processed_at' => CarbonImmutable::now(),
+                    ]);
+            }
+
             if ($retireIdentity) {
                 SignalIdentity::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)->update([
                         'external_id' => null, 'anonymous_id' => null, 'anonymous_aliases' => null,
                         'email' => null, 'traits' => null, 'auth_user_type' => null, 'auth_user_id' => null,
                     ]);
-                SignalSession::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
-                    ->where('consent_id', $consent->id)->update(['session_identifier' => null]);
             } elseif ($consent->exists && ! $nextLinked) {
                 SignalIdentity::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)->update([
@@ -142,18 +152,20 @@ final readonly class ManageSignalConsent implements ConsentAdministration
             }
 
             if ($consent->exists && ! in_array('marketing', $purposes, true)) {
+                $this->scrubMarketingTraits($lockedProperty, $consent->id);
+            }
+
+            if ($retireIdentity) {
+                SignalSession::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
+                    ->where('consent_id', $consent->id)->update(['session_identifier' => null]);
+            }
+
+            if ($consent->exists && ! in_array('marketing', $purposes, true)) {
                 SignalSession::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)->update([
                         'referrer' => null, 'utm_source' => null, 'utm_medium' => null,
                         'utm_campaign' => null, 'utm_content' => null, 'utm_term' => null,
                     ]);
-                SignalEvent::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
-                    ->where('consent_id', $consent->id)->update([
-                        'referrer' => null, 'source' => null, 'medium' => null,
-                        'campaign' => null, 'content' => null, 'term' => null,
-                    ]);
-                $this->scrubMarketingProperties($lockedProperty, $consent->id);
-                $this->scrubMarketingTraits($lockedProperty, $consent->id);
             }
 
             if ($consent->exists && ! in_array('precise_location', $purposes, true)) {
@@ -168,6 +180,14 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                     ]);
             }
 
+            if ($consent->exists && ! in_array('marketing', $purposes, true)) {
+                SignalEvent::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
+                    ->where('consent_id', $consent->id)->update([
+                        'referrer' => null, 'source' => null, 'medium' => null,
+                        'campaign' => null, 'content' => null, 'term' => null,
+                    ]);
+            }
+
             if ($consent->exists && ! in_array('experience_recording', $purposes, true)) {
                 SignalEvent::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)
@@ -175,15 +195,12 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                     ->update(['properties' => null, 'property_types' => null, 'marketing_property_keys' => null]);
             }
 
-            if ($consent->exists) {
-                if ($retireIdentity || $status !== 'granted' || array_diff($consent->purposes ?? [], $purposes) !== []) {
-                    $this->exports->invalidate($lockedProperty->id);
-                }
+            if ($consent->exists && ! in_array('marketing', $purposes, true)) {
+                $this->scrubMarketingProperties($lockedProperty, $consent->id);
+            }
 
-                SignalInbox::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
-                    ->where('consent_id', $consent->id)->whereIn('status', ['pending', 'quarantined'])->update([
-                        'status' => 'discarded', 'payload' => null, 'failure_code' => 'consent_changed', 'processed_at' => CarbonImmutable::now(),
-                    ]);
+            if ($consent->exists && ($retireIdentity || $status !== 'granted' || array_diff($consent->purposes ?? [], $purposes) !== [])) {
+                $this->exports->invalidate($lockedProperty->id);
             }
 
             $consent->fill([
@@ -204,33 +221,97 @@ final readonly class ManageSignalConsent implements ConsentAdministration
 
     private function scrubMarketingTraits(TrackedProperty $property, string $consentId): void
     {
-        $query = SignalIdentity::query()->forOwner()->where('tracked_property_id', $property->id)->where('consent_id', $consentId);
-        (clone $query)->whereNotNull('traits')->eachById(function (SignalIdentity $identity) use ($query): void {
-            $traits = PrepareSignalEvent::withoutMarketingTraits($identity->traits ?? []);
+        $model = new SignalIdentity;
+        $connection = $model->getConnection();
+        $table = $connection->getQueryGrammar()->wrapTable($model->getTable());
+        $afterId = null;
 
-            if ($traits !== $identity->traits) {
-                (clone $query)->whereKey($identity->id)->update(['traits' => $traits === null ? null : json_encode($traits, JSON_THROW_ON_ERROR)]);
+        while (true) {
+            $query = SignalIdentity::query()->forOwner()->where('tracked_property_id', $property->id)->where('consent_id', $consentId)->whereNotNull('traits');
+
+            if ($afterId !== null) {
+                $query->where('id', '>', $afterId);
             }
-        }, 200);
+
+            $identities = $query->orderBy('id')->limit(200)->get(['id', 'traits']);
+
+            if ($identities->isEmpty()) {
+                return;
+            }
+
+            $afterId = (string) $identities->last()->getKey();
+            $placeholders = [];
+            $bindings = [];
+
+            foreach ($identities as $identity) {
+                $traits = PrepareSignalEvent::withoutMarketingTraits($identity->traits ?? []);
+
+                if ($traits === $identity->traits) {
+                    continue;
+                }
+
+                $placeholders[] = '(CAST(? AS uuid), CAST(? AS jsonb))';
+                $bindings[] = $identity->id;
+                $bindings[] = $traits === null ? null : json_encode($traits, JSON_THROW_ON_ERROR);
+            }
+
+            if ($placeholders !== []) {
+                $connection->update(
+                    "UPDATE {$table} AS t SET traits = v.traits FROM (VALUES " . implode(', ', $placeholders) . ') AS v(id, traits) '
+                    . 'WHERE t.id = v.id AND t.tracked_property_id = ? AND t.consent_id = ?',
+                    [...$bindings, $property->id, $consentId],
+                );
+            }
+        }
     }
 
     private function scrubMarketingProperties(TrackedProperty $property, string $consentId): void
     {
-        $query = SignalEvent::query()->forOwner()->where('tracked_property_id', $property->id)->where('consent_id', $consentId);
-        (clone $query)->whereNotNull('properties')->eachById(function (SignalEvent $event) use ($query): void {
-            $properties = $this->prepare->withoutMarketingProperties($event->event_name, $event->properties ?? [], $event->marketing_property_keys ?? []);
-            $properties = $properties === [] ? null : $properties;
+        $model = new SignalEvent;
+        $connection = $model->getConnection();
+        $table = $connection->getQueryGrammar()->wrapTable($model->getTable());
+        $afterId = null;
 
-            if ($properties === $event->properties && $event->marketing_property_keys === null) {
+        while (true) {
+            $query = SignalEvent::query()->forOwner()->where('tracked_property_id', $property->id)->where('consent_id', $consentId)->whereNotNull('properties');
+
+            if ($afterId !== null) {
+                $query->where('id', '>', $afterId);
+            }
+
+            $events = $query->orderBy('id')->limit(200)->get(['id', 'event_name', 'properties', 'marketing_property_keys']);
+
+            if ($events->isEmpty()) {
                 return;
             }
 
-            $types = $this->propertyTypes->infer($properties);
-            (clone $query)->whereKey($event->id)->update([
-                'properties' => $properties === null ? null : json_encode($properties, JSON_THROW_ON_ERROR),
-                'property_types' => $types === null ? null : json_encode($types, JSON_THROW_ON_ERROR),
-                'marketing_property_keys' => null,
-            ]);
-        }, 200);
+            $afterId = (string) $events->last()->getKey();
+            $placeholders = [];
+            $bindings = [];
+
+            foreach ($events as $event) {
+                $properties = $this->prepare->withoutMarketingProperties($event->event_name, $event->properties ?? [], $event->marketing_property_keys ?? []);
+                $properties = $properties === [] ? null : $properties;
+
+                if ($properties === $event->properties && $event->marketing_property_keys === null) {
+                    continue;
+                }
+
+                $types = $this->propertyTypes->infer($properties);
+                $placeholders[] = '(CAST(? AS uuid), CAST(? AS jsonb), CAST(? AS jsonb))';
+                $bindings[] = $event->id;
+                $bindings[] = $properties === null ? null : json_encode($properties, JSON_THROW_ON_ERROR);
+                $bindings[] = $types === null ? null : json_encode($types, JSON_THROW_ON_ERROR);
+            }
+
+            if ($placeholders !== []) {
+                $connection->update(
+                    "UPDATE {$table} AS t SET properties = v.properties, property_types = v.property_types, marketing_property_keys = NULL "
+                    . 'FROM (VALUES ' . implode(', ', $placeholders) . ') AS v(id, properties, property_types) '
+                    . 'WHERE t.id = v.id AND t.tracked_property_id = ? AND t.consent_id = ?',
+                    [...$bindings, $property->id, $consentId],
+                );
+            }
+        }
     }
 }

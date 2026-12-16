@@ -18,57 +18,57 @@ namespace AIArmada\Signals\Features\Ingestion\Support;
  */
 final class SignalPropertyFilter
 {
-    /** @var list<string> */
+    /** @var array<string, true> */
     private const BLOCKED_KEYS = [
-        'email',
-        'phone',
-        'name',
-        'firstname',
-        'lastname',
-        'customeremail',
-        'customerphone',
-        'customername',
-        'metadata',
-        'cartmetadata',
-        'password',
-        'passwd',
-        'passphrase',
-        'secret',
-        'clientsecret',
-        'apikey',
-        'accesstoken',
-        'refreshtoken',
-        'token',
-        'authorization',
-        'cookie',
-        'setcookie',
-        'sessioncookie',
-        'creditcard',
-        'cardnumber',
-        'cvv',
-        'cvc',
-        'pin',
-        'formvalue',
-        'formvalues',
-        'inputvalue',
-        'inputvalues',
-        'address',
-        'streetaddress',
-        'latitude',
-        'longitude',
-        'ipaddress',
-        'useragent',
-        'refundreason',
-        'fieldvalue',
-        'consenttoken',
-        'consentrevision',
-        'writekey',
-        'authorizationheader',
-        'elementtext',
-        'cookievalue',
-        'sessiontoken',
-        'csrf',
-        'csrftoken',
+        'email' => true,
+        'phone' => true,
+        'name' => true,
+        'firstname' => true,
+        'lastname' => true,
+        'customeremail' => true,
+        'customerphone' => true,
+        'customername' => true,
+        'metadata' => true,
+        'cartmetadata' => true,
+        'password' => true,
+        'passwd' => true,
+        'passphrase' => true,
+        'secret' => true,
+        'clientsecret' => true,
+        'apikey' => true,
+        'accesstoken' => true,
+        'refreshtoken' => true,
+        'token' => true,
+        'authorization' => true,
+        'cookie' => true,
+        'setcookie' => true,
+        'sessioncookie' => true,
+        'creditcard' => true,
+        'cardnumber' => true,
+        'cvv' => true,
+        'cvc' => true,
+        'pin' => true,
+        'formvalue' => true,
+        'formvalues' => true,
+        'inputvalue' => true,
+        'inputvalues' => true,
+        'address' => true,
+        'streetaddress' => true,
+        'latitude' => true,
+        'longitude' => true,
+        'ipaddress' => true,
+        'useragent' => true,
+        'refundreason' => true,
+        'fieldvalue' => true,
+        'consenttoken' => true,
+        'consentrevision' => true,
+        'writekey' => true,
+        'authorizationheader' => true,
+        'elementtext' => true,
+        'cookievalue' => true,
+        'sessiontoken' => true,
+        'csrf' => true,
+        'csrftoken' => true,
     ];
 
     private const MAX_DEPTH = 10;
@@ -88,19 +88,20 @@ final class SignalPropertyFilter
         $allowlist = config('signals.features.privacy.property_allowlist', []);
         $allowedKeys = is_array($allowlist) ? array_values(array_filter($allowlist, 'is_string')) : [];
         $allowAll = $trusted || in_array('*', $allowedKeys, true);
+        $allowedKeyMap = array_flip($allowedKeys);
         $nodes = 0;
 
-        $filtered = $this->filterMap($properties, 1, $allowAll, $allowedKeys, $nodes);
+        $filtered = $this->filterMap($properties, 1, $allowAll, $allowedKeyMap, $nodes);
 
         return $filtered === [] ? null : $filtered;
     }
 
     /**
      * @param  array<mixed>  $map
-     * @param  list<string>  $allowedKeys
+     * @param  array<string, int>  $allowedKeyMap
      * @return array<string, mixed>
      */
-    private function filterMap(array $map, int $depth, bool $allowAll, array $allowedKeys, int &$nodes): array
+    private function filterMap(array $map, int $depth, bool $allowAll, array $allowedKeyMap, int &$nodes): array
     {
         $filtered = [];
 
@@ -115,13 +116,13 @@ final class SignalPropertyFilter
                 continue;
             }
 
-            if ($depth === 1 && ! $allowAll && ! in_array($key, $allowedKeys, true)) {
+            if ($depth === 1 && ! $allowAll && ! isset($allowedKeyMap[$key])) {
                 continue;
             }
 
             $normalized = mb_strtolower(preg_replace('/[^a-z0-9]+/i', '', $key) ?? $key);
 
-            if (in_array($normalized, self::BLOCKED_KEYS, true)) {
+            if (isset(self::BLOCKED_KEYS[$normalized])) {
                 continue;
             }
 

@@ -91,9 +91,13 @@ final readonly class SignalAlertDispatcher
             }
 
             $this->refreshLogSummary($log);
-            if (! $rule->update(['last_triggered_at' => CarbonImmutable::now()])) {
+            $triggeredAt = CarbonImmutable::now();
+
+            if ($rule->newQuery()->forOwner()->whereKey($rule->id)->update(['last_triggered_at' => $triggeredAt]) < 1) {
                 throw new RuntimeException('Signal alert cooldown persistence was cancelled.');
             }
+
+            $rule->setAttribute('last_triggered_at', $triggeredAt);
 
             return $log;
         });

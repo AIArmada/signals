@@ -17,8 +17,8 @@ final readonly class TrustedOutcomeController
 
     public function __invoke(Request $request): JsonResponse
     {
-        $this->requestValidator->assertTrustedPayloadWithinLimits($request);
         $data = SignalEventInput::trusted($request->all());
+        $this->requestValidator->assertTrustedPayloadWithinLimits($request, $data->writeKey);
         $trackedProperty = $this->requestValidator->resolveTrustedProperty($data->writeKey);
         $event = $this->ingestSignalEvent->handle($trackedProperty, $data->toEventPayload(), trusted: true);
 

@@ -7,11 +7,11 @@ namespace AIArmada\Signals\Features\Ingestion;
 use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Contracts\ReverseGeocoderContract;
 use AIArmada\Signals\Contracts\SignalLocationResolverContract;
+use AIArmada\Signals\Features\Ingestion\Actions\AcceptSignalInbox;
 use AIArmada\Signals\Features\Ingestion\Actions\AdministerInteractionRule;
 use AIArmada\Signals\Features\Ingestion\Actions\AdministerTrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Actions\CommerceSignalsRecorder;
 use AIArmada\Signals\Features\Ingestion\Actions\IngestSignal;
-use AIArmada\Signals\Features\Ingestion\Actions\IngestSignalEvent;
 use AIArmada\Signals\Features\Ingestion\Actions\LinkSignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Actions\ManageSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\AffiliateNetworkSignalRecorder;
@@ -53,6 +53,8 @@ use AIArmada\Signals\Features\Ingestion\Extensions\JourneyReportService;
 use AIArmada\Signals\Features\Ingestion\Extensions\LiveActivityReportService;
 use AIArmada\Signals\Features\Ingestion\Extensions\PageViewReportService;
 use AIArmada\Signals\Features\Ingestion\Extensions\RetentionReportService;
+use AIArmada\Signals\Features\Ingestion\Models\SignalInteractionRule;
+use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\ActiveBrowserInteractionRules;
 use AIArmada\Signals\Features\Ingestion\Queries\CalculateEventMetric;
 use AIArmada\Signals\Features\Ingestion\Queries\FindEventProperty;
@@ -62,6 +64,7 @@ use AIArmada\Signals\Features\Ingestion\Queries\ReadIngestionHealth;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSubjectExplorer;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadTelemetry;
+use AIArmada\Signals\Features\Ingestion\Support\BrowserContextCache;
 use AIArmada\Signals\Features\Ingestion\Support\CommerceSignalsIntegrationRegistrar;
 use AIArmada\Signals\Features\Ingestion\Support\RequestConsentTokenResolver;
 use AIArmada\Signals\Features\Ingestion\Support\VerifiedSignalContexts;
@@ -74,6 +77,7 @@ final class FeatureServiceProvider extends ServiceProvider
         $app = $this->app;
 
         $app->scoped(VerifiedSignalContexts::class);
+        $app->scoped(BrowserContextCache::class);
         $app->bindIf(ConsentTokenResolver::class, RequestConsentTokenResolver::class);
         $app->bind(ConsentRead::class, ReadSignalConsent::class);
         $app->bind(ConsentAdministration::class, ManageSignalConsent::class);
@@ -114,7 +118,8 @@ final class FeatureServiceProvider extends ServiceProvider
         $app->bind(SignalIngestion::class, IngestSignal::class);
         $app->scoped(CommerceSignalsRecorder::class, static fn ($app): CommerceSignalsRecorder => new CommerceSignalsRecorder(
             $app->make(ResolveTrackedProperty::class),
-            $app->make(IngestSignalEvent::class),
+            $app->make(AcceptSignalInbox::class),
+            $app->make(ConsentTokenResolver::class),
             static fn (): AffiliateNetworkSignalRecorder => $app->make(AffiliateNetworkSignalRecorder::class),
         ));
         $app->bind(BrowserPropertyResolver::class, ResolveBrowserProperty::class);
@@ -135,5 +140,35 @@ final class FeatureServiceProvider extends ServiceProvider
         $app = $this->app;
 
         $app->make(CommerceSignalsIntegrationRegistrar::class)->boot();
+
+        TrackedProperty::saved(function (TrackedProperty $property): void {
+            $this->invalidateTrackedProperty($property);
+        });
+
+        TrackedProperty::deleted(function (TrackedProperty $property): void {
+            $this->invalidateTrackedProperty($property);
+        });
+
+        SignalInteractionRule::saved(function (SignalInteractionRule $rule): void {
+            $this->invalidateInteractionRule($rule);
+        });
+
+        SignalInteractionRule::deleted(function (SignalInteractionRule $rule): void {
+            $this->invalidateInteractionRule($rule);
+        });
+    }
+
+    private function invalidateTrackedProperty(TrackedProperty $property): void
+    {
+        $propertyId = (string) $property->getKey();
+        ResolveBrowserProperty::forgetCached($property->owner_type, $property->owner_id);
+        $cache = $this->app->make(BrowserContextCache::class);
+        $cache->forgetProperty($propertyId);
+        $cache->forgetConsent($propertyId);
+    }
+
+    private function invalidateInteractionRule(SignalInteractionRule $rule): void
+    {
+        ActiveBrowserInteractionRules::forgetCached($rule->owner_type, $rule->owner_id);
     }
 }

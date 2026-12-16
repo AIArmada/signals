@@ -4,13 +4,15 @@ declare(strict_types=1);
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
 {
     public function up(): void
     {
-        Schema::create(config('signals.database.tables.alert_logs', 'signal_alert_logs'), function (Blueprint $table): void {
+        $tableName = (string) config('signals.database.tables.alert_logs', 'signal_alert_logs');
+        Schema::create($tableName, function (Blueprint $table): void {
             $table->uuid('id')->primary();
             $table->nullableUuidMorphs('owner');
             $table->foreignUuid('signal_alert_rule_id');
@@ -31,6 +33,11 @@ return new class extends Migration
             $table->index(['signal_alert_rule_id', 'read_at']);
             $table->index('tracked_property_id');
             $table->index(['severity', 'created_at']);
+            $table->index(['tracked_property_id', 'created_at', 'id']);
         });
+
+        $grammar = DB::connection()->getQueryGrammar();
+        $table = $grammar->wrapTable($tableName);
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_alert_logs_unread_idx') . ' ON ' . $table . ' (owner_type, owner_id, created_at, id) WHERE read_at IS NULL');
     }
 };

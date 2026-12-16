@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
+use AIArmada\CommerceSupport\Support\IdentifierExpression;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Exceptions\CommerceSignalRecordingFailed;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
@@ -52,67 +53,117 @@ final readonly class ProcessSignalInbox
     {
         $limit = max(1, min(1000, $limit));
         $counts = ['processed' => 0, 'discarded' => 0, 'retried' => 0, 'quarantined' => 0, 'skipped' => 0];
-        $rows = SignalInbox::query()->forOwner()->where('status', 'pending')
-            ->where('available_at', '<=', CarbonImmutable::now())
-            ->orderBy('available_at')->orderBy('id')->limit($limit)
-            ->get(['id', 'tracked_property_id']);
+        /** @var array<string, list<string>> $excludedByProperty */
+        $excludedByProperty = [];
+        /** @var array<string, array<string, array{consent_id: string, anonymous_id: string}>> $excludedActorsByProperty */
+        $excludedActorsByProperty = [];
+        /** @var array<string, int> $skipPassesByProperty */
+        $skipPassesByProperty = [];
+        /** @var array<string, bool> $doneByProperty */
+        $doneByProperty = [];
 
-        foreach ($rows->groupBy('tracked_property_id') as $propertyId => $candidates) {
-            $excluded = [];
-            $excludedActors = [];
-            $remaining = $candidates->count();
-            $skipPasses = 0;
+        foreach ($this->discoverDuePropertyIds() as $propertyId) {
+            $excludedByProperty[$propertyId] = [];
+            $excludedActorsByProperty[$propertyId] = [];
+            $skipPassesByProperty[$propertyId] = 0;
+            $doneByProperty[$propertyId] = false;
+        }
 
-            while ($remaining > 0) {
-                $chunkLimit = min(self::CHUNK_SIZE, $remaining);
-                ['results' => $results, 'contended_actors' => $contendedActors, 'exhausted' => $exhausted] = $this->processChunk(
-                    (string) $propertyId,
-                    $chunkLimit,
-                    $excluded,
-                    $excludedActors,
-                );
+        $remaining = $limit;
 
-                if ($results === []) {
+        while ($remaining > 0) {
+            $activeIds = array_keys(array_filter($doneByProperty, static fn (bool $done): bool => ! $done));
+
+            if ($activeIds === []) {
+                break;
+            }
+
+            $progress = false;
+
+            foreach ($activeIds as $propertyId) {
+                if ($remaining <= 0) {
                     break;
                 }
 
+                $slice = min(self::CHUNK_SIZE, max(1, (int) floor($remaining / count($activeIds))));
+                ['results' => $results, 'contended_actors' => $contendedActors, 'exhausted' => $exhausted] = $this->processChunk(
+                    $propertyId,
+                    $slice,
+                    $excludedByProperty[$propertyId],
+                    $excludedActorsByProperty[$propertyId],
+                );
+
+                if ($results === []) {
+                    $doneByProperty[$propertyId] = true;
+
+                    continue;
+                }
+
+                $progress = true;
                 $nonSkipped = 0;
 
                 foreach ($results as $result) {
                     $counts[$result['status']]++;
 
                     if ($result['status'] === 'skipped') {
-                        $excluded[] = $result['receipt_id'];
+                        $excludedByProperty[$propertyId][] = $result['receipt_id'];
                     } else {
                         $nonSkipped++;
 
                         if ($result['status'] === 'retried') {
-                            $excluded[] = $result['receipt_id'];
+                            $excludedByProperty[$propertyId][] = $result['receipt_id'];
                         }
                     }
                 }
 
                 foreach ($contendedActors as $actorKey => $actor) {
-                    $excludedActors[$actorKey] = $actor;
+                    $excludedActorsByProperty[$propertyId][$actorKey] = $actor;
                 }
 
                 $remaining -= $nonSkipped;
 
                 if ($nonSkipped === 0) {
-                    $skipPasses++;
+                    $skipPassesByProperty[$propertyId]++;
 
-                    if ($skipPasses >= 4) {
-                        break;
+                    if ($skipPassesByProperty[$propertyId] >= 4) {
+                        $doneByProperty[$propertyId] = true;
                     }
                 }
 
                 if ($exhausted && $contendedActors === []) {
-                    break;
+                    $doneByProperty[$propertyId] = true;
                 }
+            }
+
+            if (! $progress) {
+                break;
             }
         }
 
         return $counts;
+    }
+
+    /** @return list<string> */
+    private function discoverDuePropertyIds(): array
+    {
+        $propertyModel = new TrackedProperty;
+        $inboxTable = (new SignalInbox)->getTable();
+        $propertyTable = $propertyModel->getTable();
+        $nowIso = CarbonImmutable::now()->utc()->toIso8601String();
+
+        $ids = TrackedProperty::query()->forOwner()
+            ->whereExists(static function ($query) use ($inboxTable, $propertyTable, $nowIso): void {
+                $query->from($inboxTable)
+                    ->whereColumn($inboxTable . '.tracked_property_id', $propertyTable . '.id')
+                    ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$inboxTable . '.owner_type', $propertyTable . '.owner_type']))
+                    ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$inboxTable . '.owner_id', $propertyTable . '.owner_id']))
+                    ->where($inboxTable . '.status', 'pending')
+                    ->where($inboxTable . '.available_at', '<=', $nowIso);
+            })
+            ->orderBy('id')
+            ->pluck('id');
+
+        return array_values($ids->map(static fn (mixed $id): string => (string) $id)->all());
     }
 
     public function requeue(string $receiptId): int
@@ -125,15 +176,21 @@ final readonly class ProcessSignalInbox
 
         return $candidate->getConnection()->transaction(function () use ($candidate): int {
             $property = TrackedProperty::query()->forOwner()->whereKey($candidate->tracked_property_id)->sharedLock()->firstOrFail();
+            $consentValid = true;
+
+            try {
+                $this->consent->lock($property, [], proof: new ConsentProof($candidate->consent_id, (string) $candidate->consent_revision));
+            } catch (SignalConsentDenied) {
+                $consentValid = false;
+            }
+
             $row = SignalInbox::query()->forOwner()->whereKey($candidate->id)->where('status', 'quarantined')->lockForUpdate()->first();
 
             if ($row === null || $row->payload === null) {
                 return 0;
             }
 
-            try {
-                $this->consent->lock($property, [], proof: new ConsentProof($row->consent_id, $row->consent_revision));
-            } catch (SignalConsentDenied) {
+            if (! $consentValid) {
                 $this->finish($row, 'discarded', null, 'consent_unavailable');
 
                 return 0;
@@ -150,15 +207,17 @@ final readonly class ProcessSignalInbox
      * @param  array<string, array{consent_id: string, anonymous_id: string}>  $excludedActors
      * @return array{results: list<array{status: 'processed'|'discarded'|'quarantined'|'skipped'|'retried', receipt_id: string}>, contended_actors: array<string, array{consent_id: string, anonymous_id: string}>, exhausted: bool}
      */
-    private function processChunk(string $propertyId, int $limit, array $excluded, array $excludedActors): array
+    private function processChunk(string $propertyId, int $limit, array $excluded, array $excludedActors, ?string $onlyReceiptId = null): array
     {
         $candidate = null;
+        $claimedIds = [];
         /** @var list<array{id: string, tracked_property_id: string, owner_type: string|null, owner_id: string|null}> $createdEvents */
         $createdEvents = [];
 
         try {
-            $outcome = (new SignalInbox)->getConnection()->transaction(function () use ($propertyId, $limit, $excluded, $excludedActors, &$candidate, &$createdEvents): array {
+            $outcome = (new SignalInbox)->getConnection()->transaction(function () use ($propertyId, $limit, $excluded, $excludedActors, $onlyReceiptId, &$candidate, &$claimedIds, &$createdEvents): array {
                 $candidate = null;
+                $claimedIds = [];
                 $createdEvents = [];
                 $property = TrackedProperty::query()->forOwner()->whereKey($propertyId)->sharedLock()->first();
 
@@ -168,6 +227,10 @@ final readonly class ProcessSignalInbox
 
                 $query = SignalInbox::query()->forOwner()->where('tracked_property_id', $propertyId)->where('status', 'pending')
                     ->where('available_at', '<=', CarbonImmutable::now());
+
+                if ($onlyReceiptId !== null) {
+                    $query->where('id', $onlyReceiptId);
+                }
 
                 if ($excluded !== []) {
                     $query->whereNotIn('id', $excluded);
@@ -189,41 +252,116 @@ final readonly class ProcessSignalInbox
                     );
                 }
 
-                /** @var Collection<int, SignalInbox> $rows */
-                $rows = $query->orderBy('available_at')->orderBy('id')->limit($limit)->lock('FOR UPDATE SKIP LOCKED')->get();
+                $candidateWindow = min(256, max($limit * 4, 64));
 
-                if ($rows->isEmpty()) {
+                /** @var Collection<int, SignalInbox> $candidates */
+                $candidates = $query->orderBy('available_at')->orderBy('id')->limit($candidateWindow)->get(['id', 'consent_id', 'consent_revision']);
+
+                if ($candidates->isEmpty()) {
                     return ['results' => [], 'contended_actors' => [], 'exhausted' => true];
                 }
 
                 $proofs = [];
 
-                foreach ($rows as $row) {
-                    $proofs[$row->id] = new ConsentProof($row->consent_id, $row->consent_revision);
+                foreach ($candidates as $candidateRow) {
+                    $proofs[$candidateRow->id] = new ConsentProof($candidateRow->consent_id, (string) $candidateRow->consent_revision);
                 }
 
+                if (! $property->is_active) {
+                    $resolved = ['valid' => [], 'deferred' => [], 'discardable' => array_keys($proofs)];
+                } else {
+                    $resolved = $this->consent->resolveLockedProofBatch($property, $proofs);
+                }
+
+                $skippedResults = [];
+
+                foreach ($resolved['deferred'] as $receiptId) {
+                    $skippedResults[] = ['status' => 'skipped', 'receipt_id' => $receiptId];
+                }
+
+                $validSet = array_flip(array_keys($resolved['valid']));
+                $discardableSet = array_flip($resolved['discardable']);
+                $eligibleIds = [];
+
+                foreach ($candidates as $candidateRow) {
+                    $candidateId = (string) $candidateRow->id;
+
+                    if (isset($validSet[$candidateId]) || isset($discardableSet[$candidateId])) {
+                        $eligibleIds[] = $candidateId;
+                    }
+                }
+
+                /** @var Collection<int, SignalInbox> $rows */
+                $rows = new Collection;
+
+                if ($eligibleIds !== []) {
+                    $rows = SignalInbox::query()->forOwner()->where('tracked_property_id', $propertyId)->where('status', 'pending')
+                        ->where('available_at', '<=', CarbonImmutable::now())
+                        ->whereIn('id', $eligibleIds)
+                        ->orderBy('available_at')->orderBy('id')->limit($limit)->lock('FOR UPDATE SKIP LOCKED')->get();
+                }
+
+                $claimedIds = array_map(static fn (mixed $id): string => (string) $id, $rows->modelKeys());
+                $claimedSet = array_flip($claimedIds);
+
+                if ($rows->count() < $limit) {
+                    foreach ($eligibleIds as $receiptId) {
+                        if (! isset($claimedSet[$receiptId])) {
+                            $skippedResults[] = ['status' => 'skipped', 'receipt_id' => $receiptId];
+                        }
+                    }
+                } else {
+                    $lastClaimed = $rows->last();
+
+                    foreach ($eligibleIds as $receiptId) {
+                        if ($lastClaimed !== null && $receiptId === (string) $lastClaimed->id) {
+                            break;
+                        }
+
+                        if (! isset($claimedSet[$receiptId])) {
+                            $skippedResults[] = ['status' => 'skipped', 'receipt_id' => $receiptId];
+                        }
+                    }
+                }
+
+                $exhausted = $candidates->count() < $candidateWindow && $rows->count() < $limit;
+
+                if ($rows->isEmpty()) {
+                    return ['results' => $skippedResults, 'contended_actors' => [], 'exhausted' => $exhausted];
+                }
+
+                $grants = array_intersect_key($resolved['valid'], array_flip($claimedIds));
                 $owner = OwnerContext::fromTypeAndId($property->owner_type, $property->owner_id);
 
                 /** @var array{results: list<array{status: 'processed'|'discarded'|'quarantined'|'skipped'|'retried', receipt_id: string}>, contended_actors: array<string, array{consent_id: string, anonymous_id: string}>} $batchOutcome */
-                $batchOutcome = OwnerContext::withOwner($owner, function () use ($property, $proofs, $rows, &$candidate, &$createdEvents): array {
-                    return LockedSignalContext::runDeferredBatch(
-                        $this->consent,
+                $batchOutcome = OwnerContext::withOwner($owner, function () use ($property, $grants, $rows, &$candidate, &$claimedIds, &$createdEvents): array {
+                    return LockedSignalContext::runLockedBatch(
                         $property,
-                        $proofs,
-                        function (array $contexts) use ($property, $rows, &$candidate, &$createdEvents): array {
-                            return $this->processBatchWithContexts($property, $rows, $contexts, $candidate, $createdEvents);
+                        $grants,
+                        function (array $contexts) use ($property, $rows, &$candidate, &$claimedIds, &$createdEvents): array {
+                            return $this->processBatchWithContexts($property, $rows, $contexts, $candidate, $claimedIds, $createdEvents);
                         },
-                        propertyAlreadyLocked: true,
                     );
                 });
 
                 return [
-                    'results' => $batchOutcome['results'],
+                    'results' => [...$skippedResults, ...$batchOutcome['results']],
                     'contended_actors' => $batchOutcome['contended_actors'],
-                    'exhausted' => $rows->count() < $limit,
+                    'exhausted' => $exhausted,
                 ];
             }, 3);
         } catch (Throwable $exception) {
+            if (count($claimedIds) > 1) {
+                $results = [];
+
+                foreach ($claimedIds as $claimedId) {
+                    $single = $this->processChunk($propertyId, 1, [], [], $claimedId);
+                    $results = [...$results, ...$single['results']];
+                }
+
+                return ['results' => $results, 'contended_actors' => [], 'exhausted' => false];
+            }
+
             if (! $candidate instanceof SignalInbox) {
                 throw $exception;
             }
@@ -259,6 +397,7 @@ final readonly class ProcessSignalInbox
     /**
      * @param  Collection<int, SignalInbox>  $rows
      * @param  array<string, LockedSignalContext>  $contexts
+     * @param  array<int, string>  $claimedIds
      * @param  list<array{id: string, tracked_property_id: string, owner_type: string|null, owner_id: string|null}>  $createdEvents
      * @return array{results: list<array{status: 'processed'|'discarded'|'quarantined'|'skipped'|'retried', receipt_id: string}>, contended_actors: array<string, array{consent_id: string, anonymous_id: string}>}
      */
@@ -267,8 +406,10 @@ final readonly class ProcessSignalInbox
         Collection $rows,
         array $contexts,
         ?SignalInbox &$candidate,
+        array &$claimedIds,
         array &$createdEvents,
     ): array {
+        $claimedIds = array_map(static fn (mixed $id): string => (string) $id, $rows->modelKeys());
         /** @var array<string, array<string, mixed>|null> $payloadsByRow */
         $payloadsByRow = [];
         $eventKeyItems = [];
@@ -296,9 +437,9 @@ final readonly class ProcessSignalInbox
         $eventLockedRows = [];
         /** @var array<string, array{status: 'processed'|'discarded'|'quarantined'|'skipped', event_id: string|null, failure: string|null}> $outcomes */
         $outcomes = [];
-        $anonItems = [];
-        $anonMap = [];
-        $anonIndexByRow = [];
+        $externalItems = [];
+        $externalMap = [];
+        $externalIndexByRow = [];
 
         foreach ($rows as $row) {
             $idx = $eventKeyIndexByRow[$row->id];
@@ -313,6 +454,48 @@ final readonly class ProcessSignalInbox
 
             if ($context !== null) {
                 $context->recordEventLock($property, $row->ingestion_source, $row->idempotency_key);
+                $payload = $payloadsByRow[$row->id] ?? null;
+
+                if ($payload !== null && $row->owner_type === $property->owner_type && $row->owner_id === $property->owner_id) {
+                    $externalId = SignalIdentifier::normalize($payload['external_id'] ?? null);
+
+                    if ($externalId !== null) {
+                        if (! isset($externalMap[$externalId])) {
+                            $externalMap[$externalId] = count($externalItems);
+                            $externalItems[] = $externalId;
+                        }
+
+                        $externalIndexByRow[$row->id] = $externalMap[$externalId];
+                    }
+                }
+            }
+
+            $eventLockedRows[$row->id] = $row;
+        }
+
+        $externalLockResults = $externalItems === [] ? [] : CrossTenantQuery::tryLockExternalIdentities($property, $externalItems);
+
+        /** @var array<string, SignalInbox> $externalLockedRows */
+        $externalLockedRows = [];
+
+        foreach ($eventLockedRows as $row) {
+            if (isset($externalIndexByRow[$row->id]) && ! ($externalLockResults[$externalIndexByRow[$row->id]] ?? false)) {
+                $outcomes[$row->id] = ['status' => 'skipped', 'event_id' => null, 'failure' => null];
+
+                continue;
+            }
+
+            $externalLockedRows[$row->id] = $row;
+        }
+
+        $anonItems = [];
+        $anonMap = [];
+        $anonIndexByRow = [];
+
+        foreach ($externalLockedRows as $row) {
+            $context = $contexts[$row->id] ?? null;
+
+            if ($context !== null) {
                 $anonymousId = $payloadsByRow[$row->id]['anonymous_id'] ?? null;
 
                 if (is_string($anonymousId)) {
@@ -326,8 +509,6 @@ final readonly class ProcessSignalInbox
                     $anonIndexByRow[$row->id] = $anonMap[$anonKey];
                 }
             }
-
-            $eventLockedRows[$row->id] = $row;
         }
 
         $anonLockResults = $anonItems === [] ? [] : CrossTenantQuery::tryLockAnonymousIdentities($property, $anonItems);
@@ -335,7 +516,7 @@ final readonly class ProcessSignalInbox
         /** @var list<SignalInbox> $readyRows */
         $readyRows = [];
 
-        foreach ($eventLockedRows as $row) {
+        foreach ($externalLockedRows as $row) {
             if (isset($anonIndexByRow[$row->id])) {
                 $anonIdx = $anonIndexByRow[$row->id];
 
@@ -366,9 +547,9 @@ final readonly class ProcessSignalInbox
         $inboxModel = new SignalInbox;
         $connection = $inboxModel->getConnection();
         $quotedInboxTable = $connection->getQueryGrammar()->wrapTable($inboxModel->getTable());
-        $updateClearedSql = "update {$quotedInboxTable} set \"status\" = ?, \"event_id\" = ?, \"failure_code\" = ?, \"processed_at\" = ?, \"attempts\" = ?, \"updated_at\" = ?, \"payload\" = ? where \"id\" = ?";
-        $updateQuarantinedSql = "update {$quotedInboxTable} set \"status\" = ?, \"event_id\" = ?, \"failure_code\" = ?, \"processed_at\" = ?, \"attempts\" = ?, \"updated_at\" = ? where \"id\" = ?";
         $results = [];
+        $valueTuples = [];
+        $bindings = [];
 
         foreach ($rows as $row) {
             $outcome = $outcomes[$row->id];
@@ -378,30 +559,25 @@ final readonly class ProcessSignalInbox
                 continue;
             }
 
-            $candidate = clone $row;
+            $candidate ??= clone $row;
+            $valueTuples[] = '(CAST(? AS uuid), CAST(? AS text), CAST(? AS uuid), CAST(? AS text), CAST(? AS timestamptz), CAST(? AS int), CAST(? AS timestamptz), CAST(? AS boolean))';
+            $bindings[] = $row->id;
+            $bindings[] = $outcome['status'];
+            $bindings[] = $outcome['event_id'];
+            $bindings[] = $outcome['failure'];
+            $bindings[] = $nowIso;
+            $bindings[] = $row->attempts + 1;
+            $bindings[] = $nowIso;
+            $bindings[] = $outcome['status'] !== 'quarantined';
+        }
 
-            if ($outcome['status'] !== 'quarantined') {
-                $connection->update($updateClearedSql, [
-                    $outcome['status'],
-                    $outcome['event_id'],
-                    $outcome['failure'],
-                    $nowIso,
-                    $row->attempts + 1,
-                    $nowIso,
-                    null,
-                    $row->id,
-                ]);
-            } else {
-                $connection->update($updateQuarantinedSql, [
-                    $outcome['status'],
-                    $outcome['event_id'],
-                    $outcome['failure'],
-                    $nowIso,
-                    $row->attempts + 1,
-                    $nowIso,
-                    $row->id,
-                ]);
-            }
+        if ($valueTuples !== []) {
+            $connection->update(
+                "update {$quotedInboxTable} as t set \"status\" = v.status, \"event_id\" = v.event_id, \"failure_code\" = v.failure_code, \"processed_at\" = v.processed_at, \"attempts\" = v.attempts, \"updated_at\" = v.updated_at, \"payload\" = case when v.clear_payload then null else t.payload end from (values "
+                . implode(', ', $valueTuples)
+                . ') as v(id, status, event_id, failure_code, processed_at, attempts, updated_at, clear_payload) where t.id = v.id',
+                $bindings,
+            );
         }
 
         return ['results' => $results, 'contended_actors' => $contendedActors];
@@ -570,7 +746,7 @@ final readonly class ProcessSignalInbox
 
         $consentIds = array_keys($neededConsentIds);
         $externalIds = array_map('strval', array_keys($neededExternalIds));
-        CrossTenantQuery::lockExternalIdentities($property, $externalIds);
+        $externalClaims = CrossTenantQuery::externalIdentityClaims($property, $externalIds);
         $identityPool = $this->prefetchIdentities($property, $consentIds, $externalIds, array_keys($neededAnonymousIds));
         $sessionClaims = [];
 
@@ -596,6 +772,16 @@ final readonly class ProcessSignalInbox
         $dirtyIdentities = [];
         /** @var array<string, array<string, true>> $dirtySessions */
         $dirtySessions = [];
+        /** @var array<string, true> $coldIdentities */
+        $coldIdentities = [];
+        /** @var array<string, true> $coldSessions */
+        $coldSessions = [];
+        /** @var array<string, array{payload: array<string, mixed>, is_bot: bool, identity_id: string|null}> $coldSessionMeta */
+        $coldSessionMeta = [];
+        /** @var array<string, string|null> $identityIdByRow */
+        $identityIdByRow = [];
+        /** @var array<string, string|null> $sessionIdByRow */
+        $sessionIdByRow = [];
         $eventRows = [];
         $projectionItems = [];
 
@@ -617,9 +803,12 @@ final readonly class ProcessSignalInbox
                     $item['marketing'],
                     $now,
                     $identityPool,
+                    $externalClaims,
+                    $coldIdentities,
                     $dirtyIdentities,
                     is_string($requiredIdentity) ? $requiredIdentity : null,
                 );
+                $identityIdByRow[$row->id] = $identityId;
                 $eventId = (string) Str::uuid7();
                 $eventName = (string) $payload['event_name'];
                 $eventCategory = (string) ($payload['event_category'] ?? 'custom');
@@ -643,8 +832,11 @@ final readonly class ProcessSignalInbox
                         $item['marketing'],
                         $now,
                         $sessionPool,
+                        $coldSessions,
+                        $coldSessionMeta,
                         $dirtySessions,
                     );
+                    $sessionIdByRow[$row->id] = $sessionId;
                     $sessionWasBounced = ! $sessionCreatedNow && $sessionPool['by_id'][$sessionId]['bounced_at'] !== null;
                 }
 
@@ -757,6 +949,8 @@ final readonly class ProcessSignalInbox
             }
         }
 
+        $this->flushColdIdentities($property, $identityPool, $coldIdentities, $coldSessionMeta, $sessionPool, $staged, $identityIdByRow, $eventRows, $dirtyIdentities, $now);
+        $this->flushColdSessions($property, $sessionPool, $coldSessions, $coldSessionMeta, $staged, $sessionIdByRow, $eventRows, $projectionItems, $dirtySessions, $now);
         $this->flushDirtyIdentities($identityPool['by_id'], $dirtyIdentities, $nowIso);
         $this->flushDirtySessions($sessionPool['by_id'], $dirtySessions, $nowIso);
 
@@ -867,6 +1061,8 @@ final readonly class ProcessSignalInbox
      * @param  array<string, mixed>  $payload
      * @param  array<string, mixed>|null  $traits
      * @param  array{by_id: array<string, array<string, mixed>>, by_external: array<string, array<string, string>>, by_anonymous: array<string, string>}  $pool
+     * @param  array<string, array<string, true>>  $externalClaims
+     * @param  array<string, true>  $coldIdentities
      * @param  array<string, array<string, true>>  $dirtyIdentities
      */
     private function resolveStagedIdentity(
@@ -879,6 +1075,8 @@ final readonly class ProcessSignalInbox
         bool $marketing,
         CarbonImmutable $now,
         array &$pool,
+        array $externalClaims,
+        array &$coldIdentities,
         array &$dirtyIdentities,
         ?string $requiredIdentity,
     ): ?string {
@@ -892,11 +1090,26 @@ final readonly class ProcessSignalInbox
         $identityId = null;
 
         if ($externalId !== null) {
-            CrossTenantQuery::assertExternalIdentityAvailable($property, $grant->id, $externalId);
-            $claims = $pool['by_external'][$externalId] ?? [];
-            $identityId = $claims[$grant->id] ?? null;
+            $claims = $externalClaims[$externalId] ?? [];
+            $hasOwnClaim = isset($claims[$grant->id]);
+            $hasOtherClaim = false;
 
-            if ($identityId === null && $claims !== []) {
+            foreach (array_keys($claims) as $claimant) {
+                if ($claimant !== $grant->id) {
+                    $hasOtherClaim = true;
+
+                    break;
+                }
+            }
+
+            if ($hasOtherClaim && ! $hasOwnClaim) {
+                throw new SignalConsentDenied;
+            }
+
+            $poolClaims = $pool['by_external'][$externalId] ?? [];
+            $identityId = $poolClaims[$grant->id] ?? null;
+
+            if ($identityId === null && $poolClaims !== []) {
                 throw new SignalConsentDenied;
             }
         }
@@ -923,77 +1136,23 @@ final readonly class ProcessSignalInbox
         }
 
         $newId = (string) Str::uuid7();
-        $model = new SignalIdentity;
-        $connection = $model->getConnection();
-        $table = $connection->getQueryGrammar()->wrapTable($model->getTable());
-        $seenIso = $seenAt->utc()->toIso8601String();
-        $nowIso = $now->toIso8601String();
 
-        $inserted = $connection->selectOne(
-            "INSERT INTO {$table} (id, tracked_property_id, consent_id, owner_type, owner_id, external_id, anonymous_id, anonymous_aliases, email, traits, first_seen_at, last_seen_at, auth_user_type, auth_user_id, created_at, updated_at) "
-            . 'VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, CAST(? AS jsonb), CAST(? AS timestamptz), CAST(? AS timestamptz), NULL, NULL, CAST(? AS timestamptz), CAST(? AS timestamptz)) '
-            . 'ON CONFLICT DO NOTHING RETURNING id',
-            [
-                $newId,
-                $property->id,
-                $grant->id,
-                $property->owner_type,
-                $property->owner_id,
-                $linked ? $externalId : null,
-                $anonymousId,
-                $linked ? ($payload['email'] ?? null) : null,
-                $resolvedTraits === null ? null : json_encode($resolvedTraits, JSON_THROW_ON_ERROR),
-                $seenIso,
-                $seenIso,
-                $nowIso,
-                $nowIso,
-            ],
-        );
+        $this->indexIdentityState($pool, [
+            'id' => $newId,
+            'consent_id' => $grant->id,
+            'external_id' => $linked ? $externalId : null,
+            'anonymous_id' => $anonymousId,
+            'anonymous_aliases' => null,
+            'email' => $linked ? ($payload['email'] ?? null) : null,
+            'traits' => $resolvedTraits,
+            'first_seen_at' => $seenAt,
+            'last_seen_at' => $seenAt,
+            'auth_user_type' => null,
+            'auth_user_id' => null,
+        ]);
+        $coldIdentities[$newId] = true;
 
-        if ($inserted !== null) {
-            $this->indexIdentityState($pool, [
-                'id' => $newId,
-                'consent_id' => $grant->id,
-                'external_id' => $linked ? $externalId : null,
-                'anonymous_id' => $anonymousId,
-                'anonymous_aliases' => null,
-                'email' => $linked ? ($payload['email'] ?? null) : null,
-                'traits' => $resolvedTraits,
-                'first_seen_at' => $seenAt,
-                'last_seen_at' => $seenAt,
-                'auth_user_type' => null,
-                'auth_user_id' => null,
-            ]);
-
-            return $newId;
-        }
-
-        $columns = [
-            'id', 'consent_id', 'external_id', 'anonymous_id', 'anonymous_aliases',
-            'email', 'traits', 'first_seen_at', 'last_seen_at', 'auth_user_type', 'auth_user_id',
-        ];
-        $query = CrossTenantQuery::identitiesForProperty($property)->where('consent_id', $grant->id);
-        $winnerRow = null;
-
-        if ($externalId !== null) {
-            $winnerRow = (clone $query)->where('external_id', $externalId)->lockForUpdate()->toBase()->first($columns);
-        }
-
-        if ($winnerRow === null && $anonymousId !== null) {
-            $winnerRow = (clone $query)->matchingAnonymousIds([$anonymousId])->lockForUpdate()->toBase()->first($columns);
-        }
-
-        if (! $winnerRow instanceof stdClass) {
-            throw new SignalConsentDenied;
-        }
-
-        $winnerState = $this->identityRowToState($winnerRow);
-        $winnerId = (string) $winnerState['id'];
-        $this->indexIdentityState($pool, $winnerState);
-        $this->applyIdentityObservation($winnerId, $property, $grant, $payload, $traits, $seenAt, $linked, $marketing, $pool, $dirtyIdentities);
-        $this->indexIdentityState($pool, $pool['by_id'][$winnerId]);
-
-        return $winnerId;
+        return $newId;
     }
 
     /**
@@ -1182,6 +1341,8 @@ final readonly class ProcessSignalInbox
     /**
      * @param  array<string, mixed>  $payload
      * @param  array{by_id: array<string, array<string, mixed>>, by_key: array<string, string>}  $pool
+     * @param  array<string, true>  $coldSessions
+     * @param  array<string, array{payload: array<string, mixed>, is_bot: bool, identity_id: string|null}>  $coldSessionMeta
      * @param  array<string, array<string, true>>  $dirtySessions
      * @return array{0: string, 1: bool}
      */
@@ -1197,6 +1358,8 @@ final readonly class ProcessSignalInbox
         bool $marketing,
         CarbonImmutable $now,
         array &$pool,
+        array &$coldSessions,
+        array &$coldSessionMeta,
         array &$dirtySessions,
     ): array {
         $sanitized = $this->sanitizeSessionPayload($payload, $marketing);
@@ -1218,110 +1381,41 @@ final readonly class ProcessSignalInbox
         $countryCode = $this->normalizeCountryCode($sanitized['country_code'] ?? null);
         $countrySource = $countryCode === null ? null : 'payload';
         $newId = (string) Str::uuid7();
-        $model = new SignalSession;
-        $connection = $model->getConnection();
-        $table = $connection->getQueryGrammar()->wrapTable($model->getTable());
-        $nowIso = $now->toIso8601String();
 
-        $inserted = $connection->selectOne(
-            "INSERT INTO {$table} (id, tracked_property_id, consent_id, signal_identity_id, session_identifier, owner_type, owner_id, started_at, ended_at, duration_milliseconds, active_duration_milliseconds, entry_path, exit_path, country_code, country_source, device_type, device_brand, device_model, browser, browser_version, os, os_version, referrer, utm_source, utm_medium, utm_campaign, utm_content, utm_term, bounced_at, identified_as_bot_at, created_at, updated_at) "
-            . 'VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS timestamptz), CAST(? AS timestamptz), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS timestamptz)) '
-            . 'ON CONFLICT DO NOTHING RETURNING id',
-            [
-                $newId,
-                $property->id,
-                $grant->id,
-                $identityId,
-                $sessionIdentifier,
-                $property->owner_type,
-                $property->owner_id,
-                $startedAt->utc()->toIso8601String(),
-                $occurredAt->utc()->toIso8601String(),
-                $durationMilliseconds,
-                $activeDuration,
-                $sanitized['path'] ?? null,
-                $exitPath,
-                $countryCode,
-                $countrySource,
-                $sanitized['device_type'] ?? null,
-                $sanitized['device_brand'] ?? null,
-                $sanitized['device_model'] ?? null,
-                $sanitized['browser'] ?? null,
-                $sanitized['browser_version'] ?? null,
-                $sanitized['os'] ?? null,
-                $sanitized['os_version'] ?? null,
-                $sanitized['referrer'] ?? null,
-                $sanitized['utm_source'] ?? null,
-                $sanitized['utm_medium'] ?? null,
-                $sanitized['utm_campaign'] ?? null,
-                $sanitized['utm_content'] ?? null,
-                $sanitized['utm_term'] ?? null,
-                $bouncedAt?->toIso8601String(),
-                $isBot ? $nowIso : null,
-                $nowIso,
-                $nowIso,
-            ],
-        );
+        $pool['by_id'][$newId] = [
+            'id' => $newId,
+            'consent_id' => $grant->id,
+            'signal_identity_id' => $identityId,
+            'session_identifier' => $sessionIdentifier,
+            'started_at' => $startedAt,
+            'ended_at' => $occurredAt,
+            'duration_milliseconds' => $durationMilliseconds,
+            'active_duration_milliseconds' => $activeDuration,
+            'entry_path' => $sanitized['path'] ?? null,
+            'exit_path' => $exitPath,
+            'country_code' => $countryCode,
+            'country_source' => $countrySource,
+            'device_type' => $sanitized['device_type'] ?? null,
+            'device_brand' => $sanitized['device_brand'] ?? null,
+            'device_model' => $sanitized['device_model'] ?? null,
+            'browser' => $sanitized['browser'] ?? null,
+            'browser_version' => $sanitized['browser_version'] ?? null,
+            'os' => $sanitized['os'] ?? null,
+            'os_version' => $sanitized['os_version'] ?? null,
+            'referrer' => $sanitized['referrer'] ?? null,
+            'utm_source' => $sanitized['utm_source'] ?? null,
+            'utm_medium' => $sanitized['utm_medium'] ?? null,
+            'utm_campaign' => $sanitized['utm_campaign'] ?? null,
+            'utm_content' => $sanitized['utm_content'] ?? null,
+            'utm_term' => $sanitized['utm_term'] ?? null,
+            'bounced_at' => $bouncedAt,
+            'identified_as_bot_at' => $isBot ? $now : null,
+        ];
+        $pool['by_key'][$cacheKey] = $newId;
+        $coldSessions[$newId] = true;
+        $coldSessionMeta[$newId] = ['payload' => $sanitized, 'is_bot' => $isBot, 'identity_id' => $identityId];
 
-        if ($inserted !== null) {
-            $pool['by_id'][$newId] = [
-                'id' => $newId,
-                'consent_id' => $grant->id,
-                'signal_identity_id' => $identityId,
-                'session_identifier' => $sessionIdentifier,
-                'started_at' => $startedAt,
-                'ended_at' => $occurredAt,
-                'duration_milliseconds' => $durationMilliseconds,
-                'active_duration_milliseconds' => $activeDuration,
-                'entry_path' => $sanitized['path'] ?? null,
-                'exit_path' => $exitPath,
-                'country_code' => $countryCode,
-                'country_source' => $countrySource,
-                'device_type' => $sanitized['device_type'] ?? null,
-                'device_brand' => $sanitized['device_brand'] ?? null,
-                'device_model' => $sanitized['device_model'] ?? null,
-                'browser' => $sanitized['browser'] ?? null,
-                'browser_version' => $sanitized['browser_version'] ?? null,
-                'os' => $sanitized['os'] ?? null,
-                'os_version' => $sanitized['os_version'] ?? null,
-                'referrer' => $sanitized['referrer'] ?? null,
-                'utm_source' => $sanitized['utm_source'] ?? null,
-                'utm_medium' => $sanitized['utm_medium'] ?? null,
-                'utm_campaign' => $sanitized['utm_campaign'] ?? null,
-                'utm_content' => $sanitized['utm_content'] ?? null,
-                'utm_term' => $sanitized['utm_term'] ?? null,
-                'bounced_at' => $bouncedAt,
-                'identified_as_bot_at' => $isBot ? $now : null,
-            ];
-            $pool['by_key'][$cacheKey] = $newId;
-
-            return [$newId, true];
-        }
-
-        $winnerRow = CrossTenantQuery::sessionQuery($property, $sessionIdentifier)
-            ->where('consent_id', $grant->id)
-            ->lockForUpdate()
-            ->toBase()
-            ->first([
-                'id', 'consent_id', 'signal_identity_id', 'session_identifier', 'started_at', 'ended_at',
-                'duration_milliseconds', 'active_duration_milliseconds', 'entry_path', 'exit_path',
-                'country_code', 'country_source', 'device_type', 'device_brand', 'device_model',
-                'browser', 'browser_version', 'os', 'os_version', 'referrer',
-                'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term',
-                'bounced_at', 'identified_as_bot_at',
-            ]);
-
-        if (! $winnerRow instanceof stdClass) {
-            throw new SignalConsentDenied;
-        }
-
-        $winnerState = $this->sessionRowToState($winnerRow);
-        $winnerId = (string) $winnerState['id'];
-        $pool['by_id'][$winnerId] = $winnerState;
-        $pool['by_key'][$cacheKey] = $winnerId;
-        $this->fillStagedSession($winnerId, $identityId, $sanitized, $isBot, $now, $pool, $dirtySessions);
-
-        return [$winnerId, false];
+        return [$newId, true];
     }
 
     /**
@@ -1382,7 +1476,7 @@ final readonly class ProcessSignalInbox
             'browser_version' => $payload['browser_version'] ?? $state['browser_version'],
             'os' => $payload['os'] ?? $state['os'],
             'os_version' => $payload['os_version'] ?? $state['os_version'],
-            'identified_as_bot_at' => $isBot ? $now : null,
+            'identified_as_bot_at' => $isBot ? ($state['identified_as_bot_at'] ?? $now) : null,
             'referrer' => $state['referrer'] ?? ($payload['referrer'] ?? null),
             'utm_source' => $payload['utm_source'] ?? $state['utm_source'],
             'utm_medium' => $payload['utm_medium'] ?? $state['utm_medium'],
@@ -1414,6 +1508,322 @@ final readonly class ProcessSignalInbox
 
         $state[$column] = $value;
         $dirtyMap[$id][$column] = true;
+    }
+
+    /**
+     * @param  array{by_id: array<string, array<string, mixed>>, by_external: array<string, array<string, string>>, by_anonymous: array<string, string>}  $identityPool
+     * @param  array<string, true>  $coldIdentities
+     * @param  array<string, array{payload: array<string, mixed>, is_bot: bool, identity_id: string|null}>  $coldSessionMeta
+     * @param  array{by_id: array<string, array<string, mixed>>, by_key: array<string, string>}  $sessionPool
+     * @param  list<array<string, mixed>>  $staged
+     * @param  array<string, string|null>  $identityIdByRow
+     * @param  list<array<string, mixed>>  $eventRows
+     * @param  array<string, array<string, true>>  $dirtyIdentities
+     */
+    private function flushColdIdentities(
+        TrackedProperty $property,
+        array &$identityPool,
+        array $coldIdentities,
+        array &$coldSessionMeta,
+        array &$sessionPool,
+        array $staged,
+        array $identityIdByRow,
+        array &$eventRows,
+        array &$dirtyIdentities,
+        CarbonImmutable $now,
+    ): void {
+        if ($coldIdentities === []) {
+            return;
+        }
+
+        $model = new SignalIdentity;
+        $connection = $model->getConnection();
+        $table = $connection->getQueryGrammar()->wrapTable($model->getTable());
+        $nowIso = $now->toIso8601String();
+        $tuples = [];
+        $bindings = [];
+
+        foreach (array_keys($coldIdentities) as $coldId) {
+            $state = $identityPool['by_id'][$coldId];
+            $tuples[] = '(CAST(? AS uuid), CAST(? AS uuid), CAST(? AS uuid), CAST(? AS text), CAST(? AS uuid), CAST(? AS text), CAST(? AS text), CAST(? AS jsonb), CAST(? AS text), CAST(? AS jsonb), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS text), CAST(? AS text), CAST(? AS timestamptz), CAST(? AS timestamptz))';
+            $bindings[] = $coldId;
+            $bindings[] = $property->id;
+            $bindings[] = $state['consent_id'] ?? null;
+            $bindings[] = $property->owner_type;
+            $bindings[] = $property->owner_id;
+            $bindings[] = $state['external_id'] ?? null;
+            $bindings[] = $state['anonymous_id'] ?? null;
+            $bindings[] = is_array($state['anonymous_aliases'] ?? null) ? json_encode($state['anonymous_aliases'], JSON_THROW_ON_ERROR) : null;
+            $bindings[] = $state['email'] ?? null;
+            $bindings[] = is_array($state['traits'] ?? null) ? json_encode($state['traits'], JSON_THROW_ON_ERROR) : null;
+            $bindings[] = $state['first_seen_at'] instanceof CarbonImmutable ? $state['first_seen_at']->utc()->toIso8601String() : null;
+            $bindings[] = $state['last_seen_at'] instanceof CarbonImmutable ? $state['last_seen_at']->utc()->toIso8601String() : null;
+            $bindings[] = $state['auth_user_type'] ?? null;
+            $bindings[] = $state['auth_user_id'] ?? null;
+            $bindings[] = $nowIso;
+            $bindings[] = $nowIso;
+        }
+
+        $insertedRows = $connection->select(
+            "INSERT INTO {$table} (id, tracked_property_id, consent_id, owner_type, owner_id, external_id, anonymous_id, anonymous_aliases, email, traits, first_seen_at, last_seen_at, auth_user_type, auth_user_id, created_at, updated_at) VALUES "
+            . implode(', ', $tuples)
+            . ' ON CONFLICT DO NOTHING RETURNING id',
+            $bindings,
+        );
+        $insertedIds = [];
+
+        foreach ($insertedRows as $insertedRow) {
+            $insertedIds[(string) $insertedRow->id] = true;
+        }
+
+        foreach (array_keys($coldIdentities) as $coldId) {
+            if (isset($insertedIds[$coldId])) {
+                continue;
+            }
+
+            $item = null;
+
+            foreach ($staged as $candidateItem) {
+                $candidateRow = $candidateItem['row'] ?? null;
+
+                if ($candidateRow instanceof SignalInbox && ($identityIdByRow[(string) $candidateRow->id] ?? null) === $coldId) {
+                    $item = $candidateItem;
+
+                    break;
+                }
+            }
+
+            $grant = $item['grant'] ?? null;
+
+            if (! $grant instanceof SignalConsent || ! is_array($item['payload'] ?? null)) {
+                throw new SignalConsentDenied;
+            }
+
+            $externalId = is_string($item['payload']['external_id'] ?? null) ? $item['payload']['external_id'] : null;
+            $anonymousId = is_string($item['payload']['anonymous_id'] ?? null) ? $item['payload']['anonymous_id'] : null;
+            $columns = [
+                'id', 'consent_id', 'external_id', 'anonymous_id', 'anonymous_aliases',
+                'email', 'traits', 'first_seen_at', 'last_seen_at', 'auth_user_type', 'auth_user_id',
+            ];
+            $query = CrossTenantQuery::identitiesForProperty($property)->where('consent_id', $grant->id);
+            $winnerRow = null;
+
+            if ($externalId !== null) {
+                $winnerRow = (clone $query)->where('external_id', $externalId)->lockForUpdate()->toBase()->first($columns);
+            }
+
+            if ($winnerRow === null && $anonymousId !== null) {
+                $winnerRow = (clone $query)->matchingAnonymousIds([$anonymousId])->lockForUpdate()->toBase()->first($columns);
+            }
+
+            if (! $winnerRow instanceof stdClass) {
+                throw new SignalConsentDenied;
+            }
+
+            $winnerState = $this->identityRowToState($winnerRow);
+            $winnerId = (string) $winnerState['id'];
+            unset($identityPool['by_id'][$coldId]);
+            $this->indexIdentityState($identityPool, $winnerState);
+
+            foreach ($staged as $candidateItem) {
+                $candidateRow = $candidateItem['row'] ?? null;
+                $candidateGrant = $candidateItem['grant'] ?? null;
+
+                if (! $candidateRow instanceof SignalInbox || ! $candidateGrant instanceof SignalConsent
+                    || ($identityIdByRow[(string) $candidateRow->id] ?? null) !== $coldId
+                    || ! is_array($candidateItem['payload'] ?? null)) {
+                    continue;
+                }
+
+                $this->applyIdentityObservation(
+                    $winnerId,
+                    $property,
+                    $candidateGrant,
+                    $candidateItem['payload'],
+                    is_array($candidateItem['traits'] ?? null) ? $candidateItem['traits'] : null,
+                    $candidateItem['seenAt'] instanceof CarbonImmutable ? $candidateItem['seenAt'] : $now,
+                    (bool) ($candidateItem['linked'] ?? false),
+                    (bool) ($candidateItem['marketing'] ?? false),
+                    $identityPool,
+                    $dirtyIdentities,
+                );
+                $this->indexIdentityState($identityPool, $identityPool['by_id'][$winnerId]);
+            }
+
+            foreach ($eventRows as &$eventRow) {
+                if (($eventRow['signal_identity_id'] ?? null) === $coldId) {
+                    $eventRow['signal_identity_id'] = $winnerId;
+                }
+            }
+
+            unset($eventRow);
+
+            foreach ($sessionPool['by_id'] as &$sessionState) {
+                if (($sessionState['signal_identity_id'] ?? null) === $coldId) {
+                    $sessionState['signal_identity_id'] = $winnerId;
+                }
+            }
+
+            unset($sessionState);
+
+            foreach ($coldSessionMeta as &$sessionMeta) {
+                if (($sessionMeta['identity_id'] ?? null) === $coldId) {
+                    $sessionMeta['identity_id'] = $winnerId;
+                }
+            }
+
+            unset($sessionMeta);
+        }
+    }
+
+    /**
+     * @param  array{by_id: array<string, array<string, mixed>>, by_key: array<string, string>}  $sessionPool
+     * @param  array<string, true>  $coldSessions
+     * @param  array<string, array{payload: array<string, mixed>, is_bot: bool, identity_id: string|null}>  $coldSessionMeta
+     * @param  list<array<string, mixed>>  $staged
+     * @param  array<string, string|null>  $sessionIdByRow
+     * @param  list<array<string, mixed>>  $eventRows
+     * @param  list<array{eventId: string, propertyId: string, ownerType: string|null, ownerId: string|null, occurredAt: CarbonImmutable, sessionStartedAt: CarbonImmutable|null, sessionDelta: int, bouncedDelta: int}>  $projectionItems
+     * @param  array<string, array<string, true>>  $dirtySessions
+     */
+    private function flushColdSessions(
+        TrackedProperty $property,
+        array &$sessionPool,
+        array $coldSessions,
+        array $coldSessionMeta,
+        array $staged,
+        array $sessionIdByRow,
+        array &$eventRows,
+        array &$projectionItems,
+        array &$dirtySessions,
+        CarbonImmutable $now,
+    ): void {
+        if ($coldSessions === []) {
+            return;
+        }
+
+        $model = new SignalSession;
+        $connection = $model->getConnection();
+        $table = $connection->getQueryGrammar()->wrapTable($model->getTable());
+        $nowIso = $now->toIso8601String();
+        $tuples = [];
+        $bindings = [];
+        $timestamp = static fn (mixed $value): ?string => $value instanceof CarbonImmutable ? $value->utc()->toIso8601String() : null;
+
+        foreach (array_keys($coldSessions) as $coldId) {
+            $state = $sessionPool['by_id'][$coldId];
+            $tuples[] = '(CAST(? AS uuid), CAST(? AS uuid), CAST(? AS uuid), CAST(? AS uuid), CAST(? AS text), CAST(? AS text), CAST(? AS uuid), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS int), CAST(? AS int), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS timestamptz))';
+            $bindings[] = $coldId;
+            $bindings[] = $property->id;
+            $bindings[] = $state['consent_id'] ?? null;
+            $bindings[] = $state['signal_identity_id'] ?? null;
+            $bindings[] = $state['session_identifier'] ?? null;
+            $bindings[] = $property->owner_type;
+            $bindings[] = $property->owner_id;
+            $bindings[] = $timestamp($state['started_at'] ?? null);
+            $bindings[] = $timestamp($state['ended_at'] ?? null);
+            $bindings[] = (int) ($state['duration_milliseconds'] ?? 0);
+            $bindings[] = (int) ($state['active_duration_milliseconds'] ?? 0);
+            $bindings[] = $state['entry_path'] ?? null;
+            $bindings[] = $state['exit_path'] ?? null;
+            $bindings[] = $state['country_code'] ?? null;
+            $bindings[] = $state['country_source'] ?? null;
+            $bindings[] = $state['device_type'] ?? null;
+            $bindings[] = $state['device_brand'] ?? null;
+            $bindings[] = $state['device_model'] ?? null;
+            $bindings[] = $state['browser'] ?? null;
+            $bindings[] = $state['browser_version'] ?? null;
+            $bindings[] = $state['os'] ?? null;
+            $bindings[] = $state['os_version'] ?? null;
+            $bindings[] = $state['referrer'] ?? null;
+            $bindings[] = $state['utm_source'] ?? null;
+            $bindings[] = $state['utm_medium'] ?? null;
+            $bindings[] = $state['utm_campaign'] ?? null;
+            $bindings[] = $state['utm_content'] ?? null;
+            $bindings[] = $state['utm_term'] ?? null;
+            $bindings[] = $timestamp($state['bounced_at'] ?? null);
+            $bindings[] = $timestamp($state['identified_as_bot_at'] ?? null);
+            $bindings[] = $nowIso;
+            $bindings[] = $nowIso;
+        }
+
+        $insertedRows = $connection->select(
+            "INSERT INTO {$table} (id, tracked_property_id, consent_id, signal_identity_id, session_identifier, owner_type, owner_id, started_at, ended_at, duration_milliseconds, active_duration_milliseconds, entry_path, exit_path, country_code, country_source, device_type, device_brand, device_model, browser, browser_version, os, os_version, referrer, utm_source, utm_medium, utm_campaign, utm_content, utm_term, bounced_at, identified_as_bot_at, created_at, updated_at) VALUES "
+            . implode(', ', $tuples)
+            . ' ON CONFLICT DO NOTHING RETURNING id',
+            $bindings,
+        );
+        $insertedIds = [];
+
+        foreach ($insertedRows as $insertedRow) {
+            $insertedIds[(string) $insertedRow->id] = true;
+        }
+
+        foreach (array_keys($coldSessions) as $coldId) {
+            if (isset($insertedIds[$coldId])) {
+                continue;
+            }
+
+            $provisional = $sessionPool['by_id'][$coldId];
+            $grant = null;
+
+            foreach ($staged as $candidateItem) {
+                $candidateRow = $candidateItem['row'] ?? null;
+                $candidateGrant = $candidateItem['grant'] ?? null;
+
+                if ($candidateRow instanceof SignalInbox && $candidateGrant instanceof SignalConsent
+                    && ($sessionIdByRow[(string) $candidateRow->id] ?? null) === $coldId) {
+                    $grant = $candidateGrant;
+
+                    break;
+                }
+            }
+
+            $sessionIdentifier = is_string($provisional['session_identifier'] ?? null) ? $provisional['session_identifier'] : null;
+
+            if (! $grant instanceof SignalConsent || $sessionIdentifier === null) {
+                throw new SignalConsentDenied;
+            }
+
+            $winnerRow = CrossTenantQuery::sessionQuery($property, $sessionIdentifier)
+                ->where('consent_id', $grant->id)
+                ->lockForUpdate()
+                ->toBase()
+                ->first([
+                    'id', 'consent_id', 'signal_identity_id', 'session_identifier', 'started_at', 'ended_at',
+                    'duration_milliseconds', 'active_duration_milliseconds', 'entry_path', 'exit_path',
+                    'country_code', 'country_source', 'device_type', 'device_brand', 'device_model',
+                    'browser', 'browser_version', 'os', 'os_version', 'referrer',
+                    'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term',
+                    'bounced_at', 'identified_as_bot_at',
+                ]);
+
+            if (! $winnerRow instanceof stdClass) {
+                throw new SignalConsentDenied;
+            }
+
+            $winnerState = $this->sessionRowToState($winnerRow);
+            $winnerId = (string) $winnerState['id'];
+            $cacheKey = $grant->id . "\0" . $sessionIdentifier;
+            unset($sessionPool['by_id'][$coldId]);
+            $sessionPool['by_id'][$winnerId] = $winnerState;
+            $sessionPool['by_key'][$cacheKey] = $winnerId;
+            $meta = $coldSessionMeta[$coldId] ?? ['payload' => [], 'is_bot' => false, 'identity_id' => null];
+            $this->fillStagedSession($winnerId, $meta['identity_id'], $meta['payload'], $meta['is_bot'], $now, $sessionPool, $dirtySessions);
+
+            foreach ($eventRows as $index => &$eventRow) {
+                if (($eventRow['signal_session_id'] ?? null) === $coldId) {
+                    $eventRow['signal_session_id'] = $winnerId;
+
+                    if (isset($projectionItems[$index])) {
+                        $projectionItems[$index]['sessionDelta'] = 0;
+                        $projectionItems[$index]['bouncedDelta'] = 0;
+                    }
+                }
+            }
+
+            unset($eventRow);
+        }
     }
 
     /**
@@ -1632,6 +2042,10 @@ final readonly class ProcessSignalInbox
             $property = TrackedProperty::query()->forOwner()->whereKey($candidate->tracked_property_id)->sharedLock()->first();
 
             if ($property === null) {
+                return 'skipped';
+            }
+
+            if (CrossTenantQuery::lockConsentsForShareSkipLocked($property, [$candidate->consent_id])->isEmpty()) {
                 return 'skipped';
             }
 

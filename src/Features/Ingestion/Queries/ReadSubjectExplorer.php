@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Queries;
 
+use AIArmada\CommerceSupport\Support\IdentifierExpression;
+use AIArmada\CommerceSupport\Support\OwnerScope;
 use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
 use AIArmada\Signals\Features\Ingestion\Api\SubjectExplorerRead;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
@@ -11,8 +13,11 @@ use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
+use Carbon\CarbonImmutable;
+use Illuminate\Contracts\Database\Query\Expression;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Grammar;
 use Illuminate\Pagination\Cursor;
 use Illuminate\Support\Str;
 use InvalidArgumentException;
@@ -30,28 +35,33 @@ final readonly class ReadSubjectExplorer implements SubjectExplorerRead
                 throw new InvalidArgumentException('A visitor filter is only supported for sessions.');
             }
 
+            $cohortCte = $this->segments->cohortCte($scope->segmentId, $property->id);
+            $cohortName = $cohortCte['name'] ?? null;
             $query = $this->visitors($property)->select(['id', 'first_seen_at', 'last_seen_at'])
                 ->whereNotNull('last_seen_at')
-                ->whereHas('events', fn (Builder $events): Builder => $this->events($events, $scope))
+                ->when(filled($scope->from), fn (Builder $q): Builder => $q->where('last_seen_at', '>=', CarbonImmutable::parse(CarbonImmutable::parse($scope->from)->toDateString(), $property->timezone !== '' ? $property->timezone : 'UTC')->startOfDay()->utc()->toIso8601String()))
+                ->whereHas('events', fn (Builder $events): Builder => $this->events($events, $scope, $property, $cohortName))
                 ->withCount([
-                    'events as event_count' => fn (Builder $events): Builder => $this->events($events, $scope),
-                    'events as outcome_count' => fn (Builder $events): Builder => $this->events($events, $scope)->where('event_category', 'conversion'),
-                    'sessions as session_count' => fn (Builder $sessions): Builder => $this->sessionRange($sessions, $scope),
+                    'events as event_count' => fn (Builder $events): Builder => $this->events($events, $scope, $property, $cohortName),
+                    'events as outcome_count' => fn (Builder $events): Builder => $this->events($events, $scope, $property, $cohortName)->where('event_category', 'conversion'),
+                    'sessions as session_count' => fn (Builder $sessions): Builder => $this->sessionRange($sessions, $scope, $property),
                 ])
                 ->orderByDesc('last_seen_at')->orderByDesc('id');
 
-            return $this->paginate($query, $after, $limit);
+            return $this->paginate($query, $after, $limit, $cohortCte);
         }
 
         if ($kind !== 'session') {
             throw new InvalidArgumentException('Unsupported subject explorer kind.');
         }
 
-        $query = ReportDateRange::apply($this->sessions($property), 'started_at', $scope->from, $scope->until)
+        $cohortCte = $this->segments->cohortCte($scope->segmentId, $property->id);
+        $cohortName = $cohortCte['name'] ?? null;
+        $query = ReportDateRange::forProperty($this->sessions($property), 'started_at', $scope->from, $scope->until, $property)
             ->select(['id', 'signal_identity_id', 'started_at', 'ended_at', 'entry_path', 'exit_path', 'active_duration_milliseconds', 'duration_milliseconds', 'device_type', 'browser', 'os', 'country_code', 'country_source', 'utm_source', 'utm_medium', 'utm_campaign'])
             ->withCount([
-                'events as event_count' => fn (Builder $events): Builder => $this->events($events, $scope),
-                'events as outcome_count' => fn (Builder $events): Builder => $this->events($events, $scope)->where('event_category', 'conversion'),
+                'events as event_count' => fn (Builder $events): Builder => $this->events($events, $scope, $property, $cohortName),
+                'events as outcome_count' => fn (Builder $events): Builder => $this->events($events, $scope, $property, $cohortName)->where('event_category', 'conversion'),
             ])
             ->orderByDesc('started_at')->orderByDesc('id');
 
@@ -61,10 +71,10 @@ final readonly class ReadSubjectExplorer implements SubjectExplorerRead
         }
 
         if ($scope->segmentId !== null) {
-            $query->whereHas('events', fn (Builder $events): Builder => $this->events($events, $scope));
+            $query->whereHas('events', fn (Builder $events): Builder => $this->events($events, $scope, $property, $cohortName));
         }
 
-        return $this->paginate($query, $after, $limit);
+        return $this->paginate($query, $after, $limit, $cohortCte);
     }
 
     public function timeline(AnalyticsQuery $scope, string $kind, string $actorId, ?string $after = null, int $limit = 50): array
@@ -94,16 +104,20 @@ final readonly class ReadSubjectExplorer implements SubjectExplorerRead
             $columns = [...$columns, 'revenue_minor', 'refunded_minor', 'currency'];
         }
 
-        return $this->paginate($this->events($query, $scope)->select($columns)->orderByDesc('occurred_at')->orderByDesc('id'), $after, $limit);
+        $cohortCte = $this->segments->cohortCte($scope->segmentId, $property->id);
+
+        return $this->paginate($this->events($query, $scope, $property, $cohortCte['name'] ?? null)->select($columns)->orderByDesc('occurred_at')->orderByDesc('id'), $after, $limit, $cohortCte);
     }
 
     /**
      * @param  Builder<SignalSession>  $query
      * @return Builder<SignalSession>
      */
-    private function sessionRange(Builder $query, AnalyticsQuery $scope): Builder
+    private function sessionRange(Builder $query, AnalyticsQuery $scope, ?TrackedProperty $property = null): Builder
     {
-        return ReportDateRange::apply($query, 'started_at', $scope->from, $scope->until);
+        return $property === null
+            ? ReportDateRange::apply($query, 'started_at', $scope->from, $scope->until)
+            : ReportDateRange::forProperty($query, 'started_at', $scope->from, $scope->until, $property);
     }
 
     private function property(AnalyticsQuery $scope): TrackedProperty
@@ -147,19 +161,52 @@ final readonly class ReadSubjectExplorer implements SubjectExplorerRead
      * @param  Builder<SignalEvent>  $query
      * @return Builder<SignalEvent>
      */
-    private function events(Builder $query, AnalyticsQuery $scope): Builder
+    private function events(Builder $query, AnalyticsQuery $scope, ?TrackedProperty $property = null, ?string $cohortCteName = null): Builder
     {
-        return $this->segments->applyToEventQuery(ReportDateRange::apply($query, 'occurred_at', $scope->from, $scope->until), $scope->segmentId);
+        if ($property !== null) {
+            ReportDateRange::forProperty($query, 'occurred_at', $scope->from, $scope->until, $property);
+        } else {
+            ReportDateRange::apply($query, 'occurred_at', $scope->from, $scope->until);
+        }
+
+        return $this->segments->applyToEventQuery($query, $scope->segmentId, $property !== null ? $property->id : $scope->propertyId, $cohortCteName);
+    }
+
+    private function rawSqlExpression(string $sql): Expression
+    {
+        return new class($sql) implements Expression
+        {
+            public function __construct(private readonly string $sql) {}
+
+            public function getValue(Grammar $grammar): string
+            {
+                return $this->sql;
+            }
+        };
     }
 
     /**
      * @template TModel of Model
      *
      * @param  Builder<TModel>  $query
+     * @param  array{name:string,sql:string,bindings:list<mixed>}|null  $cohortCte
      * @return array{rows: list<array<string, mixed>>, next: string|null}
      */
-    private function paginate(Builder $query, ?string $after, int $limit): array
+    private function paginate(Builder $query, ?string $after, int $limit, ?array $cohortCte = null): array
     {
+        if ($cohortCte !== null) {
+            $base = $query->toBase();
+            $wrapped = $query->getModel()->newQuery()->withoutGlobalScope(OwnerScope::class)
+                ->from(new IdentifierExpression('(WITH %s %s) as "explorer_page"', [$this->rawSqlExpression($cohortCte['sql']), $this->rawSqlExpression($base->toSql())]));
+            $wrapped->addBinding([...$cohortCte['bindings'], ...$base->getBindings()], 'from');
+
+            foreach ($base->orders ?? [] as $order) {
+                $wrapped->orderBy($order['column'], $order['direction']);
+            }
+
+            $query = $wrapped;
+        }
+
         $cursor = $after === null ? null : Cursor::fromEncoded($after);
 
         if ($after !== null && $cursor === null) {

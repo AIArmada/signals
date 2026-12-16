@@ -10,10 +10,10 @@ use AIArmada\Signals\Features\Reporting\Api\ReportExportRequest;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Http\Response;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 final class ReportExportController
 {
@@ -50,11 +50,11 @@ final class ReportExportController
         return response()->json($exports->status($export, $this->authorize($request)))->header('Cache-Control', 'private, no-store');
     }
 
-    public function download(Request $request, string $export, ReportExportRead $exports): Response
+    public function download(Request $request, string $export, ReportExportRead $exports): StreamedResponse
     {
         $result = $exports->download($export, $this->authorize($request));
 
-        return response($result['content'], 200, [
+        return response()->stream($result['stream'], 200, [
             'Content-Type' => $result['format'] === 'csv' ? 'text/csv; charset=UTF-8' : 'application/json',
             'Content-Disposition' => 'attachment; filename="signals-export.' . $result['format'] . '"',
             'Cache-Control' => 'private, no-store',

@@ -11,6 +11,7 @@ use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
+use AIArmada\Signals\Support\ReportStatementTimeout;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
@@ -105,12 +106,14 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
         [$from, $until] = $this->resolveBounds($context['from'], $context['until']);
         $now = CarbonImmutable::now('UTC')->toIso8601String();
         $mode = $context['retention_mode'];
-        $identities = $this->segmentReportFilter->applyToIdentityQuery(SignalIdentity::query(), $context['signal_segment_id'])
+        $identities = $this->segmentReportFilter->applyToIdentityQuery(SignalIdentity::query(), $context['signal_segment_id'], $context['tracked_property_id'])
             ->whereNotNull('first_seen_at')
             ->when(
                 filled($context['tracked_property_id']),
                 fn (Builder $query): Builder => $query->where('tracked_property_id', $context['tracked_property_id']),
             )
+            ->when(filled($from), fn (Builder $query): Builder => $query->where('first_seen_at', '>=', CarbonImmutable::parse($from)->subHours(14)->toIso8601String()))
+            ->when(filled($until), fn (Builder $query): Builder => $query->where('first_seen_at', '<', CarbonImmutable::parse($until)->addDay()->addHours(14)->toIso8601String()))
             ->select(['id', 'tracked_property_id', 'owner_type', 'owner_id', 'first_seen_at']);
         $connection = $identities->getModel()->getConnection();
         $properties = TrackedProperty::query()->select(['id', 'timezone', 'owner_type', 'owner_id'])->toBase();
@@ -148,31 +151,53 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
             );
 
         $events = SignalEvent::query()
+            ->whereNotNull('signal_identity_id')
             ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)
-            ->select(['signal_identity_id', 'tracked_property_id', 'owner_type', 'owner_id', 'occurred_at', 'event_name'])
+            ->when(
+                filled($context['tracked_property_id']),
+                fn (Builder $query): Builder => $query->where('tracked_property_id', $context['tracked_property_id']),
+            )
+            ->when(
+                $context['return_event_name'] !== null,
+                fn (Builder $query): Builder => $query->where('event_name', $context['return_event_name']),
+            )
+            ->when(
+                filled($from),
+                fn (Builder $query): Builder => $query->where('occurred_at', '>=', CarbonImmutable::parse($from)->subHours(14)->toIso8601String()),
+            )
+            ->select(['id', 'signal_identity_id', 'tracked_property_id', 'owner_type', 'owner_id', 'occurred_at', 'event_name'])
             ->toBase();
 
-        $returns = $connection->query()->fromSub($events, 'activity')
-            ->whereColumn('activity.signal_identity_id', 'member.id')
-            ->whereColumn('activity.tracked_property_id', 'member.tracked_property_id')
-            ->whereRaw('activity.owner_type IS NOT DISTINCT FROM member.owner_type')
-            ->whereRaw('activity.owner_id IS NOT DISTINCT FROM member.owner_id')
-            ->whereColumn('activity.occurred_at', '>=', 'member.window_start')
-            ->whereColumn('activity.occurred_at', '<', 'member.observed_until')
-            ->when($mode !== 'rolling', fn ($query) => $query->whereColumn('activity.occurred_at', '<', 'member.window_end'))
-            ->when($context['return_event_name'] !== null, fn ($query) => $query->where('activity.event_name', $context['return_event_name']));
+        $activityJoin = $connection->query()->fromSub($members, 'member')
+            ->leftJoinSub($events, 'activity', function (JoinClause $join) use ($mode, $context): void {
+                $join->on('activity.signal_identity_id', '=', 'member.id')
+                    ->on('activity.tracked_property_id', '=', 'member.tracked_property_id')
+                    ->whereRaw('activity.owner_type IS NOT DISTINCT FROM member.owner_type')
+                    ->whereRaw('activity.owner_id IS NOT DISTINCT FROM member.owner_id')
+                    ->whereRaw('member.window_end <= member.observed_until')
+                    ->whereColumn('activity.occurred_at', '>=', 'member.window_start')
+                    ->whereColumn('activity.occurred_at', '<', 'member.observed_until');
+
+                if ($mode !== 'rolling') {
+                    $join->whereColumn('activity.occurred_at', '<', 'member.window_end');
+                }
+
+                if ($context['return_event_name'] !== null) {
+                    $join->where('activity.event_name', $context['return_event_name']);
+                }
+            })
+            ->select('member.cohort_date', 'member.days', 'member.window_end', 'member.observed_until')
+            ->selectRaw('member.id as member_id');
 
         if ($mode === 'recurring') {
-            $returns->selectRaw('COUNT(DISTINCT CAST(timezone(member.timezone, activity.occurred_at) AS date))');
+            $activityJoin->selectRaw('COUNT(DISTINCT CAST(timezone(member.timezone, activity.occurred_at) AS date)) AS return_count');
         } else {
-            $returns->selectRaw('1')->limit(1);
+            $activityJoin->selectRaw('COUNT(activity.id) AS return_count');
         }
 
-        $evaluated = $connection->query()->fromSub($members, 'member')
-            ->select('member.*')
-            ->selectSub($returns, 'return_count');
+        $evaluated = $activityJoin->groupBy('member.id', 'member.cohort_date', 'member.days', 'member.window_end', 'member.observed_until', 'member.timezone');
 
-        $rows = $connection->query()->fromSub($evaluated, 'evaluated')
+        $rowsQuery = $connection->query()->fromSub($evaluated, 'evaluated')
             ->select('cohort_date', 'days')
             ->selectRaw('COUNT(*) AS cohort_size')
             ->selectRaw('COUNT(*) FILTER (WHERE window_end <= observed_until) AS eligible')
@@ -182,8 +207,8 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
             )
             ->groupBy('cohort_date', 'days')
             ->orderByDesc('cohort_date')
-            ->orderBy('days')
-            ->get();
+            ->orderBy('days');
+        $rows = ReportStatementTimeout::run($connection, fn () => $rowsQuery->get());
 
         $cohorts = [];
 

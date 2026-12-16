@@ -20,7 +20,7 @@ final readonly class SignalAlertEvaluator implements AlertEvaluator
     {
         $now = CarbonImmutable::now();
         $mode = $rule->comparisonMode();
-        $current = $this->read($rule, $now, $revenueCurrency);
+        $current = $mode === 'threshold' ? $this->read($rule, $now, $revenueCurrency) : 0.0;
         $value = $current;
         $available = true;
         $context = [
@@ -33,11 +33,18 @@ final readonly class SignalAlertEvaluator implements AlertEvaluator
         ];
 
         if ($mode !== 'threshold') {
-            $samples = [];
-
-            for ($index = 1; $index <= $rule->baselineWindows(); $index++) {
-                $samples[] = $this->read($rule, $now->subMinutes($rule->timeframe_minutes * $index), $revenueCurrency);
-            }
+            $bucketed = $this->metrics->bucketedValues(new EventMetric(
+                metricKey: $rule->metric_key,
+                trackedPropertyId: $rule->tracked_property_id,
+                timeframeMinutes: $rule->timeframe_minutes,
+                eventFilters: $rule->event_filters ?? [],
+                revenueCurrency: $rule->metric_key === 'revenue_minor' ? ($revenueCurrency ?? $rule->revenueCurrency()) : null,
+                until: $now,
+            ), $rule->baselineWindows() + 1);
+            $current = $bucketed[0] ?? $current;
+            $value = $current;
+            $context['current_value'] = $current;
+            $samples = array_slice($bucketed, 1);
 
             $mean = array_sum($samples) / count($samples);
             $delta = $current - $mean;

@@ -9,7 +9,6 @@ use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Exceptions\SignalRetentionExpired;
 use AIArmada\Signals\Features\Ingestion\Api\DailyTelemetry;
 use AIArmada\Signals\Features\Ingestion\Api\DailyTelemetryRead;
-use AIArmada\Signals\Features\Ingestion\Api\ProjectionActor;
 use AIArmada\Signals\Features\Ingestion\Api\ProjectionEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
@@ -54,11 +53,14 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
         return $this->readChunk($hour->utc()->startOfHour(), collect([$property]), hourly: true)[0];
     }
 
-    public function forWindows(string $propertyId, array $days, array $hours): array
+    public function forWindows(string $propertyId, array $days, array $hours, bool $propertyAlreadyLocked = false): array
     {
         $property = TrackedProperty::query()->forOwner()->whereKey($propertyId)->sharedLock()->firstOrFail();
         $properties = collect([$property]);
-        $this->lockProperties($properties);
+
+        if (! $propertyAlreadyLocked) {
+            $this->lockProperties($properties);
+        }
         $windows = [];
         $result = ['days' => [], 'hours' => []];
 
@@ -88,12 +90,10 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
                 ->select(['tracked_property_id', 'bounced_at']);
 
             $counts = $this->eventCounts($this->windowQuery(clone $events, 'occurred_at', $property, $chunk), $properties, true);
-            $hasLinkedActors = $counts->contains(static fn (stdClass $row): bool => (int) ($row->visitors ?? 0) > (int) ($row->unlinked_visitors ?? 0));
-            $linkedActors = $hasLinkedActors ? $this->windowLinkedActors($events, $property, $chunk) : [];
             $sessionCounts = $this->sessionCounts($this->windowQuery($sessions, 'started_at', $property, $chunk), true);
 
             foreach ($chunk as $key => $date) {
-                $row = $this->telemetry($property, $date, $counts->get($key), $sessionCounts->get($key), $linkedActors[$key] ?? []);
+                $row = $this->telemetry($property, $date, $counts->get($key), $sessionCounts->get($key));
 
                 if (str_starts_with($key, 'day:')) {
                     $result['days'][$date->toDateString()] = $row;
@@ -112,6 +112,33 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
         $property = $exclusive ? $query->lockForUpdate()->firstOrFail() : $query->sharedLock()->firstOrFail();
         $this->lockPropertyId($property->id);
 
+        return $this->projectionLockContext($property);
+    }
+
+    public function tryLockProjectionProperty(string $propertyId): ?array
+    {
+        $property = TrackedProperty::query()->forOwner()->whereKey($propertyId)->sharedLock()->first();
+
+        if ($property === null) {
+            return null;
+        }
+
+        $connection = $property->getConnection();
+
+        if ($connection->transactionLevel() === 0) {
+            return $this->projectionLockContext($property);
+        }
+
+        $locked = (bool) $connection->scalar("SELECT pg_try_advisory_xact_lock(hashtextextended('signals:projection:' || CAST(? AS text), 0))", [$property->id]);
+
+        return $locked ? $this->projectionLockContext($property) : null;
+    }
+
+    /**
+     * @return array{timezone: string, currency: string, ownerType: string|null, ownerId: string|null, cutoff: CarbonImmutable, prunedBefore: CarbonImmutable|null}
+     */
+    private function projectionLockContext(TrackedProperty $property): array
+    {
         return [
             'timezone' => $property->timezone,
             'currency' => SignalCurrency::code($property->currency),
@@ -239,9 +266,6 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
             : ($property === null ? ReportDateRange::apply($events, 'occurred_at', $day, $day) : ReportDateRange::forProperty($events, 'occurred_at', $day, $day, $property));
 
         $counts = $this->eventCounts((clone $events)->toBase(), $properties);
-        $bucketLabel = $hourly ? $date->utc()->startOfHour()->toIso8601String() : $day;
-        $hasLinkedActors = $counts->contains(static fn (stdClass $row): bool => (int) ($row->visitors ?? 0) > (int) ($row->unlinked_visitors ?? 0));
-        $linkedActors = $hasLinkedActors ? $this->chunkLinkedActors($events, $properties, $bucketLabel) : [];
 
         $sessionQuery = SignalSession::query()->forOwner()->whereIn('tracked_property_id', $ids);
         $sessionQuery = $hourly
@@ -251,98 +275,10 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
         $rows = [];
 
         foreach ($properties as $property) {
-            $rows[] = $this->telemetry($property, $date, $counts->get($property->id), $sessions->get($property->id), $linkedActors[$property->id] ?? []);
+            $rows[] = $this->telemetry($property, $date, $counts->get($property->id), $sessions->get($property->id));
         }
 
         return $rows;
-    }
-
-    /**
-     * @param  Builder<SignalEvent>  $events
-     * @param  Collection<int, TrackedProperty>  $properties
-     * @return array<string, list<ProjectionActor>>
-     */
-    private function chunkLinkedActors(Builder $events, Collection $properties, string $bucketLabel): array
-    {
-        $byProperty = $properties->keyBy('id');
-        $rows = (clone $events)
-            ->where(static function (Builder $linked): void {
-                $linked->whereNotNull('signal_identity_id')->orWhereNotNull('signal_session_id');
-            })
-            ->toBase()
-            ->select('tracked_property_id')
-            ->selectRaw("CASE WHEN signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END AS actor_kind")
-            ->selectRaw('COALESCE(signal_identity_id, signal_session_id) AS actor_id')
-            ->selectRaw("BOOL_OR(event_category = 'conversion') AS converted")
-            ->groupByRaw("tracked_property_id, CASE WHEN signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END, COALESCE(signal_identity_id, signal_session_id)")
-            ->get();
-
-        $grouped = [];
-
-        foreach ($rows as $row) {
-            $property = $byProperty->get((string) $row->tracked_property_id);
-
-            if (! $property instanceof TrackedProperty) {
-                continue;
-            }
-
-            $grouped[$property->id][] = new ProjectionActor(
-                propertyId: $property->id,
-                bucket: $bucketLabel,
-                ownerType: $property->owner_type,
-                ownerId: $property->owner_id === null ? null : (string) $property->owner_id,
-                actorKind: (string) $row->actor_kind,
-                actorId: (string) $row->actor_id,
-                converted: (bool) $row->converted,
-            );
-        }
-
-        return $grouped;
-    }
-
-    /**
-     * @param  Builder<SignalEvent>  $events
-     * @param  array<string, CarbonImmutable>  $windows
-     * @return array<string, list<ProjectionActor>>
-     */
-    private function windowLinkedActors(Builder $events, TrackedProperty $property, array $windows): array
-    {
-        $linked = (clone $events)->where(static function (Builder $query): void {
-            $query->whereNotNull('signal_identity_id')->orWhereNotNull('signal_session_id');
-        });
-        $rows = $this->windowQuery($linked, 'occurred_at', $property, $windows)
-            ->selectRaw(self::BUCKET_KEY . ' AS bucket_key')
-            ->selectRaw("CASE WHEN signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END AS actor_kind")
-            ->selectRaw('COALESCE(signal_identity_id, signal_session_id) AS actor_id')
-            ->selectRaw("BOOL_OR(event_category = 'conversion') AS converted")
-            ->groupByRaw("CASE WHEN signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END, COALESCE(signal_identity_id, signal_session_id), " . self::BUCKET_GROUPS)
-            ->get();
-
-        $grouped = [];
-
-        foreach ($rows as $row) {
-            $bucketKey = (string) $row->bucket_key;
-
-            if (! isset($windows[$bucketKey])) {
-                continue;
-            }
-
-            $bucketValue = str_starts_with($bucketKey, 'day:')
-                ? mb_substr($bucketKey, 4)
-                : mb_substr($bucketKey, 5);
-
-            $grouped[$bucketKey][] = new ProjectionActor(
-                propertyId: $property->id,
-                bucket: $bucketValue,
-                ownerType: $property->owner_type,
-                ownerId: $property->owner_id === null ? null : (string) $property->owner_id,
-                actorKind: (string) $row->actor_kind,
-                actorId: (string) $row->actor_id,
-                converted: (bool) $row->converted,
-            );
-        }
-
-        return $grouped;
     }
 
     /**
@@ -408,10 +344,7 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
         return $sessions->get()->keyBy($buckets ? 'bucket_key' : 'tracked_property_id');
     }
 
-    /**
-     * @param  list<ProjectionActor>  $linkedActors
-     */
-    private function telemetry(TrackedProperty $property, CarbonImmutable $date, ?stdClass $count, ?stdClass $session, array $linkedActors = []): DailyTelemetry
+    private function telemetry(TrackedProperty $property, CarbonImmutable $date, ?stdClass $count, ?stdClass $session): DailyTelemetry
     {
         return new DailyTelemetry(
             propertyId: $property->id,
@@ -433,7 +366,6 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
             refundedMinor: (int) ($count->refunded_minor ?? 0),
             unlinkedVisitors: (int) ($count->unlinked_visitors ?? 0),
             unlinkedConvertedVisitors: (int) ($count->unlinked_converted_visitors ?? 0),
-            linkedActors: $linkedActors,
             timezone: $property->timezone,
         );
     }

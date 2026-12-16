@@ -35,16 +35,39 @@ final readonly class CleanUpTrackedProperty
 
             $id = (string) $property->getKey();
             TrackedProperty::query()->forOwner()->whereKey($id)->lockForUpdate()->firstOrFail();
-            SignalConsent::query()->forOwner()->where('tracked_property_id', $id)->orderBy('id')->lockForUpdate()->get();
+
+            $consentModel = new SignalConsent;
+            $consentConnection = $consentModel->getConnection();
+            $consentsTable = $consentConnection->getQueryGrammar()->wrapTable($consentModel->getTable());
+            $ownerConfig = SignalConsent::ownerScopeConfig();
+            $ownerClause = '';
+            $ownerBindings = [];
+
+            if ($ownerConfig->enabled) {
+                $owner = OwnerContext::resolveConfigured($ownerConfig);
+                OwnerContext::assertResolvedOrExplicitGlobal($owner, 'Deleting a tracked property requires owner context.');
+
+                if ($owner === null) {
+                    $ownerClause = " AND {$ownerConfig->ownerTypeColumn} IS NULL AND {$ownerConfig->ownerIdColumn} IS NULL";
+                } else {
+                    $ownerClause = " AND {$ownerConfig->ownerTypeColumn} = ? AND {$ownerConfig->ownerIdColumn} = ?";
+                    $ownerBindings = [$owner->getMorphClass(), (string) $owner->getKey()];
+                }
+            }
+
+            $consentConnection->select(
+                "SELECT COUNT(*) AS locked_count FROM (SELECT 1 FROM {$consentsTable} WHERE tracked_property_id = ?{$ownerClause} ORDER BY id FOR UPDATE) AS locked_consents",
+                [$id, ...$ownerBindings],
+            );
             event(new TrackedPropertyDeleting($id, $property->owner_type, $property->owner_id));
 
             $this->reports->detach($id);
             $this->alerts->detach($id);
             SignalInbox::query()->forOwner()->where('tracked_property_id', $id)->delete();
+            $property->identities()->delete();
+            $property->sessions()->delete();
             $property->events()->delete();
             $property->interactionRules()->delete();
-            $property->sessions()->delete();
-            $property->identities()->delete();
             SignalConsent::query()->where('tracked_property_id', $id)->delete();
         });
     }

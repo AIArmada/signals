@@ -11,6 +11,7 @@ use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
 use AIArmada\Signals\Features\Reporting\Api\DashboardRead;
 use AIArmada\Signals\Features\Reporting\Models\SignalDailyActor;
 use AIArmada\Signals\Features\Reporting\Models\SignalDailyMetric;
+use AIArmada\Signals\Support\ReportStatementTimeout;
 use AIArmada\Signals\Support\SignalReportRevenue;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Connection;
@@ -31,8 +32,6 @@ final class SignalsDashboardService implements DashboardRead
     {
         return $this->withResolvedOwnerOrExplicitGlobal(function () use ($trackedPropertyId, $startAt, $endAt): array {
             [$startAt, $endAt] = $this->resolvePeriod($startAt, $endAt);
-            $coverage = $this->telemetry->dashboardCoverage($trackedPropertyId, $startAt);
-            $propertyCurrency = $coverage['currency'];
 
             $dailyMetrics = SignalDailyMetric::query()->whereBetween('date', [$startAt->toDateString(), $endAt->toDateString()]);
 
@@ -59,20 +58,23 @@ final class SignalsDashboardService implements DashboardRead
                 ->groupByRaw('UPPER(currency)')
                 ->toBase();
 
-            $snapshot = function () use ($query, $trackedPropertyId, $startAt, $endAt, $propertyCurrency, $coverage): array {
-                $rows = $query->get()->all();
-                $metrics = $this->metrics($rows, $trackedPropertyId, $propertyCurrency);
-                $counts = $this->distinctActorCounts($rows, $metrics, $trackedPropertyId, $startAt, $endAt, $coverage);
-
-                return [
-                    ...$metrics,
-                    ...$counts,
-                    'conversion_rate' => $counts['converted_visitors'] === null || $counts['visitors'] === null ? null : $this->rate($counts['converted_visitors'], $counts['visitors']),
-                    ...$this->alertSummary->counts($trackedPropertyId),
-                ];
-            };
-
             $connection = $query->getConnection();
+            $snapshot = function () use ($query, $trackedPropertyId, $startAt, $endAt, $connection): array {
+                return ReportStatementTimeout::run($connection, function () use ($query, $trackedPropertyId, $startAt, $endAt): array {
+                    $coverage = $this->telemetry->dashboardCoverage($trackedPropertyId, $startAt);
+                    $propertyCurrency = $coverage['currency'];
+                    $rows = $query->get()->all();
+                    $metrics = $this->metrics($rows, $trackedPropertyId, $propertyCurrency);
+                    $counts = $this->distinctActorCounts($rows, $metrics, $trackedPropertyId, $startAt, $endAt, $coverage);
+
+                    return [
+                        ...$metrics,
+                        ...$counts,
+                        'conversion_rate' => $counts['converted_visitors'] === null || $counts['visitors'] === null ? null : $this->rate($counts['converted_visitors'], $counts['visitors']),
+                        ...$this->alertSummary->counts($trackedPropertyId),
+                    ];
+                });
+            };
 
             if ($connection instanceof Connection && $connection->transactionLevel() === 0) {
                 $key = hash('sha256', serialize([
@@ -82,11 +84,8 @@ final class SignalsDashboardService implements DashboardRead
                     $query->toSql(),
                     $query->getBindings(),
                     $trackedPropertyId,
-                    $startAt->toIso8601String(),
-                    $endAt->toIso8601String(),
-                    $propertyCurrency,
-                    $coverage['tracked_properties'],
-                    $coverage['raw_incomplete'],
+                    $startAt->toDateString(),
+                    $endAt->toDateString(),
                 ]));
 
                 return OwnerCache::remember(OwnerContext::resolve(), 'signals.dashboard.summary.' . $key, 60, $snapshot);
@@ -102,8 +101,6 @@ final class SignalsDashboardService implements DashboardRead
     public function trend(?string $trackedPropertyId = null, ?CarbonImmutable $startAt = null, ?CarbonImmutable $endAt = null): array
     {
         return $this->withResolvedOwnerOrExplicitGlobal(function () use ($trackedPropertyId, $startAt, $endAt): array {
-            $propertyCurrency = $trackedPropertyId === null ? null : $this->telemetry->requirePropertyCurrency($trackedPropertyId);
-
             [$startAt, $endAt] = $this->resolvePeriod($startAt, $endAt);
 
             $query = SignalDailyMetric::query()
@@ -130,13 +127,20 @@ final class SignalsDashboardService implements DashboardRead
             }
 
             $baseQuery = $query->toBase();
-            $rows = OwnerCache::rememberQuery(
+            $cached = OwnerCache::rememberQuery(
                 OwnerContext::resolve(),
                 'signals.dashboard.trend',
                 60,
                 $baseQuery,
-                fn (): array => $baseQuery->get()->all(),
+                fn (): array => ReportStatementTimeout::run($baseQuery->getConnection(), function () use ($baseQuery, $trackedPropertyId): array {
+                    return [
+                        'currency' => $trackedPropertyId === null ? null : $this->telemetry->requirePropertyCurrency($trackedPropertyId),
+                        'rows' => $baseQuery->get()->all(),
+                    ];
+                }),
             );
+            $propertyCurrency = $cached['currency'] ?? null;
+            $rows = $cached['rows'];
 
             $periods = [];
 

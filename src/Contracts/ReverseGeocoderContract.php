@@ -11,8 +11,9 @@ interface ReverseGeocoderContract
     /**
      * Reverse-geocode a coordinate pair into structured address data.
      *
-     * Implementations MUST be idempotent and MUST NOT throw on soft failures
-     * (network error, rate-limit, empty result). Return null on any failure.
+     * Return null for invalid coordinates and empty results. Transient
+     * provider failures (rate limit, server error, connection failure) may
+     * throw so queued callers can retry with backoff.
      *
      * @param  float  $latitude  Decimal degrees, -90..90
      * @param  float  $longitude  Decimal degrees, -180..180

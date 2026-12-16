@@ -7,6 +7,7 @@ namespace AIArmada\Signals\Features\Reporting\Actions;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Features\Reporting\Api\SavedReportAdministration;
 use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
+use AIArmada\Signals\Features\Reporting\Queries\ReadReportConfiguration;
 use Illuminate\Support\Arr;
 
 final readonly class AdministerSavedReport implements SavedReportAdministration
@@ -26,6 +27,7 @@ final readonly class AdministerSavedReport implements SavedReportAdministration
             }
 
             $record->save();
+            app(ReadReportConfiguration::class)->forgetSavedReport(null);
 
             return (string) $record->getKey();
         }, attempts: 3);
@@ -33,17 +35,23 @@ final readonly class AdministerSavedReport implements SavedReportAdministration
 
     public function update(string $id, array $data): void
     {
+        $type = $this->lockRecord($id)->report_type;
         (new SavedSignalReport)->getConnection()->transaction(function () use ($id, $data): void {
             $this->lockRecord($id)->update($this->attributes($data));
         }, attempts: 3);
+        app(ReadReportConfiguration::class)->forgetSavedReport($id, $type);
     }
 
     public function delete(string $id): bool
     {
-        return (new SavedSignalReport)->getConnection()->transaction(
+        $type = $this->lockRecord($id)->report_type;
+        $result = (new SavedSignalReport)->getConnection()->transaction(
             fn (): bool => $this->lockRecord($id)->delete() === true,
             attempts: 3,
         );
+        app(ReadReportConfiguration::class)->forgetSavedReport($id, $type);
+
+        return $result;
     }
 
     private function lockRecord(string $id): SavedSignalReport

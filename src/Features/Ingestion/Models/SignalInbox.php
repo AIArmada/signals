@@ -26,6 +26,7 @@ use Illuminate\Database\Eloquent\Model;
  * @property CarbonImmutable|null $processed_at
  * @property string|null $event_id
  * @property string|null $failure_code
+ * @property CarbonImmutable $occurred_at
  */
 final class SignalInbox extends Model
 {
@@ -35,11 +36,11 @@ final class SignalInbox extends Model
 
     protected static string $ownerScopeConfigKey = 'signals.owner';
 
-    protected $fillable = ['tracked_property_id', 'owner_type', 'owner_id', 'consent_id', 'consent_revision', 'ingestion_source', 'idempotency_key', 'payload', 'status', 'attempts', 'available_at', 'processed_at', 'event_id', 'failure_code'];
+    protected $fillable = ['tracked_property_id', 'owner_type', 'owner_id', 'consent_id', 'consent_revision', 'ingestion_source', 'idempotency_key', 'payload', 'status', 'attempts', 'available_at', 'processed_at', 'event_id', 'failure_code', 'occurred_at'];
 
     protected $hidden = ['consent_revision'];
 
-    protected $casts = ['payload' => 'array', 'attempts' => 'integer', 'available_at' => 'immutable_datetime', 'processed_at' => 'immutable_datetime'];
+    protected $casts = ['payload' => 'array', 'attempts' => 'integer', 'available_at' => 'immutable_datetime', 'processed_at' => 'immutable_datetime', 'occurred_at' => 'immutable_datetime'];
 
     public function getTable(): string
     {

@@ -6,10 +6,12 @@ namespace AIArmada\Signals\Features\Ingestion\Actions\Recorders;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
-use AIArmada\Signals\Features\Ingestion\Actions\IngestSignalEvent;
+use AIArmada\Signals\Features\Ingestion\Actions\AcceptSignalInbox;
 use AIArmada\Signals\Features\Ingestion\Actions\ResolveTrackedProperty;
-use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentTokenResolver;
+use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
 use InvalidArgumentException;
@@ -24,17 +26,39 @@ final class SignalRecorderSupport
 {
     public function __construct(
         private readonly ResolveTrackedProperty $trackedPropertyResolver,
-        private readonly IngestSignalEvent $ingestSignalEvent,
+        private readonly AcceptSignalInbox $acceptSignalInbox,
+        private readonly ConsentTokenResolver $consentTokens,
     ) {}
 
-    /** @param array<string, mixed> $payload */
-    public function ingest(TrackedProperty $trackedProperty, array $payload): ?SignalEvent
+    /**
+     * @param  array<string, mixed>  $payload
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function ingest(TrackedProperty $trackedProperty, array $payload): ?array
     {
         try {
-            return $this->ingestSignalEvent->handle($trackedProperty, $payload, trusted: true);
+            return $this->acceptSignalInbox->accept($trackedProperty, $payload, trusted: true);
         } catch (SignalConsentDenied) {
             return null;
         }
+    }
+
+    public function hasActiveConsent(TrackedProperty $trackedProperty, ?string $token = null): bool
+    {
+        $token ??= $this->consentTokens->resolve((string) $trackedProperty->id, []);
+
+        if ($token === null || preg_match('/\A[a-f0-9]{64}\z/', $token) !== 1) {
+            return false;
+        }
+
+        $grant = SignalConsent::query()->withoutOwnerScope()
+            ->where('tracked_property_id', $trackedProperty->id)
+            ->where('owner_type', $trackedProperty->owner_type)
+            ->where('owner_id', $trackedProperty->owner_id)
+            ->where('token_hash', hash('sha256', $token))
+            ->first();
+
+        return $grant !== null && $grant->allows('analytics', CarbonImmutable::now());
     }
 
     /**
@@ -49,13 +73,17 @@ final class SignalRecorderSupport
             return $baseProperties === [] ? null : $baseProperties;
         }
 
+        if (! $this->hasActiveConsent($trackedProperty)) {
+            return $baseProperties === [] ? null : $baseProperties;
+        }
+
         $enricher = app('growth.signal_event_property_enricher');
 
         $handleEnrichment = fn (): mixed => $this->invokeEnricher($enricher, $source, $trackedProperty, $baseProperties);
 
         $enriched = OwnerContext::hasOverride()
             ? $handleEnrichment()
-            : OwnerContext::withOwner($trackedProperty->owner, $handleEnrichment);
+            : OwnerContext::withOwner(OwnerContext::fromTypeAndId($trackedProperty->owner_type, $trackedProperty->owner_id), $handleEnrichment);
 
         if (! is_array($enriched)) {
             return $baseProperties === [] ? null : $baseProperties;

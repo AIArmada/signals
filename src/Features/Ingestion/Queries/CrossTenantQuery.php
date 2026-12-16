@@ -6,6 +6,7 @@ namespace AIArmada\Signals\Features\Ingestion\Queries;
 
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Exceptions\SignalRetentionExpired;
+use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalInbox;
@@ -30,6 +31,35 @@ final class CrossTenantQuery
         if (! ProjectionWindow::eventIsOpen($occurredAt, $lockedProperty->timezone, $lockedProperty->raw_pruned_before)) {
             throw new SignalRetentionExpired;
         }
+    }
+
+    public static function lockConsentSubject(TrackedProperty $property, string $subjectHash): void
+    {
+        $key = json_encode(['signals:consent', $property->id, $subjectHash], JSON_THROW_ON_ERROR);
+        $property->getConnection()->selectOne('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', [$key]);
+    }
+
+    /**
+     * @param  list<string>  $consentIds
+     * @return Collection<int, SignalConsent>
+     */
+    public static function lockConsentsForShareSkipLocked(TrackedProperty $property, array $consentIds): Collection
+    {
+        $consentIds = array_values(array_unique($consentIds));
+        sort($consentIds, SORT_STRING);
+
+        if ($consentIds === []) {
+            return new Collection;
+        }
+
+        return SignalConsent::query()->withoutOwnerScope()
+            ->where('tracked_property_id', $property->id)
+            ->where('owner_type', $property->owner_type)
+            ->where('owner_id', $property->owner_id)
+            ->whereIn('id', $consentIds)
+            ->orderBy('id')
+            ->lock('FOR SHARE SKIP LOCKED')
+            ->get();
     }
 
     public static function lockEventKey(TrackedProperty $property, string $source, string $key, bool $wait = true): bool
@@ -181,30 +211,83 @@ final class CrossTenantQuery
         return self::tryLockIdentities($property, $identities);
     }
 
+    /**
+     * @param  list<string>  $externalIds
+     * @return array<int, bool>
+     */
+    public static function tryLockExternalIdentities(TrackedProperty $property, array $externalIds): array
+    {
+        if ($externalIds === []) {
+            return [];
+        }
+
+        $identities = array_map(
+            static fn (string $externalId): string => self::externalLockIdentity($property, $externalId),
+            $externalIds,
+        );
+
+        return self::tryLockIdentities($property, $identities);
+    }
+
     /** @param list<string> $externalIds */
     public static function lockExternalIdentities(TrackedProperty $property, array $externalIds): void
     {
         $externalIds = array_values(array_unique($externalIds));
         sort($externalIds, SORT_STRING);
+        $identities = array_map(
+            static fn (string $externalId): string => self::externalLockIdentity($property, $externalId),
+            $externalIds,
+        );
 
-        foreach ($externalIds as $externalId) {
-            $key = json_encode(['signals:external', $property->id, $externalId], JSON_THROW_ON_ERROR);
-            $property->getConnection()->selectOne('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', [$key]);
+        if ($identities !== []) {
+            $property->getConnection()->select(
+                'SELECT pg_advisory_xact_lock(hashtextextended(identity, 0)) FROM jsonb_array_elements_text(CAST(? AS jsonb)) WITH ORDINALITY AS keys(identity, ordinal) ORDER BY ordinal',
+                [json_encode($identities, JSON_THROW_ON_ERROR)],
+            );
         }
     }
 
     /** @param list<array{consent_id: string, session_identifier: string}> $sessions */
     public static function lockSessionIdentities(TrackedProperty $property, array $sessions): void
     {
-        $keys = array_unique(array_map(
+        $keys = array_values(array_unique(array_map(
             static fn (array $session): string => json_encode(['signals:session', $property->id, $session['consent_id'], $session['session_identifier']], JSON_THROW_ON_ERROR),
             $sessions,
-        ));
+        )));
         sort($keys, SORT_STRING);
 
-        foreach ($keys as $key) {
-            $property->getConnection()->selectOne('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', [$key]);
+        if ($keys !== []) {
+            $property->getConnection()->select(
+                'SELECT pg_advisory_xact_lock(hashtextextended(identity, 0)) FROM jsonb_array_elements_text(CAST(? AS jsonb)) WITH ORDINALITY AS keys(identity, ordinal) ORDER BY ordinal',
+                [json_encode($keys, JSON_THROW_ON_ERROR)],
+            );
         }
+    }
+
+    /**
+     * @param  list<string>  $externalIds
+     * @return array<string, array<string, true>>
+     */
+    public static function externalIdentityClaims(TrackedProperty $property, array $externalIds): array
+    {
+        $externalIds = array_values(array_unique($externalIds));
+
+        if ($externalIds === []) {
+            return [];
+        }
+
+        $rows = self::identitiesForProperty($property)
+            ->whereIn('external_id', $externalIds)
+            ->toBase()
+            ->get(['external_id', 'consent_id']);
+
+        $claims = [];
+
+        foreach ($rows as $row) {
+            $claims[(string) $row->external_id][$row->consent_id === null ? '' : (string) $row->consent_id] = true;
+        }
+
+        return $claims;
     }
 
     public static function assertExternalIdentityAvailable(TrackedProperty $property, string $consentId, string $externalId): void
@@ -261,6 +344,11 @@ final class CrossTenantQuery
     private static function anonymousLockIdentity(TrackedProperty $property, string $consentId, string $anonymousId): string
     {
         return json_encode(['signals:anonymous', $property->id, $consentId, $anonymousId], JSON_THROW_ON_ERROR);
+    }
+
+    private static function externalLockIdentity(TrackedProperty $property, string $externalId): string
+    {
+        return json_encode(['signals:external', $property->id, $externalId], JSON_THROW_ON_ERROR);
     }
 
     /** @return Builder<SignalEvent> */

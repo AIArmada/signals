@@ -116,14 +116,20 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
         ?string $until = null,
         ?string $signalSegmentId = null,
     ): array {
-        $base = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, false);
+        $row = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, false)->toBase()
+            ->selectRaw('COUNT(*) as sessions')
+            ->selectRaw('COUNT(DISTINCT browser) as browsers')
+            ->selectRaw('COUNT(DISTINCT os) as operating_systems')
+            ->selectRaw('COUNT(DISTINCT device_brand) as brands')
+            ->selectRaw('COUNT(identified_as_bot_at) as bots')
+            ->first();
 
         return [
-            'sessions' => (int) (clone $base)->count(),
-            'browsers' => (int) (clone $base)->whereNotNull('browser')->distinct()->count('browser'),
-            'operating_systems' => (int) (clone $base)->whereNotNull('os')->distinct()->count('os'),
-            'brands' => (int) (clone $base)->whereNotNull('device_brand')->distinct()->count('device_brand'),
-            'bots' => (int) (clone $base)->whereNotNull('identified_as_bot_at')->count(),
+            'sessions' => (int) ($row->sessions ?? 0),
+            'browsers' => (int) ($row->browsers ?? 0),
+            'operating_systems' => (int) ($row->operating_systems ?? 0),
+            'brands' => (int) ($row->brands ?? 0),
+            'bots' => (int) ($row->bots ?? 0),
         ];
     }
 
@@ -137,15 +143,10 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
         ?string $signalSegmentId,
         bool $excludeBots,
     ): Builder {
-        return $this->segmentReportFilter->applyToSessionQuery(SignalSession::query(), $signalSegmentId)
-            ->when(
-                filled($trackedPropertyId),
-                fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
-            )
-            ->when(
-                filled($from) || filled($until),
-                fn (Builder $query): Builder => ReportDateRange::apply($query, 'started_at', $from, $until)
-            )
+        $query = $this->segmentReportFilter->applyToSessionQuery(SignalSession::query(), $signalSegmentId, $trackedPropertyId);
+        ReportDateRange::forPropertyId($query, 'started_at', $from, $until, $trackedPropertyId);
+
+        return $query
             ->when(
                 $excludeBots,
                 fn (Builder $query): Builder => $query->whereNull('identified_as_bot_at')

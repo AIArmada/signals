@@ -5,11 +5,20 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Api;
 
 use Carbon\CarbonImmutable;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Model;
 
 interface TelemetryRead
 {
     /** @return array<string, string> */
     public function propertyOptions(): array;
+
+    /**
+     * @template TModel of Model
+     *
+     * @param  Builder<TModel>  $query
+     */
+    public function constrainToOwnedProperties(Builder $query, string $propertyColumn): void;
 
     /** @return array<string, string> */
     public function searchPropertyOptions(string $search): array;

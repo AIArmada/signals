@@ -10,6 +10,8 @@ use AIArmada\Signals\Features\Ingestion\EntryPoints\Jobs\ReverseGeocodeSessionJo
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
+use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
+use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
 use Carbon\CarbonImmutable;
 
 final readonly class CaptureSignalGeolocation
@@ -54,9 +56,11 @@ final readonly class CaptureSignalGeolocation
         }
 
         OwnerContext::withOwner($owner, function () use ($sessionIdentifier, $trackedProperty, $payload, $latitude, $longitude): void {
-            $session = (new SignalSession)->getConnection()->transaction(function () use ($sessionIdentifier, $trackedProperty, $payload, $latitude, $longitude): ?SignalSession {
+            $connection = (new SignalSession)->getConnection();
+
+            $persist = function () use ($sessionIdentifier, $trackedProperty, $payload, $latitude, $longitude): ?SignalSession {
                 try {
-                    $grant = $this->grants->lock($trackedProperty, $payload, 'precise_location');
+                    ['property' => $lockedProperty, 'grant' => $grant] = $this->grants->lockEventContext($trackedProperty, $payload, 'precise_location');
                 } catch (SignalConsentDenied) {
                     return null;
                 }
@@ -77,22 +81,40 @@ final readonly class CaptureSignalGeolocation
                     ? (int) round((float) $accuracy)
                     : null;
 
-                $session->update([
-                    'latitude' => (float) $latitude,
-                    'longitude' => (float) $longitude,
-                    'accuracy_meters' => $accuracy,
-                    'geolocation_source' => 'browser',
-                    'geolocation_captured_at' => CarbonImmutable::now(),
-                ]);
+                LockedSignalContext::runLocked($lockedProperty, $grant, function (LockedSignalContext $context) use ($session, $latitude, $longitude, $accuracy): void {
+                    if ($session->signal_identity_id !== null) {
+                        $context->markVerifiedIdentity((string) $session->signal_identity_id);
+                    }
+
+                    SignalOwnershipGuard::withVerifiedContext($context, function () use ($session, $latitude, $longitude, $accuracy): void {
+                        $session->update([
+                            'latitude' => (float) $latitude,
+                            'longitude' => (float) $longitude,
+                            'accuracy_meters' => $accuracy,
+                            'geolocation_source' => 'browser',
+                            'geolocation_captured_at' => CarbonImmutable::now(),
+                        ]);
+                    });
+                });
 
                 return $session;
-            });
+            };
+
+            $session = $connection->transactionLevel() === 0 && $connection->getPdo()->inTransaction()
+                ? null
+                : $connection->transaction($persist);
 
             if ($session === null) {
                 return;
             }
 
             if (! (bool) config('signals.features.geolocation.reverse_geocode.enabled', false)) {
+                return;
+            }
+
+            $connection = $session->getConnection();
+
+            if ($connection->transactionLevel() === 0 && $connection->getPdo()->inTransaction()) {
                 return;
             }
 
@@ -106,6 +128,14 @@ final readonly class CaptureSignalGeolocation
 
             if ((bool) config('signals.features.geolocation.reverse_geocode.async', true)) {
                 dispatch($job)->afterCommit();
+
+                return;
+            }
+
+            if ($connection->transactionLevel() > 0) {
+                $connection->afterCommit(static function () use ($job): void {
+                    $job->handle();
+                });
 
                 return;
             }

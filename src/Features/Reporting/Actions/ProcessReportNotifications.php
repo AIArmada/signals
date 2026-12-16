@@ -31,12 +31,18 @@ final readonly class ProcessReportNotifications
         for ($i = 0; $i < max(1, min(20, $limit)); $i++) {
             $record = $connection->transaction(function (): ?SignalReportExport {
                 $now = CarbonImmutable::now();
-                $row = SignalReportExport::query()->forOwner()->where('status', 'ready')->where('expires_at', '>', $now)
-                    ->where(function ($query) use ($now): void {
-                        $query->where(fn ($pending) => $pending->where('notification_status', 'pending')->where('notification_available_at', '<=', $now))
-                            ->orWhere(fn ($leased) => $leased->where('notification_status', 'processing')->where('notification_lease_until', '<=', $now));
-                    })->orderBy('notification_available_at')->orderBy('id')->lock('FOR UPDATE SKIP LOCKED')
-                    ->first(['id', 'owner_type', 'owner_id', 'owner_scope', 'requester_type', 'requester_id', 'tracked_property_id', 'notification_channel', 'notification_destination', 'notification_status', 'notification_attempts']);
+                $columns = ['id', 'owner_type', 'owner_id', 'owner_scope', 'requester_type', 'requester_id', 'tracked_property_id', 'notification_channel', 'notification_destination', 'notification_status', 'notification_attempts', 'claim_token', 'invalidated_at', 'expires_at'];
+                $row = SignalReportExport::query()->forOwner()->where('status', 'ready')->where('expires_at', '>', $now)->whereNull('invalidated_at')
+                    ->where('notification_status', 'pending')->where('notification_available_at', '<=', $now)
+                    ->orderBy('notification_available_at')->orderBy('id')->lock('FOR UPDATE SKIP LOCKED')
+                    ->first($columns);
+
+                if ($row === null) {
+                    $row = SignalReportExport::query()->forOwner()->where('status', 'ready')->where('expires_at', '>', $now)->whereNull('invalidated_at')
+                        ->where('notification_status', 'processing')->where('notification_lease_until', '<=', $now)
+                        ->orderBy('notification_lease_until')->orderBy('id')->lock('FOR UPDATE SKIP LOCKED')
+                        ->first($columns);
+                }
 
                 if ($row === null) {
                     return null;
@@ -63,6 +69,8 @@ final readonly class ProcessReportNotifications
                 continue;
             }
 
+            $claimToken = $record->claim_token;
+
             $status = 'sent';
 
             try {
@@ -80,6 +88,7 @@ final readonly class ProcessReportNotifications
                 $destination = ReportNotificationDestination::resolve($requester, $record->notification_channel, $record->notification_destination);
 
                 if (! SignalReportExport::query()->forOwner()->whereKey($record->id)->where('status', 'ready')->where('notification_status', 'processing')
+                    ->where('claim_token', $claimToken)->whereNull('invalidated_at')
                     ->where('notification_attempts', $record->notification_attempts)->where('notification_lease_until', '>', CarbonImmutable::now())
                     ->where('expires_at', '>', CarbonImmutable::now())->exists()) {
                     throw new InvalidArgumentException('Report is unavailable.');
@@ -92,8 +101,9 @@ final readonly class ProcessReportNotifications
                 $status = $record->notification_attempts >= 3 ? 'failed' : 'pending';
             }
 
-            $connection->transaction(function () use ($record, $status): void {
+            $connection->transaction(function () use ($record, $status, $claimToken): void {
                 SignalReportExport::query()->forOwner()->whereKey($record->id)
+                    ->where('claim_token', $claimToken)->whereNull('invalidated_at')
                     ->where('notification_status', 'processing')->where('notification_attempts', $record->notification_attempts)
                     ->update([
                         'notification_status' => $status,

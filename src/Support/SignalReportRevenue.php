@@ -77,22 +77,30 @@ final class SignalReportRevenue
     }
 
     /**
-     * SQL aggregate summing event revenue only when the event currency
-     * matches its tracked property's reporting currency. Unexpected
-     * foreign-currency rows contribute zero instead of silently merging
-     * into the property total.
+     * @template TModel of Model
+     *
+     * @param  Builder<TModel>  $query
+     * @return Builder<TModel>
      */
-    public static function conditionalRevenueExpression(string $amountColumn = 'revenue_minor'): IdentifierExpression
+    public static function joinReportingCurrency(Builder $query): Builder
     {
         $tables = config('signals.database.tables', []);
         $prefix = config('signals.database.table_prefix', 'signal_');
-        $events = $tables['events'] ?? $prefix . 'events';
+        $events = $query->getModel()->getTable();
         $properties = $tables['tracked_properties'] ?? $prefix . 'tracked_properties';
 
+        $subquery = "(SELECT currency FROM {$properties} WHERE id = {$events}.tracked_property_id"
+            . " AND owner_type IS NOT DISTINCT FROM {$events}.owner_type"
+            . " AND owner_id IS NOT DISTINCT FROM {$events}.owner_id)";
+
+        return $query->leftJoinLateral($subquery, 'reporting_property');
+    }
+
+    public static function conditionalRevenueSum(string $eventsTable, string $amountColumn = 'revenue_minor'): IdentifierExpression
+    {
         return new IdentifierExpression(
-            "SUM(CASE WHEN UPPER(%s) = COALESCE((SELECT UPPER(%s) FROM %s WHERE %s = %s), '') THEN %s ELSE 0 END)",
-            [$events . '.currency', $properties . '.currency', $properties, $properties . '.id', $events . '.tracked_property_id', $events . '.' . $amountColumn],
-            [2],
+            "SUM(CASE WHEN UPPER(%s.currency) = COALESCE(UPPER(reporting_property.currency), '') THEN %s.%s ELSE 0 END) as revenue_minor",
+            [$eventsTable, $eventsTable, $amountColumn],
         );
     }
 

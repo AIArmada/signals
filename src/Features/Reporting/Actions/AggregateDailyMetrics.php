@@ -7,8 +7,8 @@ namespace AIArmada\Signals\Features\Reporting\Actions;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Features\Ingestion\Api\DailyTelemetry;
 use AIArmada\Signals\Features\Ingestion\Api\DailyTelemetryRead;
-use AIArmada\Signals\Features\Ingestion\Api\ProjectionActor;
 use AIArmada\Signals\Features\Ingestion\Api\ProjectionEvent;
+use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Reporting\Models\SignalDailyActor;
 use AIArmada\Signals\Features\Reporting\Models\SignalDailyMetric;
 use AIArmada\Signals\Features\Reporting\Models\SignalHourlyActor;
@@ -80,18 +80,29 @@ final readonly class AggregateDailyMetrics
      * @param  list<CarbonImmutable>  $hours
      * @param  list<string>  $skipWorkIds
      */
-    public function aggregateWindows(string $propertyId, array $days, array $hours, array $skipWorkIds = []): void
+    public function aggregateWindows(string $propertyId, array $days, array $hours, array $skipWorkIds = [], bool $propertyAlreadyLocked = false): void
     {
-        (new SignalDailyMetric)->getConnection()->transaction(function () use ($propertyId, $days, $hours, $skipWorkIds): void {
-            $this->telemetry->lockProjectionProperty($propertyId, exclusive: true);
-            $rows = $this->telemetry->forWindows($propertyId, $days, $hours);
+        $run = function () use ($propertyId, $days, $hours, $skipWorkIds, $propertyAlreadyLocked): void {
+            if (! $propertyAlreadyLocked) {
+                $this->telemetry->lockProjectionProperty($propertyId, exclusive: true);
+            }
+
+            $rows = $this->telemetry->forWindows($propertyId, $days, $hours, $propertyAlreadyLocked);
 
             foreach (array_chunk(array_values($rows['days']), self::BATCH_SIZE) as $batch) {
                 $this->persistBatch($batch, $skipWorkIds);
             }
 
             $this->persistHours($rows['hours'], $skipWorkIds);
-        });
+        };
+
+        if ($propertyAlreadyLocked) {
+            $run();
+
+            return;
+        }
+
+        (new SignalDailyMetric)->getConnection()->transaction($run);
     }
 
     /**
@@ -295,26 +306,32 @@ final readonly class AggregateDailyMetrics
 
     public function aggregateRange(CarbonImmutable $from, CarbonImmutable $to): int
     {
-        return (new SignalDailyMetric)->getConnection()->transaction(function () use ($from, $to): int {
-            $count = 0;
-            $batch = [];
+        $count = 0;
 
-            foreach ($this->telemetry->forRange($from, $to, exclusive: true) as $row) {
-                $batch[] = $row;
-                $count++;
+        for ($day = $from->startOfDay(); $day->lte($to->startOfDay()); $day = $day->addDay()) {
+            $count += (new SignalDailyMetric)->getConnection()->transaction(function () use ($day): int {
+                $count = 0;
+                $batch = [];
 
-                if (count($batch) >= self::BATCH_SIZE) {
-                    $this->persistBatch($batch);
-                    $batch = [];
+                foreach ($this->telemetry->forRange($day, $day, exclusive: true) as $row) {
+                    $batch[] = $row;
+                    $count++;
+
+                    if (count($batch) >= self::BATCH_SIZE) {
+                        $this->persistBatch($batch);
+                        $batch = [];
+                    }
                 }
-            }
 
-            if ($batch !== []) {
-                $this->persistBatch($batch);
-            }
+                if ($batch !== []) {
+                    $this->persistBatch($batch);
+                }
 
-            return $count;
-        });
+                return $count;
+            });
+        }
+
+        return $count;
     }
 
     public function aggregateForOwners(CarbonImmutable $from, CarbonImmutable $to): int
@@ -634,11 +651,10 @@ final readonly class AggregateDailyMetrics
         $now = CarbonImmutable::now();
         $values = [];
         $rebuiltKeys = [];
-        $actorsToInsert = [];
 
         foreach ($rows as $hour => $row) {
             $hourStart = CarbonImmutable::parse($hour)->utc()->startOfHour();
-            $rebuiltKeys[$row->propertyId . '|' . $hourStart->toIso8601String()] = [$row->propertyId, $hourStart->toIso8601String()];
+            $rebuiltKeys[$row->propertyId . '|' . $hourStart->toIso8601String()] = [$row->propertyId, $hourStart->toIso8601String(), $row->ownerType, $row->ownerId];
             $values[] = [
                 'id' => (string) Str::uuid7(),
                 'hour_start' => $hourStart,
@@ -646,20 +662,16 @@ final readonly class AggregateDailyMetrics
                 'created_at' => $now,
                 'updated_at' => $now,
             ];
-
-            foreach ($row->linkedActors as $actor) {
-                $actorsToInsert[] = $this->actorRow($actor, 'hour_start', $hourStart, $now);
-            }
         }
 
         foreach (array_chunk($values, self::BATCH_SIZE) as $batch) {
             SignalHourlyMetric::query()->upsert($batch, ['tracked_property_id', 'hour_start'], self::METRIC_COLUMNS);
         }
 
-        $this->clearHourlyActorsAndWork(array_values($rebuiltKeys), $skipWorkIds);
+        $this->clearHourlyActorsAndWork(array_values(array_map(static fn (array $key): array => [$key[0], $key[1]], $rebuiltKeys)), $skipWorkIds);
 
-        foreach (array_chunk($actorsToInsert, self::ACTOR_BATCH_SIZE) as $chunk) {
-            SignalHourlyActor::query()->upsert($chunk, ['tracked_property_id', 'hour_start', 'actor_kind', 'actor_id'], ['converted', 'updated_at']);
+        if (array_any($rows, static fn (DailyTelemetry $row): bool => $row->visitors > $row->unlinkedVisitors)) {
+            $this->rebuildHourlyActors(array_values($rebuiltKeys), $now);
         }
     }
 
@@ -676,18 +688,13 @@ final readonly class AggregateDailyMetrics
         $this->assertOwnerParity($rows);
         $byKey = [];
         $rebuiltKeys = [];
-        $actorsToInsert = [];
         $now = CarbonImmutable::now();
 
         foreach ($rows as $row) {
             $date = CarbonImmutable::parse($row->date)->toDateString();
             $key = $row->propertyId . '|' . $date;
-            $rebuiltKeys[$key] = [$row->propertyId, $date, $row->timezone];
+            $rebuiltKeys[$key] = [$row->propertyId, $date, $row->timezone, $row->ownerType, $row->ownerId];
             $byKey[$key] = ['date' => $date, ...$this->metricValues($row)];
-
-            foreach ($row->linkedActors as $actor) {
-                $actorsToInsert[] = $this->actorRow($actor, 'date', $date, $now);
-            }
         }
 
         $values = [];
@@ -707,10 +714,10 @@ final readonly class AggregateDailyMetrics
             self::METRIC_COLUMNS,
         );
 
-        $this->clearDailyActorsAndWork(array_values($rebuiltKeys), $skipWorkIds);
+        $this->clearDailyActorsAndWork(array_values(array_map(static fn (array $key): array => [$key[0], $key[1], $key[2]], $rebuiltKeys)), $skipWorkIds);
 
-        foreach (array_chunk($actorsToInsert, self::ACTOR_BATCH_SIZE) as $chunk) {
-            SignalDailyActor::query()->upsert($chunk, ['tracked_property_id', 'date', 'actor_kind', 'actor_id'], ['converted', 'updated_at']);
+        if (array_any($rows, static fn (DailyTelemetry $row): bool => $row->visitors > $row->unlinkedVisitors)) {
+            $this->rebuildDailyActors(array_values($rebuiltKeys), $now);
         }
     }
 
@@ -741,31 +748,37 @@ final readonly class AggregateDailyMetrics
             $bindings[] = $timezone;
         }
 
-        $skipClause = '';
+        [$ownerClause, $ownerBindings] = $this->projectionWorkOwnerScope('w');
+        [$skipClause, $skipBindings] = $this->skipWorkClause($skipWorkIds);
+        $rebuiltValues = implode(', ', $placeholders);
+        $occurredMatch = 'EXISTS (SELECT 1 FROM rebuilt r WHERE r.property_id = w.tracked_property_id AND timezone(r.tz, w.occurred_at)::date = r.day)';
+        $sessionMatch = 'EXISTS (SELECT 1 FROM rebuilt r WHERE r.property_id = w.tracked_property_id AND timezone(r.tz, w.session_started_at)::date = r.day)';
+        $workBindings = [...$bindings, ...$ownerBindings, ...$skipBindings];
 
-        if ($skipWorkIds !== []) {
-            $skipPlaceholders = implode(', ', array_fill(0, count($skipWorkIds), 'CAST(? AS uuid)'));
-            $skipClause = " AND w.id NOT IN ({$skipPlaceholders})";
-            $bindings = [...$bindings, ...$skipWorkIds];
-        }
-
-        $completed = $connection->select(
-            'WITH rebuilt(property_id, day, tz) AS (VALUES ' . implode(', ', $placeholders) . '), '
-            . "cleared_actors AS (DELETE FROM {$actorTable} a USING rebuilt r WHERE a.tracked_property_id = r.property_id AND a.date = r.day), "
-            . "updated_work AS (UPDATE {$workTable} w SET "
-            . 'daily_pending = CASE WHEN w.daily_pending AND EXISTS (SELECT 1 FROM rebuilt r WHERE r.property_id = w.tracked_property_id AND timezone(r.tz, w.occurred_at)::date = r.day) THEN false ELSE w.daily_pending END, '
-            . 'session_daily_pending = CASE WHEN w.session_daily_pending AND w.session_started_at IS NOT NULL AND EXISTS (SELECT 1 FROM rebuilt r WHERE r.property_id = w.tracked_property_id AND timezone(r.tz, w.session_started_at)::date = r.day) THEN false ELSE w.session_daily_pending END '
-            . "WHERE w.work_kind = 'event' AND w.tracked_property_id IN (SELECT property_id FROM rebuilt) AND (w.daily_pending OR w.session_daily_pending){$skipClause} "
-            . 'RETURNING w.id, w.daily_pending, w.hourly_pending, w.session_daily_pending, w.session_hourly_pending) '
-            . 'SELECT id FROM updated_work WHERE NOT daily_pending AND NOT hourly_pending AND NOT session_daily_pending AND NOT session_hourly_pending',
+        $connection->statement(
+            'WITH rebuilt(property_id, day, tz) AS (VALUES ' . $rebuiltValues . ') '
+            . "DELETE FROM {$actorTable} a USING rebuilt r WHERE a.tracked_property_id = r.property_id AND a.date = r.day",
             $bindings,
         );
 
-        if ($completed !== []) {
-            SignalProjectionWork::query()->forOwner()
-                ->whereKey(array_column($completed, 'id'))
-                ->delete();
-        }
+        $connection->statement(
+            'WITH rebuilt(property_id, day, tz) AS (VALUES ' . $rebuiltValues . ') '
+            . "DELETE FROM {$workTable} w WHERE w.work_kind = 'event' AND w.tracked_property_id IN (SELECT property_id FROM rebuilt){$ownerClause}{$skipClause} "
+            . 'AND NOT w.hourly_pending AND NOT w.session_hourly_pending AND (w.daily_pending OR w.session_daily_pending) '
+            . "AND (NOT w.daily_pending OR {$occurredMatch}) "
+            . "AND (NOT w.session_daily_pending OR (w.session_started_at IS NOT NULL AND {$sessionMatch}))",
+            $workBindings,
+        );
+
+        $connection->statement(
+            'WITH rebuilt(property_id, day, tz) AS (VALUES ' . $rebuiltValues . ') '
+            . "UPDATE {$workTable} w SET "
+            . "daily_pending = CASE WHEN w.daily_pending AND {$occurredMatch} THEN false ELSE w.daily_pending END, "
+            . "session_daily_pending = CASE WHEN w.session_daily_pending AND w.session_started_at IS NOT NULL AND {$sessionMatch} THEN false ELSE w.session_daily_pending END "
+            . "WHERE w.work_kind = 'event' AND w.tracked_property_id IN (SELECT property_id FROM rebuilt){$ownerClause}{$skipClause} "
+            . "AND ((w.daily_pending AND {$occurredMatch}) OR (w.session_daily_pending AND w.session_started_at IS NOT NULL AND {$sessionMatch}))",
+            $workBindings,
+        );
     }
 
     /**
@@ -794,48 +807,157 @@ final readonly class AggregateDailyMetrics
             $bindings[] = $hourStart;
         }
 
-        $skipClause = '';
+        [$ownerClause, $ownerBindings] = $this->projectionWorkOwnerScope('w');
+        [$skipClause, $skipBindings] = $this->skipWorkClause($skipWorkIds);
+        $rebuiltValues = implode(', ', $placeholders);
+        $occurredMatch = "EXISTS (SELECT 1 FROM rebuilt r WHERE r.property_id = w.tracked_property_id AND date_trunc('hour', timezone('UTC', w.occurred_at)) AT TIME ZONE 'UTC' = r.hour_start)";
+        $sessionMatch = "EXISTS (SELECT 1 FROM rebuilt r WHERE r.property_id = w.tracked_property_id AND date_trunc('hour', timezone('UTC', w.session_started_at)) AT TIME ZONE 'UTC' = r.hour_start)";
+        $workBindings = [...$bindings, ...$ownerBindings, ...$skipBindings];
 
-        if ($skipWorkIds !== []) {
-            $skipPlaceholders = implode(', ', array_fill(0, count($skipWorkIds), 'CAST(? AS uuid)'));
-            $skipClause = " AND w.id NOT IN ({$skipPlaceholders})";
-            $bindings = [...$bindings, ...$skipWorkIds];
-        }
-
-        $completed = $connection->select(
-            'WITH rebuilt(property_id, hour_start) AS (VALUES ' . implode(', ', $placeholders) . '), '
-            . "cleared_actors AS (DELETE FROM {$actorTable} a USING rebuilt r WHERE a.tracked_property_id = r.property_id AND a.hour_start = r.hour_start), "
-            . "updated_work AS (UPDATE {$workTable} w SET "
-            . "hourly_pending = CASE WHEN w.hourly_pending AND EXISTS (SELECT 1 FROM rebuilt r WHERE r.property_id = w.tracked_property_id AND date_trunc('hour', timezone('UTC', w.occurred_at)) AT TIME ZONE 'UTC' = r.hour_start) THEN false ELSE w.hourly_pending END, "
-            . "session_hourly_pending = CASE WHEN w.session_hourly_pending AND w.session_started_at IS NOT NULL AND EXISTS (SELECT 1 FROM rebuilt r WHERE r.property_id = w.tracked_property_id AND date_trunc('hour', timezone('UTC', w.session_started_at)) AT TIME ZONE 'UTC' = r.hour_start) THEN false ELSE w.session_hourly_pending END "
-            . "WHERE w.work_kind = 'event' AND w.tracked_property_id IN (SELECT property_id FROM rebuilt) AND (w.hourly_pending OR w.session_hourly_pending){$skipClause} "
-            . 'RETURNING w.id, w.daily_pending, w.hourly_pending, w.session_daily_pending, w.session_hourly_pending) '
-            . 'SELECT id FROM updated_work WHERE NOT daily_pending AND NOT hourly_pending AND NOT session_daily_pending AND NOT session_hourly_pending',
+        $connection->statement(
+            'WITH rebuilt(property_id, hour_start) AS (VALUES ' . $rebuiltValues . ') '
+            . "DELETE FROM {$actorTable} a USING rebuilt r WHERE a.tracked_property_id = r.property_id AND a.hour_start = r.hour_start",
             $bindings,
         );
 
-        if ($completed !== []) {
-            SignalProjectionWork::query()->forOwner()
-                ->whereKey(array_column($completed, 'id'))
-                ->delete();
-        }
+        $connection->statement(
+            'WITH rebuilt(property_id, hour_start) AS (VALUES ' . $rebuiltValues . ') '
+            . "DELETE FROM {$workTable} w WHERE w.work_kind = 'event' AND w.tracked_property_id IN (SELECT property_id FROM rebuilt){$ownerClause}{$skipClause} "
+            . 'AND NOT w.daily_pending AND NOT w.session_daily_pending AND (w.hourly_pending OR w.session_hourly_pending) '
+            . "AND (NOT w.hourly_pending OR {$occurredMatch}) "
+            . "AND (NOT w.session_hourly_pending OR (w.session_started_at IS NOT NULL AND {$sessionMatch}))",
+            $workBindings,
+        );
+
+        $connection->statement(
+            'WITH rebuilt(property_id, hour_start) AS (VALUES ' . $rebuiltValues . ') '
+            . "UPDATE {$workTable} w SET "
+            . "hourly_pending = CASE WHEN w.hourly_pending AND {$occurredMatch} THEN false ELSE w.hourly_pending END, "
+            . "session_hourly_pending = CASE WHEN w.session_hourly_pending AND w.session_started_at IS NOT NULL AND {$sessionMatch} THEN false ELSE w.session_hourly_pending END "
+            . "WHERE w.work_kind = 'event' AND w.tracked_property_id IN (SELECT property_id FROM rebuilt){$ownerClause}{$skipClause} "
+            . "AND ((w.hourly_pending AND {$occurredMatch}) OR (w.session_hourly_pending AND w.session_started_at IS NOT NULL AND {$sessionMatch}))",
+            $workBindings,
+        );
     }
 
-    /** @return array<string, mixed> */
-    private function actorRow(ProjectionActor $actor, string $bucketColumn, string | CarbonImmutable $bucketValue, CarbonImmutable $now): array
+    /**
+     * @return array{0: string, 1: list<string>}
+     */
+    private function projectionWorkOwnerScope(string $alias): array
     {
-        return [
-            'id' => (string) Str::uuid7(),
-            'tracked_property_id' => $actor->propertyId,
-            'owner_type' => $actor->ownerType,
-            'owner_id' => $actor->ownerId,
-            $bucketColumn => $bucketValue,
-            'actor_kind' => $actor->actorKind,
-            'actor_id' => $actor->actorId,
-            'converted' => $actor->converted,
-            'created_at' => $now,
-            'updated_at' => $now,
-        ];
+        $config = SignalProjectionWork::ownerScopeConfig();
+
+        if (! $config->enabled) {
+            return ['', []];
+        }
+
+        $owner = OwnerContext::resolveConfigured($config);
+        OwnerContext::assertResolvedOrExplicitGlobal($owner, 'Daily metric aggregation requires owner context.');
+
+        if ($owner === null) {
+            return [" AND {$alias}.{$config->ownerTypeColumn} IS NULL AND {$alias}.{$config->ownerIdColumn} IS NULL", []];
+        }
+
+        return [" AND {$alias}.{$config->ownerTypeColumn} = ? AND {$alias}.{$config->ownerIdColumn} = ?", [$owner->getMorphClass(), (string) $owner->getKey()]];
+    }
+
+    /**
+     * @param  list<string>  $skipWorkIds
+     * @return array{0: string, 1: list<string>}
+     */
+    private function skipWorkClause(array $skipWorkIds): array
+    {
+        if ($skipWorkIds === []) {
+            return ['', []];
+        }
+
+        return [' AND NOT (w.id = ANY(CAST(? AS uuid[])))', ['{' . implode(',', $skipWorkIds) . '}']];
+    }
+
+    /**
+     * @param  list<array{0: string, 1: string, 2: string, 3: string|null, 4: string|null}>  $buckets
+     */
+    private function rebuildDailyActors(array $buckets, CarbonImmutable $now): void
+    {
+        if ($buckets === []) {
+            return;
+        }
+
+        $actorModel = new SignalDailyActor;
+        $connection = $actorModel->getConnection();
+        $grammar = $connection->getQueryGrammar();
+        $table = $grammar->wrapTable($actorModel->getTable());
+        $eventsTable = $grammar->wrapTable((new SignalEvent)->getTable());
+        $nowIso = $now->utc()->toIso8601String();
+        $placeholders = [];
+        $bindings = [];
+
+        foreach ($buckets as [$propertyId, $date, $timezone, $ownerType, $ownerId]) {
+            $timezone = $timezone !== '' ? $timezone : 'UTC';
+            $localStart = CarbonImmutable::parse($date, $timezone)->startOfDay();
+            $placeholders[] = '(CAST(? AS uuid), CAST(? AS date), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS text), CAST(? AS uuid))';
+            $bindings[] = $propertyId;
+            $bindings[] = $date;
+            $bindings[] = $localStart->utc()->toIso8601String();
+            $bindings[] = $localStart->addDay()->utc()->toIso8601String();
+            $bindings[] = $ownerType;
+            $bindings[] = $ownerId;
+        }
+
+        $connection->statement(
+            "INSERT INTO {$table} (id, tracked_property_id, owner_type, owner_id, date, actor_kind, actor_id, converted, created_at, updated_at) "
+            . 'SELECT uuidv7(), b.property_id, e.owner_type, e.owner_id, b.day, CASE WHEN e.signal_identity_id IS NOT NULL THEN \'identity\' ELSE \'session\' END, COALESCE(e.signal_identity_id, e.signal_session_id), BOOL_OR(e.event_category = \'conversion\'), CAST(? AS timestamptz), CAST(? AS timestamptz) '
+            . 'FROM (VALUES ' . implode(', ', $placeholders) . ') AS b(property_id, day, range_start, range_end, owner_type, owner_id) '
+            . "JOIN {$eventsTable} e ON e.tracked_property_id = b.property_id AND e.owner_type IS NOT DISTINCT FROM b.owner_type AND e.owner_id IS NOT DISTINCT FROM b.owner_id "
+            . 'AND e.occurred_at >= b.range_start AND e.occurred_at < b.range_end '
+            . "AND e.event_name NOT IN ('custom.engagement.heatmap_click', 'custom.engagement.heatmap_scroll') "
+            . 'AND (e.signal_identity_id IS NOT NULL OR e.signal_session_id IS NOT NULL) '
+            . "GROUP BY b.property_id, b.day, e.owner_type, e.owner_id, CASE WHEN e.signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END, COALESCE(e.signal_identity_id, e.signal_session_id) "
+            . "ON CONFLICT (tracked_property_id, date, actor_kind, actor_id) DO UPDATE SET converted = {$table}.converted OR EXCLUDED.converted, updated_at = EXCLUDED.updated_at",
+            [$nowIso, $nowIso, ...$bindings],
+        );
+    }
+
+    /**
+     * @param  list<array{0: string, 1: string, 2: string|null, 3: string|null}>  $buckets
+     */
+    private function rebuildHourlyActors(array $buckets, CarbonImmutable $now): void
+    {
+        if ($buckets === []) {
+            return;
+        }
+
+        $actorModel = new SignalHourlyActor;
+        $connection = $actorModel->getConnection();
+        $grammar = $connection->getQueryGrammar();
+        $table = $grammar->wrapTable($actorModel->getTable());
+        $eventsTable = $grammar->wrapTable((new SignalEvent)->getTable());
+        $nowIso = $now->utc()->toIso8601String();
+        $placeholders = [];
+        $bindings = [];
+
+        foreach ($buckets as [$propertyId, $hourStart, $ownerType, $ownerId]) {
+            $start = CarbonImmutable::parse($hourStart)->utc()->startOfHour();
+            $placeholders[] = '(CAST(? AS uuid), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS text), CAST(? AS uuid))';
+            $bindings[] = $propertyId;
+            $bindings[] = $start->toIso8601String();
+            $bindings[] = $start->addHour()->toIso8601String();
+            $bindings[] = $ownerType;
+            $bindings[] = $ownerId;
+        }
+
+        $connection->statement(
+            "INSERT INTO {$table} (id, tracked_property_id, owner_type, owner_id, hour_start, actor_kind, actor_id, converted, created_at, updated_at) "
+            . 'SELECT uuidv7(), b.property_id, e.owner_type, e.owner_id, b.hour_start, CASE WHEN e.signal_identity_id IS NOT NULL THEN \'identity\' ELSE \'session\' END, COALESCE(e.signal_identity_id, e.signal_session_id), BOOL_OR(e.event_category = \'conversion\'), CAST(? AS timestamptz), CAST(? AS timestamptz) '
+            . 'FROM (VALUES ' . implode(', ', $placeholders) . ') AS b(property_id, hour_start, range_end, owner_type, owner_id) '
+            . "JOIN {$eventsTable} e ON e.tracked_property_id = b.property_id AND e.owner_type IS NOT DISTINCT FROM b.owner_type AND e.owner_id IS NOT DISTINCT FROM b.owner_id "
+            . 'AND e.occurred_at >= b.hour_start AND e.occurred_at < b.range_end '
+            . "AND e.event_name NOT IN ('custom.engagement.heatmap_click', 'custom.engagement.heatmap_scroll') "
+            . 'AND (e.signal_identity_id IS NOT NULL OR e.signal_session_id IS NOT NULL) '
+            . "GROUP BY b.property_id, b.hour_start, e.owner_type, e.owner_id, CASE WHEN e.signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END, COALESCE(e.signal_identity_id, e.signal_session_id) "
+            . "ON CONFLICT (tracked_property_id, hour_start, actor_kind, actor_id) DO UPDATE SET converted = {$table}.converted OR EXCLUDED.converted, updated_at = EXCLUDED.updated_at",
+            [$nowIso, $nowIso, ...$bindings],
+        );
     }
 
     /** @return array<string, int|string|null> */

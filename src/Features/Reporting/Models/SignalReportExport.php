@@ -24,7 +24,10 @@ use Illuminate\Database\Eloquent\Model;
  * @property CarbonImmutable $expires_at
  * @property int|null $row_count
  * @property int|null $content_bytes
- * @property string|null $output
+ * @property string|null $claim_token
+ * @property CarbonImmutable|null $lease_until
+ * @property string|null $storage_path
+ * @property CarbonImmutable|null $invalidated_at
  * @property string|null $failure_code
  * @property string|null $notification_channel
  * @property string|null $notification_destination
@@ -44,21 +47,23 @@ final class SignalReportExport extends Model
 
     protected $fillable = [
         'requester_type', 'requester_id', 'tracked_property_id', 'query_specification', 'format',
-        'status', 'attempts', 'available_at', 'expires_at', 'row_count', 'content_bytes', 'output', 'failure_code',
+        'status', 'attempts', 'available_at', 'expires_at', 'row_count', 'content_bytes', 'claim_token', 'lease_until',
+        'storage_path', 'invalidated_at', 'failure_code',
         'notification_channel', 'notification_destination', 'notification_status', 'notification_attempts',
         'notification_available_at', 'notification_lease_until',
     ];
 
-    protected $hidden = ['output', 'query_specification'];
+    protected $hidden = ['query_specification', 'claim_token', 'storage_path'];
 
     protected $casts = [
         'query_specification' => 'array',
-        'output' => 'encrypted',
         'attempts' => 'integer',
         'row_count' => 'integer',
         'content_bytes' => 'integer',
         'available_at' => 'immutable_datetime',
         'expires_at' => 'immutable_datetime',
+        'lease_until' => 'immutable_datetime',
+        'invalidated_at' => 'immutable_datetime',
         'notification_attempts' => 'integer',
         'notification_available_at' => 'immutable_datetime',
         'notification_lease_until' => 'immutable_datetime',

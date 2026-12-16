@@ -4,13 +4,15 @@ declare(strict_types=1);
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
 {
     public function up(): void
     {
-        Schema::create(config('signals.database.tables.sessions', 'signal_sessions'), function (Blueprint $table): void {
+        $tableName = (string) config('signals.database.tables.sessions', 'signal_sessions');
+        Schema::create($tableName, function (Blueprint $table): void {
             $table->uuid('id')->primary();
             $table->foreignUuid('tracked_property_id');
             $table->uuid('consent_id')->nullable()->index();
@@ -56,10 +58,14 @@ return new class extends Migration
             $table->string('ip_address', 45)->nullable();
             $table->timestampsTz();
 
-            $table->index(['tracked_property_id', 'started_at']);
+            $table->index(['tracked_property_id', 'started_at', 'id']);
             $table->index(['signal_identity_id', 'started_at']);
             $table->index(['utm_source', 'utm_campaign']);
             $table->unique(['tracked_property_id', 'session_identifier']);
         });
+
+        $grammar = DB::connection()->getQueryGrammar();
+        $table = $grammar->wrapTable($tableName);
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_sessions_geo_idx') . ' ON ' . $table . ' (tracked_property_id, geolocation_captured_at, id) WHERE geolocation_captured_at IS NOT NULL');
     }
 };

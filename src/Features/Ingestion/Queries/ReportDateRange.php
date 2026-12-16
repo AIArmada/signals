@@ -30,6 +30,15 @@ final class ReportDateRange
         $fromDate = filled($from) ? CarbonImmutable::parse($from)->toDateString() : null;
         $untilDate = filled($until) ? CarbonImmutable::parse($until)->toDateString() : null;
         $model = $query->getModel();
+        $column = $model->qualifyColumn($timestamp);
+
+        if ($fromDate !== null) {
+            $query->whereRaw(new IdentifierExpression('%s >= ?', [$column]), [CarbonImmutable::parse($fromDate)->subHours(14)->toIso8601String()]);
+        }
+
+        if ($untilDate !== null) {
+            $query->whereRaw(new IdentifierExpression('%s < ?', [$column]), [CarbonImmutable::parse($untilDate)->addDay()->addHours(14)->toIso8601String()]);
+        }
 
         return $query->whereHas('trackedProperty', function (Builder $property) use ($model, $timestamp, $fromDate, $untilDate): void {
             $propertyModel = $property->getModel();
@@ -61,14 +70,48 @@ final class ReportDateRange
         $query->where('tracked_property_id', $property->id)
             ->where('owner_type', $property->owner_type)->where('owner_id', $property->owner_id);
 
+        $column = $query->getModel()->qualifyColumn($timestamp);
+        $timezone = $property->timezone !== '' ? $property->timezone : 'UTC';
+
         if (filled($from)) {
-            $query->whereRaw(new IdentifierExpression('%s >= timezone(?, ?::date::timestamp)', [$query->getModel()->qualifyColumn($timestamp)]), [$property->timezone, CarbonImmutable::parse($from)->toDateString()]);
+            $start = CarbonImmutable::parse(CarbonImmutable::parse($from)->toDateString(), $timezone)->startOfDay()->utc();
+            $query->whereRaw(new IdentifierExpression('%s >= ?', [$column]), [$start->toIso8601String()]);
         }
 
         if (filled($until)) {
-            $query->whereRaw(new IdentifierExpression('%s < timezone(?, (?::date + 1)::timestamp)', [$query->getModel()->qualifyColumn($timestamp)]), [$property->timezone, CarbonImmutable::parse($until)->toDateString()]);
+            $end = CarbonImmutable::parse(CarbonImmutable::parse($until)->toDateString(), $timezone)->startOfDay()->addDay()->utc();
+            $query->whereRaw(new IdentifierExpression('%s < ?', [$column]), [$end->toIso8601String()]);
         }
 
         return $query;
+    }
+
+    /**
+     * @template TModel of SignalEvent|SignalIdentity|SignalSession
+     *
+     * @param  Builder<TModel>  $query
+     * @param  'occurred_at'|'started_at'|'last_seen_at'  $timestamp
+     * @return Builder<TModel>
+     */
+    public static function forPropertyId(Builder $query, string $timestamp, ?string $from, ?string $until, ?string $trackedPropertyId): Builder
+    {
+        if (! filled($trackedPropertyId)) {
+            return self::apply($query, $timestamp, $from, $until);
+        }
+
+        $query->where('tracked_property_id', $trackedPropertyId);
+
+        if (! filled($from) && ! filled($until)) {
+            return $query;
+        }
+
+        $property = TrackedProperty::query()->withoutOwnerScope()->whereKey($trackedPropertyId)
+            ->first(['id', 'owner_type', 'owner_id', 'timezone']);
+
+        if (! $property instanceof TrackedProperty) {
+            return self::apply($query, $timestamp, $from, $until);
+        }
+
+        return self::forProperty($query, $timestamp, $from, $until, $property);
     }
 }

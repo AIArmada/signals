@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Reporting\Api;
 
+use Closure;
 use Illuminate\Database\Eloquent\Model;
 
 interface ReportExportRead
@@ -14,6 +15,6 @@ interface ReportExportRead
     /** @return list<array<string, mixed>> */
     public function recent(Model $requester): array;
 
-    /** @return array{format: string, content: string} */
+    /** @return array{format: string, stream: Closure} */
     public function download(string $id, Model $requester): array;
 }

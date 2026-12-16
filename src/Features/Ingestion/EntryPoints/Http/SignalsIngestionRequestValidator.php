@@ -51,22 +51,29 @@ final class SignalsIngestionRequestValidator
 
         $this->assertRateLimit(
             key: 'signals:browser:ip:' . hash('sha256', $request->ip() ?? 'unknown'),
-            attempts: max(1, (int) config('signals.ingestion.browser.rate_limit_per_minute', 120)),
+            attempts: max(1, (int) config('signals.ingestion.browser.rate_limit_per_minute', 1200)),
         );
         $this->assertRateLimit(
             key: 'signals:browser:property:' . hash('sha256', $writeKey),
-            attempts: max(1, (int) config('signals.ingestion.browser.property_rate_limit_per_minute', 120)),
+            attempts: max(1, (int) config('signals.ingestion.browser.property_rate_limit_per_minute', 30000)),
         );
     }
 
-    public function assertTrustedPayloadWithinLimits(Request $request): void
+    public function assertTrustedPayloadWithinLimits(Request $request, ?string $writeKey = null): void
     {
         $this->assertWriteKeyNotInQueryString($request);
         $this->assertPayloadWithinLimits($request, 'trusted');
         $this->assertRateLimit(
             key: 'signals:trusted:ip:' . hash('sha256', $request->ip() ?? 'unknown'),
-            attempts: max(1, (int) config('signals.ingestion.trusted.rate_limit_per_minute', 60)),
+            attempts: max(1, (int) config('signals.ingestion.trusted.rate_limit_per_minute', 60000)),
         );
+
+        if ($writeKey !== null && $writeKey !== '') {
+            $this->assertRateLimit(
+                key: 'signals:trusted:property:' . hash('sha256', $writeKey),
+                attempts: max(1, (int) config('signals.ingestion.trusted.property_rate_limit_per_minute', 60000)),
+            );
+        }
     }
 
     public function assertBatchEnvelope(Request $request, string $writeKey, int $eventCount, bool $trusted): void
@@ -84,8 +91,8 @@ final class SignalsIngestionRequestValidator
         }
 
         $boundary = $trusted ? 'trusted' : 'browser';
-        $this->assertRateLimit('signals:' . $boundary . ':ip:' . hash('sha256', $request->ip() ?? 'unknown'), max(1, (int) config("signals.ingestion.{$boundary}.rate_limit_per_minute", $trusted ? 60 : 120)), $eventCount);
-        $this->assertRateLimit('signals:' . $boundary . ':property:' . hash('sha256', $writeKey), max(1, (int) config("signals.ingestion.{$boundary}.property_rate_limit_per_minute", 120)), $eventCount);
+        $this->assertRateLimit('signals:' . $boundary . ':ip:' . hash('sha256', $request->ip() ?? 'unknown'), max(1, (int) config("signals.ingestion.{$boundary}.rate_limit_per_minute", $trusted ? 60000 : 1200)), $eventCount);
+        $this->assertRateLimit('signals:' . $boundary . ':property:' . hash('sha256', $writeKey), max(1, (int) config("signals.ingestion.{$boundary}.property_rate_limit_per_minute", $trusted ? 60000 : 30000)), $eventCount);
     }
 
     /** @param array<string, mixed> $event */

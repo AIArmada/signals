@@ -14,6 +14,7 @@ use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
 use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
 use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
+use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
 use AIArmada\Signals\Features\Ingestion\Support\SignalPropertyFilter;
 use AIArmada\Signals\Support\DuplicateKeyViolation;
 use AIArmada\Signals\Support\RecordingTransaction;
@@ -47,9 +48,9 @@ final readonly class IdentifySignalIdentity
         return $this->observe($trackedProperty, $payload, $observedAt, $proof, $context, false);
     }
 
-    public function associateAccount(TrackedProperty $property, string $accountReference, string $anonymousId, ConsentProof $proof): SignalIdentity
+    public function associateAccount(TrackedProperty $property, string $accountReference, string $anonymousId, ConsentProof $proof, ?LockedSignalContext $context = null): SignalIdentity
     {
-        return $this->observe($property, ['external_id' => $accountReference, 'anonymous_id' => $anonymousId], null, $proof, null, true);
+        return $this->observe($property, ['external_id' => $accountReference, 'anonymous_id' => $anonymousId], null, $proof, $context, true);
     }
 
     /** @param array<string, mixed> $payload */
@@ -83,10 +84,11 @@ final readonly class IdentifySignalIdentity
                 $authorizedAssociation,
             ): SignalIdentity {
                 $grant = $this->requireGrant($trackedProperty, $payload, $proof, $context);
+                $this->lockExternalIdentifier($trackedProperty, $payload);
                 $this->lockAnonymousIdentifier($trackedProperty, $payload, $grant, $context);
                 $identity = $this->resolveIdentity($trackedProperty, $payload, $grant, $authorizedAssociation);
 
-                $this->applyObservation($identity, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant);
+                $this->applyObservation($identity, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant, $context);
 
                 return $identity;
                 // Bounded top-level retries: a repeatable read transaction
@@ -119,6 +121,7 @@ final readonly class IdentifySignalIdentity
             $authorizedAssociation,
         ): SignalIdentity {
             $grant = $this->requireGrant($trackedProperty, $payload, $proof, $context);
+            $this->lockExternalIdentifier($trackedProperty, $payload);
             $this->lockAnonymousIdentifier($trackedProperty, $payload, $grant, $context);
             $winner = $this->resolveIdentity($trackedProperty, $payload, $grant, $authorizedAssociation);
 
@@ -126,7 +129,7 @@ final readonly class IdentifySignalIdentity
                 throw $duplicate;
             }
 
-            $this->applyObservation($winner, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant);
+            $this->applyObservation($winner, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant, $context);
 
             return $winner;
         }));
@@ -145,6 +148,7 @@ final readonly class IdentifySignalIdentity
         ?string $authUserType,
         ?string $authUserId,
         SignalConsent $grant,
+        ?LockedSignalContext $context = null,
     ): void {
         $linked = $grant->allows('identity_linkage', CarbonImmutable::now());
 
@@ -197,7 +201,16 @@ final readonly class IdentifySignalIdentity
         }
 
         $this->syncOwnerFromProperty($identity, $trackedProperty);
-        if ((! $identity->exists || $identity->isDirty()) && ! $identity->save()) {
+
+        if ($identity->exists && ! $identity->isDirty()) {
+            return;
+        }
+
+        $save = static fn (): bool => $identity->save();
+
+        $saved = $context === null ? $save() : SignalOwnershipGuard::withVerifiedContext($context, $save);
+
+        if (! $saved) {
             throw new RuntimeException('Signal identity persistence was cancelled.');
         }
     }
@@ -210,7 +223,6 @@ final readonly class IdentifySignalIdentity
         $query = CrossTenantQuery::identitiesForProperty($trackedProperty)->where('consent_id', $grant->id);
 
         if (($payload['external_id'] ?? null) !== null) {
-            CrossTenantQuery::lockExternalIdentities($trackedProperty, [$payload['external_id']]);
             if (! $authorizedAssociation) {
                 CrossTenantQuery::assertExternalIdentityAvailable($trackedProperty, $grant->id, $payload['external_id']);
             }
@@ -233,6 +245,16 @@ final readonly class IdentifySignalIdentity
         }
 
         return new SignalIdentity;
+    }
+
+    /** @param  array<string, mixed>  $payload */
+    private function lockExternalIdentifier(TrackedProperty $property, array $payload): void
+    {
+        $externalId = $payload['external_id'] ?? null;
+
+        if (is_string($externalId)) {
+            CrossTenantQuery::lockExternalIdentities($property, [$externalId]);
+        }
     }
 
     /** @param  array<string, mixed>  $payload */

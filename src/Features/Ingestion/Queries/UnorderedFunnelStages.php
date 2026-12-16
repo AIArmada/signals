@@ -55,16 +55,23 @@ final class UnorderedFunnelStages
                 . ' FROM generate_series(1::bigint, ' . $mask . '::bigint) AS masks(subset)'
                 . ' WHERE (subset & ' . $mask . '::bigint) = subset)';
 
+            $eligible = $stage . '_eligible_actors';
+            $priorStage = 'stage_' . ($index - 1);
+            $priorJoin = $skip ? '' : ' AND EXISTS (SELECT 1 FROM ' . $priorStage . ' AS prior_stage WHERE prior_stage.tracked_property_id = unordered_events.tracked_property_id AND prior_stage.actor_kind = unordered_events.actor_kind AND prior_stage.actor_id = unordered_events.actor_id)';
+
+            $ctes[] = $eligible . ' AS (SELECT ' . $actors . ' FROM unordered_events WHERE (event_mask & ' . $mask . '::bigint) <> 0' . $priorJoin
+                . ' GROUP BY ' . $actors . ' HAVING (bit_or(event_mask) & ' . $mask . '::bigint) = ' . $mask . '::bigint AND COUNT(*) >= bit_count(' . $mask . '::bit(64)))';
+
             $ctes[] = $thresholds . ' AS (SELECT ' . $actors . ', subset, occurred_at, MAX(needed_at) AS needed_at FROM ('
-                . ' SELECT ' . $actors . ', subset, occurred_at, LAG(occurred_at, needed - 1)'
-                . ' OVER (PARTITION BY ' . $actors . ', subset ORDER BY occurred_at, id) AS needed_at'
-                . ' FROM unordered_events CROSS JOIN ' . $subsets . ' WHERE (event_mask & subset) <> 0'
+                . ' SELECT e.tracked_property_id, e.actor_kind, e.actor_id, subset, e.occurred_at, LAG(e.occurred_at, needed - 1)'
+                . ' OVER (PARTITION BY e.tracked_property_id, e.actor_kind, e.actor_id, subset ORDER BY e.occurred_at, e.id) AS needed_at'
+                . ' FROM unordered_events AS e JOIN ' . $eligible . ' USING (' . $actors . ') CROSS JOIN ' . $subsets . ' WHERE (e.event_mask & subset) <> 0'
                 . ' ) AS observations GROUP BY ' . $actors . ', subset, occurred_at)';
 
             $ctes[] = $timeline . ' AS (SELECT days.*, s.subset, MAX(t.needed_at)'
                 . ' OVER (PARTITION BY days.tracked_property_id, days.actor_kind, days.actor_id, s.subset ORDER BY days.occurred_at'
                 . ' ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS needed_at'
-                . ' FROM (SELECT DISTINCT ' . $actors . ', occurred_at FROM unordered_events WHERE (event_mask & ' . $mask . '::bigint) <> 0) AS days'
+                . ' FROM (SELECT DISTINCT e.tracked_property_id, e.actor_kind, e.actor_id, e.occurred_at FROM unordered_events AS e JOIN ' . $eligible . ' USING (' . $actors . ') WHERE (e.event_mask & ' . $mask . '::bigint) <> 0) AS days'
                 . ' CROSS JOIN ' . $subsets . ' AS s LEFT JOIN ' . $thresholds . ' AS t'
                 . ' ON t.tracked_property_id = days.tracked_property_id AND t.actor_kind = days.actor_kind'
                 . ' AND t.actor_id = days.actor_id AND t.subset = s.subset AND t.occurred_at = days.occurred_at)';

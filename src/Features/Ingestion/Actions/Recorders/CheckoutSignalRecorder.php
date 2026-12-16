@@ -4,14 +4,19 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Actions\Recorders;
 
-use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use Illuminate\Database\Eloquent\Model;
 
 final class CheckoutSignalRecorder
 {
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
     public function __construct(private readonly SignalRecorderSupport $support) {}
 
-    public function recordStarted(Model $session): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordStarted(Model $session): ?array
     {
         return $this->record(
             session: $session,
@@ -26,7 +31,10 @@ final class CheckoutSignalRecorder
         );
     }
 
-    public function recordCompleted(Model $session): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCompleted(Model $session): ?array
     {
         return $this->record(
             session: $session,
@@ -42,8 +50,9 @@ final class CheckoutSignalRecorder
 
     /**
      * @param  array<string, mixed>  $properties
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
      */
-    private function record(Model $session, string $eventName, string $eventKey, string $transition, string $occurredAttribute, array $properties): ?SignalEvent
+    private function record(Model $session, string $eventName, string $eventKey, string $transition, string $occurredAttribute, array $properties): ?array
     {
         if (! $this->support->isEventRecordingEnabled($eventKey)) {
             return null;

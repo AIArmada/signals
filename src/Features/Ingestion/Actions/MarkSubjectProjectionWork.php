@@ -53,8 +53,15 @@ final readonly class MarkSubjectProjectionWork
                 'bouncedDelta' => 0,
                 'workKind' => 'rebuild',
             ];
+
+            if (count($items) >= 1000) {
+                $this->work->appendBatch($items);
+                $items = [];
+            }
         }
 
-        $this->work->appendBatch($items);
+        if ($items !== []) {
+            $this->work->appendBatch($items);
+        }
     }
 }

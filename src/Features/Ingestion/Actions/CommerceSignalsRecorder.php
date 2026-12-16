@@ -17,10 +17,11 @@ use AIArmada\Signals\Features\Ingestion\Actions\Recorders\LinkSignalRecorder;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\OrderSignalRecorder;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\SignalRecorderSupport;
 use AIArmada\Signals\Features\Ingestion\Actions\Recorders\VoucherSignalRecorder;
-use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentTokenResolver;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Str;
 
 /**
  * Public dispatcher for commerce integrations.
@@ -51,10 +52,11 @@ final class CommerceSignalsRecorder
     /** @param Closure(): AffiliateNetworkSignalRecorder $affiliateNetwork */
     public function __construct(
         ResolveTrackedProperty $trackedPropertyResolver,
-        IngestSignalEvent $ingestSignalEvent,
+        AcceptSignalInbox $acceptSignalInbox,
+        ConsentTokenResolver $consentTokens,
         private readonly Closure $affiliateNetwork,
     ) {
-        $this->support = new SignalRecorderSupport($trackedPropertyResolver, $ingestSignalEvent);
+        $this->support = new SignalRecorderSupport($trackedPropertyResolver, $acceptSignalInbox, $consentTokens);
         $this->checkout = new CheckoutSignalRecorder($this->support);
         $this->orders = new OrderSignalRecorder($this->support);
         $this->cart = new CartSignalRecorder($this->support);
@@ -65,42 +67,66 @@ final class CommerceSignalsRecorder
         $this->lifecycle = new DomainLifecycleSignalRecorder($this->support);
     }
 
-    public function recordCheckoutCompleted(Model $session): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCheckoutCompleted(Model $session): ?array
     {
         return $this->checkout->recordCompleted($session);
     }
 
-    public function recordCheckoutStarted(Model $session): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCheckoutStarted(Model $session): ?array
     {
         return $this->checkout->recordStarted($session);
     }
 
-    public function recordOrderPaid(Model $order, string $transactionId, string $gateway, int $amount, string $occurredAt): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordOrderPaid(Model $order, string $transactionId, string $gateway, int $amount, string $occurredAt): ?array
     {
         return $this->orders->recordPaid($order, $transactionId, $gateway, $amount, $occurredAt);
     }
 
-    public function recordOrderRefunded(Model $order, string $refundId, int $amount, string $occurredAt, ?string $reason = null): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordOrderRefunded(Model $order, string $refundId, int $amount, string $occurredAt, ?string $reason = null): ?array
     {
         return $this->orders->recordRefunded($order, $refundId, $amount, $occurredAt, $reason);
     }
 
-    public function recordCartItemAdded(object $cart, object $item, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCartItemAdded(object $cart, object $item, object $event): ?array
     {
         return $this->cart->recordItemAdded($cart, $item, $event);
     }
 
-    public function recordCartItemRemoved(object $cart, object $item, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCartItemRemoved(object $cart, object $item, object $event): ?array
     {
         return $this->cart->recordItemRemoved($cart, $item, $event);
     }
 
-    public function recordCartCleared(object $cart, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCartCleared(object $cart, object $event): ?array
     {
         return $this->cart->recordCleared($cart, $event);
     }
 
-    public function recordCartSnapshotSynced(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCartSnapshotSynced(object $event): ?array
     {
         return $this->filamentCart->record(
             $event,
@@ -108,7 +134,10 @@ final class CommerceSignalsRecorder
         );
     }
 
-    public function recordCartCheckoutStarted(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCartCheckoutStarted(object $event): ?array
     {
         return $this->filamentCart->record(
             $event,
@@ -116,7 +145,10 @@ final class CommerceSignalsRecorder
         );
     }
 
-    public function recordCartAbandoned(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCartAbandoned(object $event): ?array
     {
         return $this->filamentCart->record(
             $event,
@@ -124,7 +156,10 @@ final class CommerceSignalsRecorder
         );
     }
 
-    public function recordHighValueCartDetected(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordHighValueCartDetected(object $event): ?array
     {
         return $this->filamentCart->record(
             $event,
@@ -132,80 +167,123 @@ final class CommerceSignalsRecorder
         );
     }
 
-    public function recordVoucherApplied(object $cart, object $voucher, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordVoucherApplied(object $cart, object $voucher, object $event): ?array
     {
         return $this->vouchers->recordApplied($cart, $voucher, $event);
     }
 
-    public function recordVoucherRemoved(object $cart, object $voucher, object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordVoucherRemoved(object $cart, object $voucher, object $event): ?array
     {
         return $this->vouchers->recordRemoved($cart, $voucher, $event);
     }
 
-    public function recordAffiliateAttributed(object $attribution): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordAffiliateAttributed(object $attribution): ?array
     {
         return $this->affiliates->recordAttributed($attribution);
     }
 
-    public function recordAffiliateConversionRecorded(object $conversion): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordAffiliateConversionRecorded(object $conversion): ?array
     {
         return $this->affiliates->recordConversion($conversion);
     }
 
-    public function recordAffiliateCreated(AffiliateLifecycleReference $affiliate): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordAffiliateCreated(AffiliateLifecycleReference $affiliate): ?array
     {
         return $this->affiliates->recordCreated($affiliate);
     }
 
-    public function recordAffiliateProgramJoined(ProgramJoinReference $reference): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordAffiliateProgramJoined(ProgramJoinReference $reference): ?array
     {
         return $this->affiliates->recordProgramJoined($reference);
     }
 
-    public function recordAffiliateFraudSignalDetected(FraudSignalReference $signal): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordAffiliateFraudSignalDetected(FraudSignalReference $signal): ?array
     {
         return $this->affiliates->recordFraudSignalDetected($signal);
     }
 
-    public function recordOfferCreated(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordOfferCreated(object $event): ?array
     {
         return ($this->affiliateNetwork)()->recordOfferCreated($event);
     }
 
-    public function recordOfferUpdated(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordOfferUpdated(object $event): ?array
     {
         return ($this->affiliateNetwork)()->recordOfferUpdated($event);
     }
 
-    public function recordApplicationSubmitted(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordApplicationSubmitted(object $event): ?array
     {
         return ($this->affiliateNetwork)()->recordApplicationSubmitted($event);
     }
 
-    public function recordApplicationApproved(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordApplicationApproved(object $event): ?array
     {
         return ($this->affiliateNetwork)()->recordApplicationApproved($event);
     }
 
-    public function recordNetworkConversionRecorded(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordNetworkConversionRecorded(object $event): ?array
     {
         return ($this->affiliateNetwork)()->recordNetworkConversion($event);
     }
 
-    public function recordLinkClicked(Model $link, Model $click): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordLinkClicked(Model $link, Model $click): ?array
     {
         return $this->links->recordClicked($link, $click);
     }
 
-    public function recordDomainLifecycle(object $event): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordDomainLifecycle(object $event): ?array
     {
         return $this->lifecycle->record($event);
     }
 
     /**
      * @param  array<string, mixed>  $data
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
      */
-    public function recordSignal(string $eventName, array $data = []): ?SignalEvent
+    public function recordSignal(string $eventName, array $data = []): ?array
     {
         $trackedProperty = $this->support->resolveTrackedPropertyForOwnerReference(
             $data['owner_type'] ?? null,
@@ -224,7 +302,9 @@ final class CommerceSignalsRecorder
             'revenue_minor' => $data['revenue_minor'] ?? 0,
             'refunded_minor' => $data['refunded_minor'] ?? 0,
             'source_event_id' => $data['source_event_id'] ?? null,
-            'idempotency_key' => $data['idempotency_key'] ?? null,
+            'idempotency_key' => is_string($data['idempotency_key'] ?? null) && $data['idempotency_key'] !== ''
+                ? $data['idempotency_key']
+                : 'signal:' . (string) Str::uuid7(),
             'currency' => (string) ($data['currency'] ?? $trackedProperty->currency),
             'external_id' => $data['external_id'] ?? null,
             'anonymous_id' => $data['anonymous_id'] ?? null,

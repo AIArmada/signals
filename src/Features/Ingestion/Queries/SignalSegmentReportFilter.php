@@ -12,6 +12,7 @@ use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
 use AIArmada\Signals\Features\Reporting\Api\SegmentDefinition;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Query\Builder as QueryBuilder;
 
 final class SignalSegmentReportFilter
 {
@@ -24,7 +25,7 @@ final class SignalSegmentReportFilter
      * @param  Builder<SignalEvent>  $query
      * @return Builder<SignalEvent>
      */
-    public function applyToEventQuery(Builder $query, ?string $signalSegmentId): Builder
+    public function applyToEventQuery(Builder $query, ?string $signalSegmentId, ?string $trackedPropertyId = null, ?string $cohortCteName = null): Builder
     {
         $query->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS);
         $segment = $this->configuration->segment($signalSegmentId);
@@ -38,7 +39,7 @@ final class SignalSegmentReportFilter
         }
 
         if ($segment->membershipType === 'cohort') {
-            return $this->applyCohort($query, $segment);
+            return $this->applyCohort($query, $segment, $trackedPropertyId, $cohortCteName);
         }
 
         return $this->conditionQueryService->apply($query, $segment->conditions, $segment->matchType);
@@ -48,7 +49,7 @@ final class SignalSegmentReportFilter
      * @param  Builder<SignalSession>  $query
      * @return Builder<SignalSession>
      */
-    public function applyToSessionQuery(Builder $query, ?string $signalSegmentId): Builder
+    public function applyToSessionQuery(Builder $query, ?string $signalSegmentId, ?string $trackedPropertyId = null, ?string $cohortCteName = null): Builder
     {
         $segment = $this->configuration->segment($signalSegmentId);
 
@@ -61,7 +62,7 @@ final class SignalSegmentReportFilter
         }
 
         if ($segment->membershipType === 'cohort') {
-            return $this->applyCohort($query, $segment);
+            return $this->applyCohort($query, $segment, $trackedPropertyId, $cohortCteName);
         }
 
         return $query->whereHas('events', function (Builder $eventQuery) use ($segment): void {
@@ -73,7 +74,7 @@ final class SignalSegmentReportFilter
      * @param  Builder<SignalIdentity>  $query
      * @return Builder<SignalIdentity>
      */
-    public function applyToIdentityQuery(Builder $query, ?string $signalSegmentId): Builder
+    public function applyToIdentityQuery(Builder $query, ?string $signalSegmentId, ?string $trackedPropertyId = null, ?string $cohortCteName = null): Builder
     {
         $segment = $this->configuration->segment($signalSegmentId);
 
@@ -86,7 +87,7 @@ final class SignalSegmentReportFilter
         }
 
         if ($segment->membershipType === 'cohort') {
-            return $this->applyCohort($query, $segment);
+            return $this->applyCohort($query, $segment, $trackedPropertyId, $cohortCteName);
         }
 
         return $query->whereHas('events', function (Builder $eventQuery) use ($segment): void {
@@ -95,45 +96,82 @@ final class SignalSegmentReportFilter
     }
 
     /**
+     * @return array{name:string,sql:string,bindings:list<mixed>}|null
+     */
+    public function cohortCte(?string $signalSegmentId, ?string $trackedPropertyId = null): ?array
+    {
+        $segment = $this->configuration->segment($signalSegmentId);
+
+        if ($segment === null || $segment->membershipType !== 'cohort') {
+            return null;
+        }
+
+        $matching = $this->matchingQuery($segment, $trackedPropertyId);
+
+        return [
+            'name' => 'signals_cohort',
+            'sql' => 'signals_cohort AS MATERIALIZED (' . $matching->toSql() . ')',
+            'bindings' => $matching->getBindings(),
+        ];
+    }
+
+    private function matchingQuery(SegmentDefinition $segment, ?string $trackedPropertyId = null): QueryBuilder
+    {
+        $now = CarbonImmutable::now()->utc();
+        $query = SignalEvent::query()->forOwner()
+            ->where('occurred_at', '>=', $now->subDays($segment->lookbackDays)->toIso8601String())
+            ->where('occurred_at', '<', $now->toIso8601String())
+            ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS);
+
+        if (filled($trackedPropertyId)) {
+            $query->where('tracked_property_id', $trackedPropertyId);
+        }
+
+        if ($segment->minimumEvents > 1) {
+            $query->where(function (Builder $linked): void {
+                $linked->whereNotNull('signal_identity_id')->orWhereNotNull('signal_session_id');
+            });
+        }
+
+        return $this->conditionQueryService->apply($query, $segment->conditions, $segment->matchType)
+            ->select(['tracked_property_id', 'owner_type', 'owner_id', 'consent_id'])
+            ->selectRaw(ReportActor::EVENT_KIND . ' AS actor_kind')
+            ->selectRaw(ReportActor::EVENT_ID . ' AS actor_id')
+            ->groupBy('tracked_property_id', 'owner_type', 'owner_id', 'consent_id', 'actor_kind', 'actor_id')
+            ->havingRaw('COUNT(*) >= ?', [$segment->minimumEvents])->toBase();
+    }
+
+    /**
      * @template TModel of SignalEvent|SignalSession|SignalIdentity
      *
      * @param  Builder<TModel>  $query
      * @return Builder<TModel>
      */
-    private function applyCohort(Builder $query, SegmentDefinition $segment): Builder
+    private function applyCohort(Builder $query, SegmentDefinition $segment, ?string $trackedPropertyId = null, ?string $cohortCteName = null): Builder
     {
         $outer = $query->getModel();
-        $now = CarbonImmutable::now()->utc();
-        $matching = $this->conditionQueryService->apply(
-            SignalEvent::query()->forOwner()
-                ->where('occurred_at', '>=', $now->subDays($segment->lookbackDays)->toIso8601String())
-                ->where('occurred_at', '<', $now->toIso8601String())
-                ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS),
-            $segment->conditions,
-            $segment->matchType,
-        )->select(['tracked_property_id', 'owner_type', 'owner_id', 'consent_id'])
-            ->selectRaw(ReportActor::EVENT_KIND . ' AS actor_kind')
-            ->selectRaw(ReportActor::EVENT_ID . ' AS actor_id')
-            ->groupBy('tracked_property_id', 'owner_type', 'owner_id', 'consent_id', 'actor_kind', 'actor_id')
-            ->havingRaw('COUNT(*) >= ?', [$segment->minimumEvents])->toBase();
+        $matching = $this->matchingQuery($segment, $trackedPropertyId);
+        $membership = $cohortCteName !== null
+            ? $matching->newQuery()->from($cohortCteName)->selectRaw('1')
+            : $matching->newQuery()->fromSub($matching, 'cohort_member')->selectRaw('1');
 
-        $membership = $matching->newQuery()->fromSub($matching, 'cohort_member')
-            ->selectRaw('1')
-            ->whereColumn('cohort_member.tracked_property_id', $outer->qualifyColumn('tracked_property_id'))
-            ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', ['cohort_member.owner_type', $outer->qualifyColumn('owner_type')]))
-            ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', ['cohort_member.owner_id', $outer->qualifyColumn('owner_id')]))
-            ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', ['cohort_member.consent_id', $outer->qualifyColumn('consent_id')]));
+        $alias = $cohortCteName ?? 'cohort_member';
+        $membership
+            ->whereColumn($alias . '.tracked_property_id', $outer->qualifyColumn('tracked_property_id'))
+            ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$alias . '.owner_type', $outer->qualifyColumn('owner_type')]))
+            ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$alias . '.owner_id', $outer->qualifyColumn('owner_id')]))
+            ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$alias . '.consent_id', $outer->qualifyColumn('consent_id')]));
 
         if ($outer instanceof SignalIdentity) {
-            $membership->where('cohort_member.actor_kind', 'identity')->whereColumn('cohort_member.actor_id', $outer->qualifyColumn('id'));
+            $membership->where($alias . '.actor_kind', 'identity')->whereColumn($alias . '.actor_id', $outer->qualifyColumn('id'));
         } elseif ($outer instanceof SignalSession) {
             $membership
-                ->whereRaw(new IdentifierExpression("cohort_member.actor_kind = CASE WHEN %s IS NOT NULL THEN 'identity' ELSE 'session' END", [$outer->qualifyColumn('signal_identity_id')]))
-                ->whereRaw(new IdentifierExpression('cohort_member.actor_id = COALESCE(%s, %s)', [$outer->qualifyColumn('signal_identity_id'), $outer->qualifyColumn('id')]));
+                ->whereRaw(new IdentifierExpression("%s.actor_kind = CASE WHEN %s IS NOT NULL THEN 'identity' ELSE 'session' END", [$alias, $outer->qualifyColumn('signal_identity_id')]))
+                ->whereRaw(new IdentifierExpression('%s.actor_id = COALESCE(%s, %s)', [$alias, $outer->qualifyColumn('signal_identity_id'), $outer->qualifyColumn('id')]));
         } else {
             $membership
-                ->whereRaw(new IdentifierExpression("cohort_member.actor_kind = CASE WHEN %s IS NOT NULL THEN 'identity' WHEN %s IS NOT NULL THEN 'session' ELSE 'event' END", [$outer->qualifyColumn('signal_identity_id'), $outer->qualifyColumn('signal_session_id')]))
-                ->whereRaw(new IdentifierExpression('cohort_member.actor_id = COALESCE(%s, %s, %s)', [$outer->qualifyColumn('signal_identity_id'), $outer->qualifyColumn('signal_session_id'), $outer->qualifyColumn('id')]));
+                ->whereRaw(new IdentifierExpression("%s.actor_kind = CASE WHEN %s IS NOT NULL THEN 'identity' WHEN %s IS NOT NULL THEN 'session' ELSE 'event' END", [$alias, $outer->qualifyColumn('signal_identity_id'), $outer->qualifyColumn('signal_session_id')]))
+                ->whereRaw(new IdentifierExpression('%s.actor_id = COALESCE(%s, %s, %s)', [$alias, $outer->qualifyColumn('signal_identity_id'), $outer->qualifyColumn('signal_session_id'), $outer->qualifyColumn('id')]));
         }
 
         return $query->whereExists($membership);

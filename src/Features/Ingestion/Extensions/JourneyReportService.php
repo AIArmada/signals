@@ -38,18 +38,20 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
         $context = $this->resolveReportContext($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId);
         $query = $this->baseQuery($context['tracked_property_id'], $context['from'], $context['until'], $context['signal_segment_id']);
 
+        $row = $query->toBase()
+            ->selectRaw('COUNT(*) as sessions')
+            ->selectRaw('COUNT(DISTINCT entry_path) as unique_entry_paths')
+            ->selectRaw('COUNT(DISTINCT exit_path) as unique_exit_paths')
+            ->selectRaw('COUNT(bounced_at) as bounced_sessions')
+            ->selectRaw('AVG(duration_milliseconds) as avg_duration_milliseconds')
+            ->first();
+
         return [
-            'sessions' => (int) (clone $query)->count(),
-            'unique_entry_paths' => (int) (clone $query)
-                ->whereNotNull('entry_path')
-                ->distinct('entry_path')
-                ->count('entry_path'),
-            'unique_exit_paths' => (int) (clone $query)
-                ->whereNotNull('exit_path')
-                ->distinct('exit_path')
-                ->count('exit_path'),
-            'bounced_sessions' => (int) (clone $query)->whereNotNull('bounced_at')->count(),
-            'avg_duration_seconds' => round((float) (((clone $query)->avg('duration_milliseconds') ?? 0) / 1000), 2),
+            'sessions' => (int) ($row->sessions ?? 0),
+            'unique_entry_paths' => (int) ($row->unique_entry_paths ?? 0),
+            'unique_exit_paths' => (int) ($row->unique_exit_paths ?? 0),
+            'bounced_sessions' => (int) ($row->bounced_sessions ?? 0),
+            'avg_duration_seconds' => round((float) (($row->avg_duration_milliseconds ?? 0) / 1000), 2),
         ];
     }
 
@@ -90,15 +92,10 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
      */
     private function baseQuery(?string $trackedPropertyId, ?string $from, ?string $until, ?string $signalSegmentId): Builder
     {
-        return $this->segmentReportFilter->applyToSessionQuery(SignalSession::query(), $signalSegmentId)
-            ->when(
-                filled($trackedPropertyId),
-                fn (Builder $query): Builder => $query->where('tracked_property_id', $trackedPropertyId)
-            )
-            ->when(
-                filled($from) || filled($until),
-                fn (Builder $query): Builder => ReportDateRange::apply($query, 'started_at', $from, $until)
-            );
+        $query = $this->segmentReportFilter->applyToSessionQuery(SignalSession::query(), $signalSegmentId, $trackedPropertyId);
+        ReportDateRange::forPropertyId($query, 'started_at', $from, $until, $trackedPropertyId);
+
+        return $query;
     }
 
     /**

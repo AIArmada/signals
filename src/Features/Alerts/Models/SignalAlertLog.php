@@ -7,7 +7,7 @@ namespace AIArmada\Signals\Features\Alerts\Models;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\CommerceSupport\Traits\HasOwner;
 use AIArmada\CommerceSupport\Traits\HasOwnerScopeConfig;
-use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
+use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -104,17 +104,23 @@ final class SignalAlertLog extends Model
                 'Owner scoping is enabled but no owner was resolved while saving a signal alert log.',
             );
 
-            $ruleExists = SignalAlertRule::query()
-                ->forOwner($owner, includeGlobal: false)
-                ->whereKey($log->signal_alert_rule_id)
-                ->exists();
+            if ($log->exists === false || $log->isDirty('signal_alert_rule_id')) {
+                $ruleExists = SignalAlertRule::query()
+                    ->forOwner($owner, includeGlobal: false)
+                    ->whereKey($log->signal_alert_rule_id)
+                    ->exists();
 
-            if (! $ruleExists) {
-                throw new RuntimeException('Invalid signal_alert_rule_id: does not belong to the current owner scope.');
+                if (! $ruleExists) {
+                    throw new RuntimeException('Invalid signal_alert_rule_id: does not belong to the current owner scope.');
+                }
             }
 
-            if ($log->tracked_property_id !== '' && $log->tracked_property_id !== null) {
-                $propertyExists = app(TelemetryRead::class)->propertyCurrency((string) $log->tracked_property_id) !== null;
+            if (($log->exists === false || $log->isDirty('tracked_property_id'))
+                && $log->tracked_property_id !== '' && $log->tracked_property_id !== null) {
+                $propertyExists = TrackedProperty::query()
+                    ->forOwner($owner, includeGlobal: false)
+                    ->whereKey((string) $log->tracked_property_id)
+                    ->exists();
 
                 if (! $propertyExists) {
                     throw new RuntimeException('Invalid tracked_property_id: does not belong to the current owner scope.');

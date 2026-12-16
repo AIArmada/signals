@@ -104,6 +104,62 @@ final class LockedSignalContext
         }
     }
 
+    /**
+     * @template TResult
+     *
+     * @param  Closure(self): TResult  $callback
+     * @return TResult
+     */
+    public static function runLocked(TrackedProperty $property, SignalConsent $grant, Closure $callback): mixed
+    {
+        $connection = $property->getConnection();
+        $level = $connection->transactionLevel();
+
+        if ($level === 0) {
+            throw new LogicException('A locked Signals context requires a transaction.');
+        }
+
+        $context = new self($property, $grant, $level, $connection->getPdo());
+
+        try {
+            return $callback($context);
+        } finally {
+            $context->active = false;
+        }
+    }
+
+    /**
+     * @template TResult
+     *
+     * @param  array<string, SignalConsent>  $grants  receipt id => already-locked grant
+     * @param  Closure(array<string, self>): TResult  $callback
+     * @return TResult
+     */
+    public static function runLockedBatch(TrackedProperty $property, array $grants, Closure $callback): mixed
+    {
+        $connection = $property->getConnection();
+        $level = $connection->transactionLevel();
+
+        if ($level === 0) {
+            throw new LogicException('A locked Signals context requires a transaction.');
+        }
+
+        $contexts = [];
+        $pdo = $connection->getPdo();
+
+        foreach ($grants as $key => $grant) {
+            $contexts[$key] = new self($property, $grant, $level, $pdo);
+        }
+
+        try {
+            return $callback($contexts);
+        } finally {
+            foreach ($contexts as $context) {
+                $context->active = false;
+            }
+        }
+    }
+
     private function __clone() {}
 
     public function property(): TrackedProperty

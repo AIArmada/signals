@@ -18,10 +18,13 @@ interface DailyTelemetryRead
      * @param  list<CarbonImmutable>  $hours
      * @return array{days: array<string, DailyTelemetry>, hours: array<string, DailyTelemetry>}
      */
-    public function forWindows(string $propertyId, array $days, array $hours): array;
+    public function forWindows(string $propertyId, array $days, array $hours, bool $propertyAlreadyLocked = false): array;
 
     /** @return array{timezone: string, currency: string, ownerType: string|null, ownerId: string|null, cutoff: CarbonImmutable, prunedBefore: CarbonImmutable|null} */
     public function lockProjectionProperty(string $propertyId, bool $exclusive = false): array;
+
+    /** @return array{timezone: string, currency: string, ownerType: string|null, ownerId: string|null, cutoff: CarbonImmutable, prunedBefore: CarbonImmutable|null}|null */
+    public function tryLockProjectionProperty(string $propertyId): ?array;
 
     /**
      * @param  list<string>  $eventIds

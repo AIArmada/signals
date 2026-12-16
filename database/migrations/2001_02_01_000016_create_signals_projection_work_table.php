@@ -4,13 +4,15 @@ declare(strict_types=1);
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 return new class extends Migration
 {
     public function up(): void
     {
-        Schema::create(config('signals.database.tables.projection_work', 'signal_projection_work'), function (Blueprint $table): void {
+        $tableName = (string) config('signals.database.tables.projection_work', 'signal_projection_work');
+        Schema::create($tableName, function (Blueprint $table): void {
             $table->uuid('id')->primary();
             $table->uuid('tracked_property_id');
             $table->nullableUuidMorphs('owner');
@@ -25,7 +27,12 @@ return new class extends Migration
             $table->boolean('session_hourly_pending')->default(false);
             $table->timestampsTz();
             $table->index(['tracked_property_id', 'id']);
-            $table->index(['owner_type', 'owner_id', 'id'], 'signal_projection_owner_ready_idx');
+            $table->index(['tracked_property_id', 'created_at']);
+            $table->index(['owner_type', 'owner_id', 'created_at']);
         });
+
+        $grammar = DB::connection()->getQueryGrammar();
+        $table = $grammar->wrapTable($tableName);
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_projection_owner_ready_idx') . ' ON ' . $table . ' (owner_type, owner_id, id) INCLUDE (tracked_property_id, work_kind)');
     }
 };

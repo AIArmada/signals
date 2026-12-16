@@ -13,14 +13,19 @@ use AIArmada\Affiliates\Features\Identity\Api\AffiliateLifecycleReader;
 use AIArmada\Affiliates\Features\Identity\Api\AffiliateLifecycleReference;
 use AIArmada\Affiliates\Features\Programs\Api\ProgramJoinReader;
 use AIArmada\Affiliates\Features\Programs\Api\ProgramJoinReference;
-use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use InvalidArgumentException;
 
 final class AffiliateSignalRecorder
 {
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
     public function __construct(private readonly SignalRecorderSupport $support) {}
 
-    public function recordAttributed(object $attribution): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordAttributed(object $attribution): ?array
     {
         $reference = $this->reference($attribution);
         $record = app(AttributionSignalReader::class)->find($reference);
@@ -38,6 +43,10 @@ final class AffiliateSignalRecorder
 
         if ($record->occurredAt === null) {
             throw new InvalidArgumentException('Trusted signal source is missing timestamp attributes [last_seen_at, created_at].');
+        }
+
+        if (! $this->support->hasActiveConsent($trackedProperty)) {
+            return null;
         }
 
         $cartIdentifier = $record->cartIdentifier ?? $record->subjectKey ?? $record->cookieValue;
@@ -77,7 +86,10 @@ final class AffiliateSignalRecorder
         ]);
     }
 
-    public function recordConversion(object $conversion): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordConversion(object $conversion): ?array
     {
         $reference = $this->reference($conversion);
         $record = app(ConversionSignalReader::class)->find($reference);
@@ -95,6 +107,10 @@ final class AffiliateSignalRecorder
 
         if ($record->occurredAt === null) {
             throw new InvalidArgumentException('Trusted signal source is missing timestamp attributes [occurred_at, created_at].');
+        }
+
+        if (! $this->support->hasActiveConsent($trackedProperty)) {
+            return null;
         }
 
         $attribution = $record->attributionId === null ? null : app(AttributionSignalReader::class)->find(new AffiliateEventReference(
@@ -143,7 +159,10 @@ final class AffiliateSignalRecorder
         ]);
     }
 
-    public function recordCreated(AffiliateLifecycleReference $affiliate): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordCreated(AffiliateLifecycleReference $affiliate): ?array
     {
         $canonical = app(AffiliateLifecycleReader::class)->find($affiliate);
 
@@ -162,6 +181,10 @@ final class AffiliateSignalRecorder
             throw new InvalidArgumentException('Trusted signal source is missing timestamp attributes [created_at].');
         }
 
+        if (! $this->support->hasActiveConsent($trackedProperty)) {
+            return null;
+        }
+
         return $this->support->ingest($trackedProperty, [
             'event_name' => (string) config('signals.integrations.affiliates.created_event_name', 'affiliate.created'),
             'event_category' => (string) config('signals.integrations.affiliates.lifecycle_event_category', 'affiliate_lifecycle'),
@@ -178,7 +201,10 @@ final class AffiliateSignalRecorder
         ]);
     }
 
-    public function recordProgramJoined(ProgramJoinReference $reference): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordProgramJoined(ProgramJoinReference $reference): ?array
     {
         $canonical = app(ProgramJoinReader::class)->find($reference);
 
@@ -195,6 +221,10 @@ final class AffiliateSignalRecorder
 
         if ($canonical->approvedAt === null) {
             throw new InvalidArgumentException('Trusted signal source is missing timestamp attributes [approved_at].');
+        }
+
+        if (! $this->support->hasActiveConsent($trackedProperty)) {
+            return null;
         }
 
         return $this->support->ingest($trackedProperty, [
@@ -215,7 +245,10 @@ final class AffiliateSignalRecorder
         ]);
     }
 
-    public function recordFraudSignalDetected(FraudSignalReference $signal): ?SignalEvent
+    /**
+     * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|null
+     */
+    public function recordFraudSignalDetected(FraudSignalReference $signal): ?array
     {
         $canonical = app(FraudSignalReader::class)->findUnscoped($signal->id);
 
@@ -242,6 +275,10 @@ final class AffiliateSignalRecorder
 
         if ($canonical->detectedAt === null) {
             throw new InvalidArgumentException('Trusted signal source is missing timestamp attributes [detected_at].');
+        }
+
+        if (! $this->support->hasActiveConsent($trackedProperty)) {
+            return null;
         }
 
         return $this->support->ingest($trackedProperty, [

@@ -53,7 +53,10 @@ final readonly class ResolveSession
         if ($proof === null && ! app()->runningInConsole() && app()->bound('request')) {
             $request = request();
 
-            if (config('signals.features.ua_parsing.enabled', true)) {
+            $payloadHasDeviceAttributes = isset($payload['device_type'], $payload['browser'], $payload['os'])
+                && is_bool($payload['is_bot'] ?? null);
+
+            if (config('signals.features.ua_parsing.enabled', true) && ! $payloadHasDeviceAttributes) {
                 $parsed = $this->userAgentParser->parse($request->userAgent() ?? '');
             }
 
@@ -197,7 +200,7 @@ final readonly class ResolveSession
             'browser_version' => $payload['browser_version'] ?? ($parsed['browser_version'] ?? $session->browser_version),
             'os' => $payload['os'] ?? ($parsed['os'] ?? $session->os),
             'os_version' => $payload['os_version'] ?? ($parsed['os_version'] ?? $session->os_version),
-            'identified_as_bot_at' => $isBot ? CarbonImmutable::now() : null,
+            'identified_as_bot_at' => $isBot ? ($session->identified_as_bot_at ?? CarbonImmutable::now()) : null,
             'ip_address' => $session->ip_address ?? $capturedIp,
             'referrer' => $session->referrer ?? ($payload['referrer'] ?? null),
             'utm_source' => $payload['utm_source'] ?? $session->utm_source,

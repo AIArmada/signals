@@ -6,9 +6,15 @@ namespace AIArmada\Signals\Drivers;
 
 use AIArmada\Signals\Contracts\UserAgentParser;
 use DeviceDetector\DeviceDetector;
+use Illuminate\Support\Facades\Cache;
 
-final readonly class MatomoUserAgentParser implements UserAgentParser
+final class MatomoUserAgentParser implements UserAgentParser
 {
+    private const int LOCAL_CACHE_LIMIT = 512;
+
+    /** @var array<string, array{device_type: string|null, device_brand: string|null, device_model: string|null, browser: string|null, browser_version: string|null, os: string|null, os_version: string|null, is_bot: bool}> */
+    private array $localCache = [];
+
     /**
      * Parse a User-Agent string into normalized device/browser/OS info.
      *
@@ -38,7 +44,35 @@ final readonly class MatomoUserAgentParser implements UserAgentParser
             return $this->emptyResult();
         }
 
+        $cacheKey = 'signals:ua:' . hash('sha256', mb_substr($userAgent, 0, 1024));
+
+        if (isset($this->localCache[$cacheKey])) {
+            return $this->localCache[$cacheKey];
+        }
+
+        /** @var array{device_type: string|null, device_brand: string|null, device_model: string|null, browser: string|null, browser_version: string|null, os: string|null, os_version: string|null, is_bot: bool}|null $cached */
+        $cached = Cache::store()->get($cacheKey);
+
+        if (is_array($cached)) {
+            $this->rememberLocally($cacheKey, $cached);
+
+            return $cached;
+        }
+
+        $result = $this->parseWithDeviceDetector($userAgent);
+        Cache::store()->put($cacheKey, $result, 86400);
+        $this->rememberLocally($cacheKey, $result);
+
+        return $result;
+    }
+
+    /**
+     * @return array{device_type: string|null, device_brand: string|null, device_model: string|null, browser: string|null, browser_version: string|null, os: string|null, os_version: string|null, is_bot: bool}
+     */
+    private function parseWithDeviceDetector(string $userAgent): array
+    {
         $dd = new DeviceDetector($userAgent);
+        $dd->setCache(new LaravelDeviceDetectorCache(Cache::store()));
         $dd->discardBotInformation();
         $dd->parse();
 
@@ -75,6 +109,18 @@ final readonly class MatomoUserAgentParser implements UserAgentParser
             'os_version' => isset($osInfo['version']) && $osInfo['version'] !== '' ? $osInfo['version'] : null,
             'is_bot' => false,
         ];
+    }
+
+    /**
+     * @param  array{device_type: string|null, device_brand: string|null, device_model: string|null, browser: string|null, browser_version: string|null, os: string|null, os_version: string|null, is_bot: bool}  $result
+     */
+    private function rememberLocally(string $cacheKey, array $result): void
+    {
+        if (count($this->localCache) >= self::LOCAL_CACHE_LIMIT) {
+            array_shift($this->localCache);
+        }
+
+        $this->localCache[$cacheKey] = $result;
     }
 
     /**
