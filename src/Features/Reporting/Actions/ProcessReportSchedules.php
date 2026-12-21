@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Reporting\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Authorization\SignalPermission;
 use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
 use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
 use AIArmada\Signals\Features\Reporting\Api\ReportScheduleClock;
@@ -45,8 +46,8 @@ final readonly class ProcessReportSchedules
                         $requester = ReportRequester::resolve($schedule->requester_type, $schedule->requester_id);
 
                         if (! $requester instanceof Model || $requester->getMorphClass() !== $schedule->requester_type
-                            || ! Gate::forUser($requester)->allows('signal-report.view') || ! Gate::forUser($requester)->allows('signal-report.export')
-                            || ! Gate::forUser($requester)->allows('signal-report.schedule')) {
+                            || ! Gate::forUser($requester)->allows(SignalPermission::ReportView) || ! Gate::forUser($requester)->allows(SignalPermission::ReportExport)
+                            || ! Gate::forUser($requester)->allows(SignalPermission::ReportSchedule)) {
                             throw new InvalidArgumentException('Requester authorization unavailable.');
                         }
 

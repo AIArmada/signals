@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Reporting\EntryPoints\Http;
 
+use AIArmada\Signals\Authorization\SignalPermission;
 use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
 use AIArmada\Signals\Features\Reporting\Api\ReportExportRead;
 use AIArmada\Signals\Features\Reporting\Api\ReportExportRequest;
@@ -65,8 +66,8 @@ final class ReportExportController
     private function authorize(Request $request): Model
     {
         abort_unless(config('signals.http.exports_enabled', false), 404);
-        Gate::authorize('signal-report.view');
-        Gate::authorize('signal-report.export');
+        Gate::authorize(SignalPermission::ReportView);
+        Gate::authorize(SignalPermission::ReportExport);
         $user = $request->user();
         abort_unless($user instanceof Model, 403);
 

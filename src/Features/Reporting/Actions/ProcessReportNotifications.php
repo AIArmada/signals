@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Reporting\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Authorization\SignalPermission;
 use AIArmada\Signals\Contracts\ReportReadyTransport;
 use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
 use AIArmada\Signals\Features\Reporting\Models\SignalReportExport;
@@ -77,9 +78,9 @@ final readonly class ProcessReportNotifications
                 $requester = ReportRequester::resolve($record->requester_type, $record->requester_id);
 
                 if (! $requester instanceof Model || $requester->getMorphClass() !== $record->requester_type
-                    || ! Gate::forUser($requester)->allows('signal-report.view')
-                    || ! Gate::forUser($requester)->allows('signal-report.export')
-                    || ! Gate::forUser($requester)->allows('signal-report.schedule')
+                    || ! Gate::forUser($requester)->allows(SignalPermission::ReportView)
+                    || ! Gate::forUser($requester)->allows(SignalPermission::ReportExport)
+                    || ! Gate::forUser($requester)->allows(SignalPermission::ReportSchedule)
                     || $record->notification_channel === null || $record->notification_destination === null) {
                     throw new InvalidArgumentException('Report notification authorization unavailable.');
                 }

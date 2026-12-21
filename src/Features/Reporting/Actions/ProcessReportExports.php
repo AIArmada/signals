@@ -8,6 +8,7 @@ use AIArmada\CommerceSupport\Contracts\OwnerScopeIdentifiable;
 use AIArmada\CommerceSupport\Persistence\OwnerFilesystem;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\CommerceSupport\Support\OwnerReference;
+use AIArmada\Signals\Authorization\SignalPermission;
 use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
 use AIArmada\Signals\Features\Ingestion\Api\AnalyticsRead;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
@@ -79,7 +80,7 @@ final readonly class ProcessReportExports
                     ->firstOrFail(['id', 'owner_type', 'owner_id', 'requester_type', 'requester_id', 'tracked_property_id', 'query_specification', 'format', 'status', 'claim_token', 'expires_at', 'invalidated_at']);
                 $requester = ReportRequester::resolve($record->requester_type, $record->requester_id);
 
-                if ($requester === null || ! Gate::forUser($requester)->allows('signal-report.view') || ! Gate::forUser($requester)->allows('signal-report.export')) {
+                if ($requester === null || ! Gate::forUser($requester)->allows(SignalPermission::ReportView) || ! Gate::forUser($requester)->allows(SignalPermission::ReportExport)) {
                     throw new AuthorizationException('Requester authorization unavailable.');
                 }
 

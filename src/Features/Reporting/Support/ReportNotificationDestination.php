@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Reporting\Support;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Authorization\SignalPermission;
 use AIArmada\Signals\Features\Reporting\Models\SignalReportExport;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Facades\Gate;
@@ -15,8 +16,10 @@ final class ReportNotificationDestination
     /** @return array<string, mixed> */
     public static function resolve(Model $requester, string $channel, string $key): array
     {
-        if (! in_array($channel, ['email', 'slack', 'webhook'], true) || preg_match('/\\A[a-zA-Z0-9_-]{1,64}\\z/', $key) !== 1
-            || ! Gate::forUser($requester)->allows('signal-report.deliver.' . $channel)) {
+        $permission = SignalPermission::forChannel($channel);
+
+        if ($permission === null || preg_match('/\\A[a-zA-Z0-9_-]{1,64}\\z/', $key) !== 1
+            || ! Gate::forUser($requester)->allows($permission)) {
             throw new InvalidArgumentException('Report notification channel is unavailable.');
         }
 

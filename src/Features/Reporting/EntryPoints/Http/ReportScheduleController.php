@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Reporting\EntryPoints\Http;
 
+use AIArmada\Signals\Authorization\SignalPermission;
 use AIArmada\Signals\Features\Reporting\Api\ReportScheduleAdministration;
 use AIArmada\Signals\Features\Reporting\Api\ReportScheduleRead;
 use Illuminate\Database\Eloquent\Model;
@@ -48,9 +49,9 @@ final class ReportScheduleController
     private function authorize(Request $request): Model
     {
         abort_unless(config('signals.http.exports_enabled', false), 404);
-        Gate::authorize('signal-report.view');
-        Gate::authorize('signal-report.export');
-        Gate::authorize('signal-report.schedule');
+        Gate::authorize(SignalPermission::ReportView);
+        Gate::authorize(SignalPermission::ReportExport);
+        Gate::authorize(SignalPermission::ReportSchedule);
         $user = $request->user();
         abort_unless($user instanceof Model, 403);
 

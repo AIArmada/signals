@@ -7,6 +7,7 @@ namespace AIArmada\Signals\Features\Reporting\Queries;
 use AIArmada\CommerceSupport\Persistence\OwnerFilesystem;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\CommerceSupport\Support\OwnerReference;
+use AIArmada\Signals\Authorization\SignalPermission;
 use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
 use AIArmada\Signals\Features\Reporting\Api\ReportExportRead;
 use AIArmada\Signals\Features\Reporting\Models\SignalReportExport;
@@ -238,8 +239,8 @@ final readonly class ReadReportExport implements ReportExportRead
             throw new AuthorizationException('Report export requester authorization is unavailable.');
         }
 
-        if (! Gate::forUser($fresh)->allows('signal-report.view')
-            || ! Gate::forUser($fresh)->allows('signal-report.export')) {
+        if (! Gate::forUser($fresh)->allows(SignalPermission::ReportView)
+            || ! Gate::forUser($fresh)->allows(SignalPermission::ReportExport)) {
             throw new AuthorizationException('Report export requester authorization is unavailable.');
         }
 

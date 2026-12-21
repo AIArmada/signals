@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals;
 
+use AIArmada\CommerceSupport\Authorization\PermissionCatalog;
+use AIArmada\Signals\Authorization\SignalPermission;
 use AIArmada\Signals\Contracts\AlertTransport;
 use AIArmada\Signals\Contracts\ReportReadyTransport;
 use AIArmada\Signals\Contracts\ReverseGeocoderContract;
@@ -79,6 +81,10 @@ final class SignalsServiceProvider extends PackageServiceProvider
 
     public function packageBooted(): void
     {
+        if ($this->app->bound(PermissionCatalog::class)) {
+            $this->app->make(PermissionCatalog::class)->registerEnum(SignalPermission::class, 'Signals');
+        }
+
         $this->registerIngestionRateLimiter();
         $this->registerMorphMap();
         $this->loadRoutesFrom(__DIR__ . '/Features/Browser/Routes/api.php');
