@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
-use AIArmada\Signals\Contracts\UserAgentParser;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
@@ -13,6 +12,7 @@ use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
+use AIArmada\Signals\Features\Ingestion\Support\HttpRequestSessionMetadata;
 use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
 use AIArmada\Signals\Features\Ingestion\Support\SignalPropertyFilter;
 use AIArmada\Signals\Support\DuplicateKeyViolation;
@@ -26,7 +26,7 @@ use Illuminate\Http\Request;
 final readonly class ResolveSession
 {
     public function __construct(
-        private UserAgentParser $userAgentParser,
+        private HttpRequestSessionMetadata $requestSessionMetadata,
         private ReadSignalConsent $consent,
         private SignalPropertyFilter $privacy,
     ) {}
@@ -57,7 +57,7 @@ final readonly class ResolveSession
                 && is_bool($payload['is_bot'] ?? null);
 
             if (config('signals.features.ua_parsing.enabled', true) && ! $payloadHasDeviceAttributes) {
-                $parsed = $this->userAgentParser->parse($request->userAgent() ?? '');
+                $parsed = $this->requestSessionMetadata->parseUserAgent($request->userAgent() ?? '');
             }
 
             if (config('signals.features.ip_tracking.enabled', true)) {
@@ -188,6 +188,8 @@ final readonly class ResolveSession
             throw new SignalConsentDenied;
         }
 
+        $payloadIp = $this->requestSessionMetadata->normalizePayloadIpAddress($payload['ip_address'] ?? null);
+
         $session->fill([
             'signal_identity_id' => $identity->id ?? $session->signal_identity_id,
             'entry_path' => $session->entry_path ?? ($payload['path'] ?? null),
@@ -201,7 +203,7 @@ final readonly class ResolveSession
             'os' => $payload['os'] ?? ($parsed['os'] ?? $session->os),
             'os_version' => $payload['os_version'] ?? ($parsed['os_version'] ?? $session->os_version),
             'identified_as_bot_at' => $isBot ? ($session->identified_as_bot_at ?? CarbonImmutable::now()) : null,
-            'ip_address' => $session->ip_address ?? $capturedIp,
+            'ip_address' => $session->ip_address ?? ($payloadIp ?? $capturedIp),
             'referrer' => $session->referrer ?? ($payload['referrer'] ?? null),
             'utm_source' => $payload['utm_source'] ?? $session->utm_source,
             'utm_medium' => $payload['utm_medium'] ?? $session->utm_medium,
@@ -258,63 +260,16 @@ final readonly class ResolveSession
      */
     private function resolveCountry(?Request $request, array $payload): array
     {
-        if ($request !== null && $request->isFromTrustedProxy()) {
-            $countryCode = $this->normalizeCountryCode($request->header('CF-IPCountry'));
-
-            if ($countryCode !== null && ! in_array($countryCode, ['XX', 'T1'], true)) {
-                return ['code' => $countryCode, 'source' => 'cloudflare'];
-            }
-        }
-
-        $countryCode = $this->normalizeCountryCode($payload['country_code'] ?? null);
-
-        return $countryCode === null
-            ? ['code' => null, 'source' => null]
-            : ['code' => $countryCode, 'source' => 'payload'];
-    }
-
-    private function normalizeCountryCode(mixed $value): ?string
-    {
-        if (! is_string($value)) {
-            return null;
-        }
-
-        $countryCode = mb_strtoupper($value);
-
-        return preg_match('/\A[A-Z]{2}\z/', $countryCode) === 1 ? $countryCode : null;
+        return $this->requestSessionMetadata->resolveCountry($request, $payload);
     }
 
     private function resolveClientIp(Request $request): ?string
     {
-        if ($request->isFromTrustedProxy()) {
-            $cfIp = $request->header('CF-Connecting-IP');
-            if ($cfIp !== null && filter_var($cfIp, FILTER_VALIDATE_IP) !== false) {
-                return $cfIp;
-            }
-        }
-
-        return $request->ip();
+        return $this->requestSessionMetadata->resolveClientIp($request);
     }
 
     private function anonymizeIpAddress(string $ip): ?string
     {
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
-            $packed = inet_pton($ip);
-            if ($packed === false) {
-                return null;
-            }
-            $anonymized = mb_substr($packed, 0, 6, '8bit') . str_repeat("\x00", 10);
-
-            return inet_ntop($anonymized) ?: null;
-        }
-
-        $parts = explode('.', $ip);
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false && count($parts) === 4) {
-            $parts[3] = '0';
-
-            return implode('.', $parts);
-        }
-
-        return null;
+        return $this->requestSessionMetadata->anonymizeIpAddress($ip);
     }
 }

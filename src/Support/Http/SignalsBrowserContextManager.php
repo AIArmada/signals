@@ -19,6 +19,8 @@ final class SignalsBrowserContextManager
 
     public const string TRACKER_RENDERED_ATTRIBUTE = 'signals.browser.tracker_rendered';
 
+    public const string SUPPRESSED_ATTRIBUTE = 'signals.browser.suppressed';
+
     public function current(Request $request): ?SignalsBrowserContext
     {
         $context = $request->attributes->get(self::CONTEXT_ATTRIBUTE);
@@ -65,6 +67,33 @@ final class SignalsBrowserContextManager
     public function markTrackerRendered(Request $request): void
     {
         $request->attributes->set(self::TRACKER_RENDERED_ATTRIBUTE, true);
+    }
+
+    public function suppress(Request $request): void
+    {
+        $request->attributes->set(self::SUPPRESSED_ATTRIBUTE, true);
+    }
+
+    public function isSuppressed(Request $request): bool
+    {
+        return (bool) $request->attributes->get(self::SUPPRESSED_ATTRIBUTE, false);
+    }
+
+    public function isExcluded(Request $request): bool
+    {
+        if ($this->isSuppressed($request)) {
+            return true;
+        }
+
+        $paths = $this->stringListConfig('signals.integrations.browser.exclude_paths');
+
+        if ($paths !== [] && $request->is(...$paths)) {
+            return true;
+        }
+
+        $routes = $this->stringListConfig('signals.integrations.browser.exclude_routes');
+
+        return $routes !== [] && $request->routeIs(...$routes);
     }
 
     public function queueCookies(Response $response, SignalsBrowserContext $context): void
@@ -175,5 +204,31 @@ final class SignalsBrowserContextManager
         $normalized = mb_trim($value);
 
         return $normalized === '' ? null : $normalized;
+    }
+
+    /** @return list<string> */
+    private function stringListConfig(string $key): array
+    {
+        $value = config($key, []);
+
+        if (! is_array($value)) {
+            return [];
+        }
+
+        $items = [];
+
+        foreach ($value as $item) {
+            if (! is_string($item)) {
+                continue;
+            }
+
+            $normalized = mb_trim($item);
+
+            if ($normalized !== '') {
+                $items[] = $normalized;
+            }
+        }
+
+        return $items;
     }
 }

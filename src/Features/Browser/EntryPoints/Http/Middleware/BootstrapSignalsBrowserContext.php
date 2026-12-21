@@ -21,7 +21,7 @@ final class BootstrapSignalsBrowserContext
 
     public function handle(Request $request, Closure $next): Response
     {
-        if (! (bool) config('signals.integrations.browser.enabled', false)) {
+        if (! (bool) config('signals.integrations.browser.enabled', false) || $this->browserContextManager->isExcluded($request)) {
             /** @var Response $response */
             $response = $next($request);
 
@@ -32,6 +32,11 @@ final class BootstrapSignalsBrowserContext
 
         if ($property === null || ! $this->consent->allows($property->id)) {
             $response = $next($request);
+
+            if ($this->browserContextManager->isSuppressed($request)) {
+                return $response;
+            }
+
             if ($request->cookies->has($this->browserContextManager->visitorCookieName()) || $request->cookies->has($this->browserContextManager->sessionCookieName())) {
                 $this->browserContextManager->forgetCookies($response);
                 $response->headers->set('Cache-Control', 'private, no-store');
@@ -44,6 +49,10 @@ final class BootstrapSignalsBrowserContext
 
         /** @var Response $response */
         $response = $next($request);
+
+        if ($this->browserContextManager->isSuppressed($request)) {
+            return $response;
+        }
 
         if (app(ConsentRead::class)->allows($property->id)) {
             $this->browserContextManager->queueCookies($response, $context);

@@ -13,6 +13,7 @@ use AIArmada\Signals\Features\Ingestion\Models\SignalInbox;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
+use AIArmada\Signals\Features\Ingestion\Support\HttpRequestSessionMetadata;
 use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
 use AIArmada\Signals\Features\Ingestion\Support\SignalPropertyFilter;
 use AIArmada\Signals\Support\RecordingTransaction;
@@ -24,7 +25,12 @@ use RuntimeException;
 
 final readonly class AcceptSignalInbox
 {
-    public function __construct(private PrepareSignalEvent $prepare, private ReadSignalConsent $consent, private SignalPropertyFilter $privacy) {}
+    public function __construct(
+        private PrepareSignalEvent $prepare,
+        private ReadSignalConsent $consent,
+        private SignalPropertyFilter $privacy,
+        private HttpRequestSessionMetadata $sessionMetadata,
+    ) {}
 
     /**
      * @param  array<int, array<string, mixed>>  $payloads
@@ -229,10 +235,25 @@ final readonly class AcceptSignalInbox
         $safe = array_intersect_key($safe, array_flip([
             'event_name', 'event_category', 'external_id', 'anonymous_id', 'email', 'traits',
             'session_identifier', 'session_started_at', 'occurred_at', 'path', 'url', 'referrer',
-            'country_code', 'device_type', 'device_brand', 'device_model', 'browser', 'browser_version',
+            'country_code', 'country_source', 'ip_address', 'device_type', 'device_brand', 'device_model', 'browser', 'browser_version',
             'os', 'os_version', 'is_bot', 'source', 'medium', 'campaign', 'content', 'term',
             'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'properties',
         ]));
+        $countrySource = $this->sessionMetadata->normalizeCountrySource($safe['country_source'] ?? null);
+
+        if ($countrySource !== null) {
+            $safe['country_source'] = $countrySource;
+        } else {
+            unset($safe['country_source']);
+        }
+
+        $ipAddress = $this->sessionMetadata->normalizePayloadIpAddress($safe['ip_address'] ?? null);
+
+        if ($ipAddress !== null) {
+            $safe['ip_address'] = $ipAddress;
+        } else {
+            unset($safe['ip_address']);
+        }
         $safe['traits'] = $this->privacy->filter(is_array($safe['traits'] ?? null) ? $safe['traits'] : null);
         $marketingKeys = $this->prepare->marketingKeys((string) $safe['event_name'], is_array($safe['properties'] ?? null) ? $safe['properties'] : []);
 

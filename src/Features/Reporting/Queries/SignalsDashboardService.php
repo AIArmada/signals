@@ -127,6 +127,7 @@ final class SignalsDashboardService implements DashboardRead
             }
 
             $baseQuery = $query->toBase();
+            /** @var array{currency: string|null, rows: list<array<string, mixed>>} $cached */
             $cached = OwnerCache::rememberQuery(
                 OwnerContext::resolve(),
                 'signals.dashboard.trend',
@@ -135,12 +136,18 @@ final class SignalsDashboardService implements DashboardRead
                 fn (): array => ReportStatementTimeout::run($baseQuery->getConnection(), function () use ($baseQuery, $trackedPropertyId): array {
                     return [
                         'currency' => $trackedPropertyId === null ? null : $this->telemetry->requirePropertyCurrency($trackedPropertyId),
-                        'rows' => $baseQuery->get()->all(),
+                        'rows' => array_map(
+                            static fn (object $row): array => (array) $row,
+                            $baseQuery->get()->all(),
+                        ),
                     ];
                 }),
             );
             $propertyCurrency = $cached['currency'] ?? null;
-            $rows = $cached['rows'];
+            $rows = array_map(
+                static fn (array $row): stdClass => (object) $row,
+                $cached['rows'],
+            );
 
             $periods = [];
 

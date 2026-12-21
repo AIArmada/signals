@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 use AIArmada\Signals\Features\Reporting\EntryPoints\Http\ReportExportController;
 use AIArmada\Signals\Features\Reporting\EntryPoints\Http\ReportScheduleController;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Route;
 
-Route::middleware([...config('signals.http.middleware', ['api']), 'auth', 'throttle:60,1'])
+$analyticsMiddleware = Arr::wrap(config('signals.http.analytics_middleware') ?? config('signals.http.middleware', ['api']));
+
+Route::middleware([...$analyticsMiddleware, 'auth', 'throttle:60,1'])
     ->prefix(config('signals.http.prefix', 'api/signals'))
     ->group(function (): void {
         Route::get('/analytics/schedules', [ReportScheduleController::class, 'index'])->name('signals.analytics.schedules.index');

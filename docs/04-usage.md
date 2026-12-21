@@ -61,7 +61,7 @@ Example browser body:
 }
 ```
 
-The batch is limited to 100 events and 256 KiB by default (signals.ingestion.batch); individual event size, shape, source and shared ingress rate limits still apply. Each valid item is committed independently before acknowledgment. HTTP 202 returns indexed receipts: pending, processed, discarded, quarantined or rejected. A repeated key returns its original receipt or already recorded event with duplicate=true, not another contribution. Correct a rejected event before resubmission; use the same key after uncertain transport failure. Do not submit a newer consent token to revive an older observation. A grant change invalidates deferred items, including quarantined payloads. No raw bearer token, write key or signature is persisted in inbox JSON. Deferred sessions use explicitly supplied sanitized metadata, never a background worker's request IP, UA or authenticated identity.
+The batch is limited to 100 events and 256 KiB by default (signals.ingestion.batch); individual event size, shape, source and shared ingress rate limits still apply. Each valid item is committed independently before acknowledgment. HTTP 202 returns indexed receipts: pending, processed, discarded, quarantined or rejected. A repeated key returns its original receipt or already recorded event with duplicate=true, not another contribution. Correct a rejected event before resubmission; use the same key after uncertain transport failure. Do not submit a newer consent token to revive an older observation. A grant change invalidates deferred items, including quarantined payloads. No raw bearer token, write key or signature is persisted in inbox JSON. For browser batches, `HttpRequestSessionMetadata` captures server-side UA/bot classification, trusted proxy `CF-IPCountry` (`country_source = 'cloudflare'`), and anonymized client IP at HTTP ingress after raw payload validation, stripping client-supplied overrides (while preserving validated mobile SDK `os`/`device_type` fallbacks when server UA is generic and not a bot). Deferred workers persist those captured fields and never read a background worker's request IP, UA or authenticated identity.
 
 Run the following commands from the Laravel scheduler or supervised workers:
 
@@ -132,20 +132,7 @@ This endpoint is intended for the browser tracker after the browser grants geolo
 
 Synchronous reverse geocoding (`reverse_geocode.async: false`) runs outside any transaction. When coordinates are captured inside an outer Laravel transaction, the synchronous job is deferred via `afterCommit` and runs only after the outermost physical commit; if the outer transaction rolls back, the deferred job is discarded and zero provider calls occur. Unmanaged raw PDO transactions are never observable by Laravel's transaction manager, so capture inside one fails closed: no asynchronous job is dispatched and no synchronous job runs. Direct `SignalLocationResolverPipeline::run()` calls inside any active transaction (Laravel or raw PDO) likewise fail closed with zero provider calls. Revocations committed before Phase 1's physical commit prevent dispatch; revocations after it prevent persistence and every subsequent provider call, but cannot recall an already-dispatched request.
 
-Optional device fields can be passed explicitly. When `ua_parsing` is enabled these are populated automatically from the `User-Agent` header, but client-supplied values take precedence:
-
-```json
-{
-  "device_type": "mobile",
-  "device_brand": "Apple",
-  "device_model": "iPhone 15",
-  "browser": "Safari",
-  "browser_version": "17.0",
-  "os": "iOS",
-  "os_version": "17.0",
-  "is_bot": false
-}
-```
+Device, browser, OS, bot, country, and anonymized IP fields are captured server-side on public browser endpoints (`browser-batch`, `browser-event`, and `pageview`) after raw payload validation. Client-supplied override values are stripped to prevent spoofing; trusted proxy `CF-IPCountry` headers (excluding `XX` and `T1`) record `country_source = 'cloudflare'`, and validated mobile SDK (`client_origin = 'mobile'`) `os`/`device_type` values act only as fallbacks when server UA parsing leaves them null for non-bot traffic. Programmatic trusted callers may still pass explicit sanitized device/country attributes.
 
 ### Browser Event
 

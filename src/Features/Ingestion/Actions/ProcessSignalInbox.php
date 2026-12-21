@@ -19,6 +19,7 @@ use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
+use AIArmada\Signals\Features\Ingestion\Support\HttpRequestSessionMetadata;
 use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
 use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
 use AIArmada\Signals\Features\Ingestion\Support\SignalEventPropertyTypeInferrer;
@@ -46,6 +47,7 @@ final readonly class ProcessSignalInbox
         private ReadSignalConsent $consent,
         private AlertEventEvaluation $alertEvaluation,
         private RecordProjectionWork $projectionWork,
+        private HttpRequestSessionMetadata $sessionMetadata,
     ) {}
 
     /** @return array{processed: int, discarded: int, retried: int, quarantined: int, skipped: int} */
@@ -1259,7 +1261,7 @@ final readonly class ProcessSignalInbox
                 'id', 'consent_id', 'signal_identity_id', 'session_identifier', 'started_at', 'ended_at',
                 'duration_milliseconds', 'active_duration_milliseconds', 'entry_path', 'exit_path',
                 'country_code', 'country_source', 'device_type', 'device_brand', 'device_model',
-                'browser', 'browser_version', 'os', 'os_version', 'referrer',
+                'browser', 'browser_version', 'os', 'os_version', 'ip_address', 'referrer',
                 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term',
                 'bounced_at', 'identified_as_bot_at',
             ]);
@@ -1297,6 +1299,7 @@ final readonly class ProcessSignalInbox
             'browser_version' => $row->browser_version,
             'os' => $row->os,
             'os_version' => $row->os_version,
+            'ip_address' => $row->ip_address,
             'referrer' => $row->referrer,
             'utm_source' => $row->utm_source,
             'utm_medium' => $row->utm_medium,
@@ -1378,8 +1381,11 @@ final readonly class ProcessSignalInbox
         $exitPath = $payload['path'] ?? ($sanitized['path'] ?? null);
         $initialEngaged = $activeDuration >= 10000 || $eventCategory === 'conversion';
         $bouncedAt = $initialEngaged ? null : $now;
-        $countryCode = $this->normalizeCountryCode($sanitized['country_code'] ?? null);
-        $countrySource = $countryCode === null ? null : 'payload';
+        $countryCode = $this->sessionMetadata->normalizeCountryCode($sanitized['country_code'] ?? null);
+        $countrySource = $countryCode === null
+            ? null
+            : ($this->sessionMetadata->normalizeCountrySource($sanitized['country_source'] ?? null) ?? 'payload');
+        $ipAddress = $this->sessionMetadata->normalizePayloadIpAddress($sanitized['ip_address'] ?? null);
         $newId = (string) Str::uuid7();
 
         $pool['by_id'][$newId] = [
@@ -1402,6 +1408,7 @@ final readonly class ProcessSignalInbox
             'browser_version' => $sanitized['browser_version'] ?? null,
             'os' => $sanitized['os'] ?? null,
             'os_version' => $sanitized['os_version'] ?? null,
+            'ip_address' => $ipAddress,
             'referrer' => $sanitized['referrer'] ?? null,
             'utm_source' => $sanitized['utm_source'] ?? null,
             'utm_medium' => $sanitized['utm_medium'] ?? null,
@@ -1461,8 +1468,11 @@ final readonly class ProcessSignalInbox
             throw new SignalConsentDenied;
         }
 
-        $countryCode = $this->normalizeCountryCode($payload['country_code'] ?? null);
-        $countrySource = $countryCode === null ? null : 'payload';
+        $countryCode = $this->sessionMetadata->normalizeCountryCode($payload['country_code'] ?? null);
+        $countrySource = $countryCode === null
+            ? null
+            : ($this->sessionMetadata->normalizeCountrySource($payload['country_source'] ?? null) ?? 'payload');
+        $ipAddress = $this->sessionMetadata->normalizePayloadIpAddress($payload['ip_address'] ?? null);
 
         $updates = [
             'signal_identity_id' => $identityId ?? $state['signal_identity_id'],
@@ -1476,6 +1486,7 @@ final readonly class ProcessSignalInbox
             'browser_version' => $payload['browser_version'] ?? $state['browser_version'],
             'os' => $payload['os'] ?? $state['os'],
             'os_version' => $payload['os_version'] ?? $state['os_version'],
+            'ip_address' => $state['ip_address'] ?? $ipAddress,
             'identified_as_bot_at' => $isBot ? ($state['identified_as_bot_at'] ?? $now) : null,
             'referrer' => $state['referrer'] ?? ($payload['referrer'] ?? null),
             'utm_source' => $payload['utm_source'] ?? $state['utm_source'],
@@ -1712,7 +1723,7 @@ final readonly class ProcessSignalInbox
 
         foreach (array_keys($coldSessions) as $coldId) {
             $state = $sessionPool['by_id'][$coldId];
-            $tuples[] = '(CAST(? AS uuid), CAST(? AS uuid), CAST(? AS uuid), CAST(? AS uuid), CAST(? AS text), CAST(? AS text), CAST(? AS uuid), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS int), CAST(? AS int), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS timestamptz))';
+            $tuples[] = '(CAST(? AS uuid), CAST(? AS uuid), CAST(? AS uuid), CAST(? AS uuid), CAST(? AS text), CAST(? AS text), CAST(? AS uuid), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS int), CAST(? AS int), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS text), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS timestamptz), CAST(? AS timestamptz))';
             $bindings[] = $coldId;
             $bindings[] = $property->id;
             $bindings[] = $state['consent_id'] ?? null;
@@ -1735,6 +1746,7 @@ final readonly class ProcessSignalInbox
             $bindings[] = $state['browser_version'] ?? null;
             $bindings[] = $state['os'] ?? null;
             $bindings[] = $state['os_version'] ?? null;
+            $bindings[] = $state['ip_address'] ?? null;
             $bindings[] = $state['referrer'] ?? null;
             $bindings[] = $state['utm_source'] ?? null;
             $bindings[] = $state['utm_medium'] ?? null;
@@ -1748,7 +1760,7 @@ final readonly class ProcessSignalInbox
         }
 
         $insertedRows = $connection->select(
-            "INSERT INTO {$table} (id, tracked_property_id, consent_id, signal_identity_id, session_identifier, owner_type, owner_id, started_at, ended_at, duration_milliseconds, active_duration_milliseconds, entry_path, exit_path, country_code, country_source, device_type, device_brand, device_model, browser, browser_version, os, os_version, referrer, utm_source, utm_medium, utm_campaign, utm_content, utm_term, bounced_at, identified_as_bot_at, created_at, updated_at) VALUES "
+            "INSERT INTO {$table} (id, tracked_property_id, consent_id, signal_identity_id, session_identifier, owner_type, owner_id, started_at, ended_at, duration_milliseconds, active_duration_milliseconds, entry_path, exit_path, country_code, country_source, device_type, device_brand, device_model, browser, browser_version, os, os_version, ip_address, referrer, utm_source, utm_medium, utm_campaign, utm_content, utm_term, bounced_at, identified_as_bot_at, created_at, updated_at) VALUES "
             . implode(', ', $tuples)
             . ' ON CONFLICT DO NOTHING RETURNING id',
             $bindings,
@@ -1793,7 +1805,7 @@ final readonly class ProcessSignalInbox
                     'id', 'consent_id', 'signal_identity_id', 'session_identifier', 'started_at', 'ended_at',
                     'duration_milliseconds', 'active_duration_milliseconds', 'entry_path', 'exit_path',
                     'country_code', 'country_source', 'device_type', 'device_brand', 'device_model',
-                    'browser', 'browser_version', 'os', 'os_version', 'referrer',
+                    'browser', 'browser_version', 'os', 'os_version', 'ip_address', 'referrer',
                     'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term',
                     'bounced_at', 'identified_as_bot_at',
                 ]);
@@ -1884,6 +1896,7 @@ final readonly class ProcessSignalInbox
             'browser_version' => 'text',
             'os' => 'text',
             'os_version' => 'text',
+            'ip_address' => 'text',
             'bounced_at' => 'timestamptz',
             'identified_as_bot_at' => 'timestamptz',
             'referrer' => 'text',
@@ -2013,17 +2026,6 @@ final readonly class ProcessSignalInbox
         } catch (InvalidFormatException) {
             return null;
         }
-    }
-
-    private function normalizeCountryCode(mixed $value): ?string
-    {
-        if (! is_string($value)) {
-            return null;
-        }
-
-        $countryCode = mb_strtoupper($value);
-
-        return preg_match('/\A[A-Z]{2}\z/', $countryCode) === 1 ? $countryCode : null;
     }
 
     private function finish(SignalInbox $row, string $status, ?string $eventId, ?string $failure): void

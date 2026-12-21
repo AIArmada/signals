@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\EntryPoints\Http;
 
 use AIArmada\Signals\Features\Ingestion\Actions\AcceptSignalInbox;
+use AIArmada\Signals\Features\Ingestion\Support\HttpRequestSessionMetadata;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Log;
@@ -13,7 +14,11 @@ use InvalidArgumentException;
 
 final readonly class BatchSignalController
 {
-    public function __construct(private AcceptSignalInbox $acceptance, private SignalsIngestionRequestValidator $validator) {}
+    public function __construct(
+        private AcceptSignalInbox $acceptance,
+        private SignalsIngestionRequestValidator $validator,
+        private HttpRequestSessionMetadata $sessionMetadata,
+    ) {}
 
     public function browser(Request $request): JsonResponse
     {
@@ -58,6 +63,14 @@ final readonly class BatchSignalController
                     : SignalEventInput::browser($event, deferred: true);
             } catch (ValidationException | InvalidArgumentException) {
                 $receipts[$index] = ['index' => $index, 'status' => 'rejected', 'code' => 'invalid_event'];
+            }
+        }
+
+        if (! $trusted && $payloads !== []) {
+            $captured = $this->sessionMetadata->capture($request);
+
+            foreach ($payloads as $index => $payload) {
+                $payloads[$index] = $this->sessionMetadata->applyToBrowserPayload($payload, $captured);
             }
         }
 

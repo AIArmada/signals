@@ -36,11 +36,11 @@ final readonly class ResolveBrowserProperty implements BrowserPropertyResolver
         $cacheKey = self::cacheKey();
 
         return $this->cache->rememberBrowserProperty($scope, $cacheKey, function () use ($owner, $scope, $cacheKey): ?BrowserProperty {
-            $property = OwnerCache::remember(
+            $cached = OwnerCache::remember(
                 $owner,
                 $cacheKey,
                 self::CACHE_TTL_SECONDS,
-                function () use ($owner, $scope): ?BrowserProperty {
+                function () use ($owner, $scope): ?array {
                     $loaded = $this->properties->resolveConfiguredForOwner($owner, 'browser');
 
                     if (! $loaded instanceof TrackedProperty) {
@@ -49,11 +49,18 @@ final readonly class ResolveBrowserProperty implements BrowserPropertyResolver
 
                     $this->cache->putTrackedProperty($scope, $loaded);
 
-                    return new BrowserProperty((string) $loaded->getKey(), $loaded->write_key);
+                    return [
+                        'id' => (string) $loaded->getKey(),
+                        'write_key' => $loaded->write_key,
+                    ];
                 },
             );
 
-            return $property instanceof BrowserProperty ? $property : null;
+            if (! is_array($cached)) {
+                return null;
+            }
+
+            return new BrowserProperty($cached['id'], $cached['write_key']);
         });
     }
 

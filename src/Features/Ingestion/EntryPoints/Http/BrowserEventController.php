@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\EntryPoints\Http;
 
 use AIArmada\Signals\Features\Ingestion\Actions\IngestSignalEvent;
+use AIArmada\Signals\Features\Ingestion\Support\HttpRequestSessionMetadata;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
@@ -13,6 +14,7 @@ final readonly class BrowserEventController
     public function __construct(
         private IngestSignalEvent $action,
         private SignalsIngestionRequestValidator $requestValidator,
+        private HttpRequestSessionMetadata $sessionMetadata,
     ) {}
 
     public function __invoke(Request $request): JsonResponse
@@ -25,6 +27,7 @@ final readonly class BrowserEventController
             eventName: (string) $payload['event_name'],
         );
         $trackedProperty = $this->requestValidator->resolveTrackedProperty($request, (string) $payload['write_key']);
+        $payload = $this->sessionMetadata->applyToBrowserPayload($payload, $this->sessionMetadata->capture($request));
         $event = $this->action->handle($trackedProperty, $payload, trusted: false);
 
         return response()->json([

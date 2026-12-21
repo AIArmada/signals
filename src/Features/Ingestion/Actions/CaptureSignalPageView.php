@@ -36,6 +36,8 @@ final readonly class CaptureSignalPageView
             'url' => $payload['url'] ?? null,
             'referrer' => $payload['referrer'] ?? null,
             'country_code' => $payload['country_code'] ?? null,
+            'country_source' => $payload['country_source'] ?? null,
+            'ip_address' => $payload['ip_address'] ?? null,
             'device_type' => $payload['device_type'] ?? null,
             'device_brand' => $payload['device_brand'] ?? null,
             'device_model' => $payload['device_model'] ?? null,

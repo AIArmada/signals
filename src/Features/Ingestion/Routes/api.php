@@ -11,15 +11,23 @@ use AIArmada\Signals\Features\Ingestion\EntryPoints\Http\Middleware\VerifyTruste
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Http\PageViewController;
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Http\TrustedOutcomeController;
 use Illuminate\Cookie\Middleware\EncryptCookies;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Route;
 
-Route::middleware(config('signals.http.middleware', ['api']))
-    ->prefix(config('signals.http.prefix', 'api/signals'))
+$middleware = Arr::wrap(config('signals.http.middleware', ['api']));
+$analyticsMiddleware = Arr::wrap(config('signals.http.analytics_middleware') ?? $middleware);
+$prefix = config('signals.http.prefix', 'api/signals');
+
+Route::middleware([...$analyticsMiddleware, 'auth', 'throttle:60,1'])
+    ->prefix($prefix)
     ->group(function (): void {
         Route::post('/analytics/query', AnalyticsQueryController::class)
-            ->middleware(['auth', 'throttle:60,1'])
             ->name('signals.analytics.query');
+    });
 
+Route::middleware($middleware)
+    ->prefix($prefix)
+    ->group(function (): void {
         $browserMiddleware = config('signals.integrations.browser.consent.enabled', false)
             ? [EncryptCookies::class, 'throttle:signals-collect']
             : ['throttle:signals-collect'];

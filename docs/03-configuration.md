@@ -311,6 +311,8 @@ Each integration is independently toggled. `browser`, `cart`, and `filament_cart
     'auto_register_middleware' => true,
     'middleware_group' => 'web',
     'auto_inject' => true,
+    'exclude_paths' => [],
+    'exclude_routes' => [],
     'consent' => [
         'enabled' => false,
         'view' => 'signals::browser-consent',
@@ -360,6 +362,7 @@ Each integration is independently toggled. `browser`, `cart`, and `filament_cart
 Browser integration controls:
 
 - middleware bootstrapping for browser cookies and session state
+- optional path (`exclude_paths` via `$request->is(...)`) and named route (`exclude_routes` via `$request->routeIs(...)`) exclusions that skip both cookie bootstrapping and tracker injection
 - optional automatic tracker injection into successful `GET` HTML responses
 - serialization of active `SignalInteractionRule` definitions into the browser tracker payload
 - default cookie names and lifetimes
@@ -486,15 +489,16 @@ Browser property resolution selects the configured `tracked_property.id` (when s
 
 ```php
 'http' => [
-    'prefix'            => 'api/signals',
-    'middleware'        => ['api'],
-    'tracker_script'    => 'tracker.js',
-    'analytics_enabled' => false,
-    'exports_enabled'   => false,
+    'prefix'               => 'api/signals',
+    'middleware'           => ['api'],
+    'analytics_middleware' => null,
+    'tracker_script'       => 'tracker.js',
+    'analytics_enabled'    => false,
+    'exports_enabled'      => false,
 ],
 ```
 
-`prefix` is the base path for all ingestion and tracker endpoints. `tracker_script` is the filename served at `{prefix}/{tracker_script}`. Override `middleware` to add rate limiting or custom guards. `analytics_enabled` controls the authenticated analytics query API and `exports_enabled` controls report export endpoints; both stay disabled unless the host resolves owner context and grants the documented report abilities.
+`prefix` is the base path for all ingestion and tracker endpoints. `tracker_script` is the filename served at `{prefix}/{tracker_script}`. Override `middleware` to add rate limiting or custom guards. Set `analytics_middleware` to apply a dedicated middleware stack to `/analytics/*` routes (defaults to `middleware` when `null`) without affecting `tracker.js` or `/collect/*`. `analytics_enabled` controls the authenticated analytics query API and `exports_enabled` controls HTTP report export endpoints; both stay disabled unless the host resolves owner context and grants the documented report abilities.
 
 ## Retention
 

@@ -333,6 +333,8 @@ return [
             'auto_register_middleware' => true,
             'middleware_group' => 'web',
             'auto_inject' => true,
+            'exclude_paths' => [],
+            'exclude_routes' => [],
             'consent' => ['enabled' => false, 'view' => 'signals::browser-consent'],
             'engagement' => ['enabled' => true],
             'heatmaps' => ['enabled' => false],
@@ -464,6 +466,7 @@ return [
     'http' => [
         'prefix' => 'api/signals',
         'middleware' => ['api'],
+        'analytics_middleware' => null,
         'tracker_script' => 'tracker.js',
         'analytics_enabled' => false,
         'exports_enabled' => false,
