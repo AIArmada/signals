@@ -17,8 +17,8 @@ return new class extends Migration
             $table->uuid('id')->primary();
             $table->uuid('tracked_property_id');
             $table->nullableUuidMorphs('owner');
-            $table->uuid('consent_id')->index();
-            $table->string('consent_revision', 64);
+            $table->uuid('consent_id')->nullable()->index();
+            $table->string('consent_revision', 64)->nullable();
             $table->string('ingestion_source', 16);
             $table->string('idempotency_key');
             $table->jsonb('payload')->nullable();
