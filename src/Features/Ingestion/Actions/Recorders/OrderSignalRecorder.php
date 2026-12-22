@@ -149,20 +149,20 @@ final class OrderSignalRecorder
     {
         $payload = json_encode(
             ['order' => $orderKey, 'gateway' => $gateway, 'transaction' => $transactionId],
-            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
         );
 
-        return 'order-paid:' . hash('sha256', (string) $payload);
+        return 'order-paid:' . hash('sha256', $payload);
     }
 
     private function refundedIdempotencyKey(string $orderKey, string $refundId): string
     {
         $payload = json_encode(
             ['order' => $orderKey, 'refund' => $refundId],
-            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+            JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR
         );
 
-        return 'order-refunded:' . hash('sha256', (string) $payload);
+        return 'order-refunded:' . hash('sha256', $payload);
     }
 
     private function cartId(Model $order): ?string
