@@ -492,13 +492,14 @@ Browser property resolution selects the configured `tracked_property.id` (when s
     'prefix'               => 'api/signals',
     'middleware'           => ['api'],
     'analytics_middleware' => null,
+    'analytics_guard'      => null,
     'tracker_script'       => 'tracker.js',
     'analytics_enabled'    => false,
     'exports_enabled'      => false,
 ],
 ```
 
-`prefix` is the base path for all ingestion and tracker endpoints. `tracker_script` is the filename served at `{prefix}/{tracker_script}`. Override `middleware` to add rate limiting or custom guards. Set `analytics_middleware` to apply a dedicated middleware stack to `/analytics/*` routes (defaults to `middleware` when `null`) without affecting `tracker.js` or `/collect/*`. `analytics_enabled` controls the authenticated analytics query API and `exports_enabled` controls HTTP report export endpoints; both stay disabled unless the host resolves owner context and grants the documented report abilities.
+`prefix` is the base path for all ingestion and tracker endpoints. `tracker_script` is the filename served at `{prefix}/{tracker_script}`. Override `middleware` to add rate limiting or custom guards. Set `analytics_middleware` to apply a dedicated middleware stack to `/analytics/*` routes (defaults to `middleware` when `null`) without affecting `tracker.js` or `/collect/*`. Set `analytics_guard` to a guard name string, a list of guard names checked in order, or `null` to use Laravel's default guard; unauthenticated requests return JSON `401` (`{"message":"Unauthenticated."}`) with `Cache-Control: private, no-store` directly instead of redirecting to a `login` route. `analytics_enabled` controls the authenticated analytics query API and `exports_enabled` controls HTTP report export endpoints; both stay disabled unless the host resolves owner context and grants the documented report abilities. Disabled flags return JSON `404` (`{"message":"Not Found."}`) with `Cache-Control: private, no-store` before authentication middleware runs. Rebuild Laravel's route cache after changing `analytics_middleware` (it is bound at route registration); `analytics_guard`, `analytics_enabled`, and `exports_enabled` are evaluated at runtime.
 
 ## Retention
 

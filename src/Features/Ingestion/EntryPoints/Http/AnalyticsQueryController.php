@@ -17,7 +17,6 @@ final class AnalyticsQueryController
 {
     public function __invoke(Request $request, AnalyticsRead $analytics): JsonResponse
     {
-        abort_unless(config('signals.http.analytics_enabled', false), 404);
         Gate::authorize(SignalPermission::ReportView);
         abort_if(mb_strlen($request->getContent(), '8bit') > 32768, 413);
 

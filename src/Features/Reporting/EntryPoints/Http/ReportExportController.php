@@ -65,7 +65,6 @@ final class ReportExportController
 
     private function authorize(Request $request): Model
     {
-        abort_unless(config('signals.http.exports_enabled', false), 404);
         Gate::authorize(SignalPermission::ReportView);
         Gate::authorize(SignalPermission::ReportExport);
         $user = $request->user();

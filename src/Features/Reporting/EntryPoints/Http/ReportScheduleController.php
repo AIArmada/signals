@@ -48,7 +48,6 @@ final class ReportScheduleController
 
     private function authorize(Request $request): Model
     {
-        abort_unless(config('signals.http.exports_enabled', false), 404);
         Gate::authorize(SignalPermission::ReportView);
         Gate::authorize(SignalPermission::ReportExport);
         Gate::authorize(SignalPermission::ReportSchedule);

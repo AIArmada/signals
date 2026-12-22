@@ -467,6 +467,7 @@ return [
         'prefix' => 'api/signals',
         'middleware' => ['api'],
         'analytics_middleware' => null,
+        'analytics_guard' => null,
         'tracker_script' => 'tracker.js',
         'analytics_enabled' => false,
         'exports_enabled' => false,

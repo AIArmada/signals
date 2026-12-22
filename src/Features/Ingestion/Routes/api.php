@@ -10,6 +10,8 @@ use AIArmada\Signals\Features\Ingestion\EntryPoints\Http\IdentifyController;
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Http\Middleware\VerifyTrustedSignalSignature;
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Http\PageViewController;
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Http\TrustedOutcomeController;
+use AIArmada\Signals\Support\Http\Middleware\AuthenticateSignalsAnalytics;
+use AIArmada\Signals\Support\Http\Middleware\EnsureSignalsHttpFeatureEnabled;
 use Illuminate\Cookie\Middleware\EncryptCookies;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Facades\Route;
@@ -18,7 +20,12 @@ $middleware = Arr::wrap(config('signals.http.middleware', ['api']));
 $analyticsMiddleware = Arr::wrap(config('signals.http.analytics_middleware') ?? $middleware);
 $prefix = config('signals.http.prefix', 'api/signals');
 
-Route::middleware([...$analyticsMiddleware, 'auth', 'throttle:60,1'])
+Route::middleware([
+    EnsureSignalsHttpFeatureEnabled::for(EnsureSignalsHttpFeatureEnabled::ANALYTICS),
+    ...$analyticsMiddleware,
+    AuthenticateSignalsAnalytics::class,
+    'throttle:60,1',
+])
     ->prefix($prefix)
     ->group(function (): void {
         Route::post('/analytics/query', AnalyticsQueryController::class)
