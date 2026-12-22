@@ -114,19 +114,19 @@ final readonly class PrepareSignalEvent
      * @param  list<string>  $acceptedMarketingKeys
      * @return array<string, mixed>
      */
-    public function restrict(array $payload, SignalConsent $grant, string $source, array $acceptedMarketingKeys = [], ?CarbonImmutable $now = null): array
+    public function restrict(array $payload, ?SignalConsent $grant, string $source, array $acceptedMarketingKeys = [], ?CarbonImmutable $now = null): array
     {
         $now ??= CarbonImmutable::now();
 
-        if (in_array($payload['event_name'] ?? null, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true) && (! config('signals.integrations.browser.heatmaps.enabled', false) || ! $grant->allows('experience_recording', $now))) {
+        if (in_array($payload['event_name'] ?? null, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true) && (! config('signals.integrations.browser.heatmaps.enabled', false) || $grant === null || ! $grant->allows('experience_recording', $now))) {
             throw new SignalConsentDenied;
         }
 
-        if (! $grant->allows('identity_linkage', $now)) {
+        if ($grant === null || ! $grant->allows('identity_linkage', $now)) {
             unset($payload['external_id'], $payload['email'], $payload['traits']);
         }
 
-        if (! $grant->allows('marketing', $now)) {
+        if ($grant === null || ! $grant->allows('marketing', $now)) {
             foreach (['source', 'medium', 'campaign', 'content', 'term', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'referrer'] as $field) {
                 unset($payload[$field]);
             }

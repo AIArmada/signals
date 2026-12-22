@@ -65,6 +65,10 @@ final readonly class CaptureSignalGeolocation
                     return null;
                 }
 
+                if ($grant === null) {
+                    return null;
+                }
+
                 $session = SignalSession::query()
                     ->where('consent_id', $grant->id)
                     ->where('session_identifier', $sessionIdentifier)

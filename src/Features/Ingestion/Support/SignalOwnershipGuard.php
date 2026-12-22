@@ -222,9 +222,14 @@ final class SignalOwnershipGuard
                 throw new AuthorizationException('Invalid telemetry reference: ' . $attribute);
             }
 
-            $reference = $class::query()->withoutOwnerScope()->whereKey($id)
-                ->where('tracked_property_id', $propertyId)
-                ->where('consent_id', $model->getAttribute('consent_id'));
+            $consentId = $model->getAttribute('consent_id');
+            $reference = $class::query()->withoutOwnerScope()->whereKey($id)->where('tracked_property_id', $propertyId);
+
+            if ($consentId === null) {
+                $reference->whereNull('consent_id');
+            } else {
+                $reference->where('consent_id', $consentId);
+            }
 
             if ($scoped) {
                 $reference->forOwner($owner, includeGlobal: false);

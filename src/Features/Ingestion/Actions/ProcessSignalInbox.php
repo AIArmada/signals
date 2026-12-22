@@ -57,7 +57,7 @@ final readonly class ProcessSignalInbox
         $counts = ['processed' => 0, 'discarded' => 0, 'retried' => 0, 'quarantined' => 0, 'skipped' => 0];
         /** @var array<string, list<string>> $excludedByProperty */
         $excludedByProperty = [];
-        /** @var array<string, array<string, array{consent_id: string, anonymous_id: string}>> $excludedActorsByProperty */
+        /** @var array<string, array<string, array{consent_id: string|null, anonymous_id: string}>> $excludedActorsByProperty */
         $excludedActorsByProperty = [];
         /** @var array<string, int> $skipPassesByProperty */
         $skipPassesByProperty = [];
@@ -179,11 +179,18 @@ final readonly class ProcessSignalInbox
         return $candidate->getConnection()->transaction(function () use ($candidate): int {
             $property = TrackedProperty::query()->forOwner()->whereKey($candidate->tracked_property_id)->sharedLock()->firstOrFail();
             $consentValid = true;
+            $hasProof = $candidate->consent_id !== null && $candidate->consent_revision !== null;
+            $isAnonymous = $candidate->consent_id === null && $candidate->consent_revision === null;
 
-            try {
-                $this->consent->lock($property, [], proof: new ConsentProof($candidate->consent_id, (string) $candidate->consent_revision));
-            } catch (SignalConsentDenied) {
+            if (! $hasProof && ! $isAnonymous) {
                 $consentValid = false;
+            } else {
+                try {
+                    $proof = $hasProof ? new ConsentProof((string) $candidate->consent_id, (string) $candidate->consent_revision) : null;
+                    $this->consent->lock($property, [], proof: $proof);
+                } catch (SignalConsentDenied) {
+                    $consentValid = false;
+                }
             }
 
             $row = SignalInbox::query()->forOwner()->whereKey($candidate->id)->where('status', 'quarantined')->lockForUpdate()->first();
@@ -206,8 +213,8 @@ final readonly class ProcessSignalInbox
 
     /**
      * @param  list<string>  $excluded
-     * @param  array<string, array{consent_id: string, anonymous_id: string}>  $excludedActors
-     * @return array{results: list<array{status: 'processed'|'discarded'|'quarantined'|'skipped'|'retried', receipt_id: string}>, contended_actors: array<string, array{consent_id: string, anonymous_id: string}>, exhausted: bool}
+     * @param  array<string, array{consent_id: string|null, anonymous_id: string}>  $excludedActors
+     * @return array{results: list<array{status: 'processed'|'discarded'|'quarantined'|'skipped'|'retried', receipt_id: string}>, contended_actors: array<string, array{consent_id: string|null, anonymous_id: string}>, exhausted: bool}
      */
     private function processChunk(string $propertyId, int $limit, array $excluded, array $excludedActors, ?string $onlyReceiptId = null): array
     {
@@ -239,19 +246,40 @@ final readonly class ProcessSignalInbox
                 }
 
                 if ($excludedActors !== []) {
-                    $pairs = [];
-                    $pairBindings = [];
+                    $nullConsentAnonIds = [];
+                    $consentedActors = [];
 
                     foreach ($excludedActors as $actor) {
-                        $pairs[] = '(CAST(? AS uuid), CAST(? AS text))';
-                        $pairBindings[] = $actor['consent_id'];
-                        $pairBindings[] = $actor['anonymous_id'];
+                        if ($actor['consent_id'] === null) {
+                            $nullConsentAnonIds[] = $actor['anonymous_id'];
+                        } else {
+                            $consentedActors[] = $actor;
+                        }
                     }
 
-                    $query->whereRaw(
-                        "(payload->>'anonymous_id' IS NULL OR (consent_id, payload->>'anonymous_id') NOT IN (" . implode(', ', $pairs) . '))',
-                        $pairBindings,
-                    );
+                    if ($nullConsentAnonIds !== []) {
+                        $placeholders = implode(', ', array_fill(0, count($nullConsentAnonIds), 'CAST(? AS text)'));
+                        $query->whereRaw(
+                            "(payload->>'anonymous_id' IS NULL OR NOT (consent_id IS NULL AND payload->>'anonymous_id' IN ({$placeholders})))",
+                            $nullConsentAnonIds,
+                        );
+                    }
+
+                    if ($consentedActors !== []) {
+                        $pairs = [];
+                        $pairBindings = [];
+
+                        foreach ($consentedActors as $actor) {
+                            $pairs[] = '(CAST(? AS uuid), CAST(? AS text))';
+                            $pairBindings[] = $actor['consent_id'];
+                            $pairBindings[] = $actor['anonymous_id'];
+                        }
+
+                        $query->whereRaw(
+                            "(payload->>'anonymous_id' IS NULL OR consent_id IS NULL OR (consent_id, payload->>'anonymous_id') NOT IN (" . implode(', ', $pairs) . '))',
+                            $pairBindings,
+                        );
+                    }
                 }
 
                 $candidateWindow = min(256, max($limit * 4, 64));
@@ -263,16 +291,29 @@ final readonly class ProcessSignalInbox
                     return ['results' => [], 'contended_actors' => [], 'exhausted' => true];
                 }
 
+                /** @var array<string, ConsentProof|null> $proofs */
                 $proofs = [];
+                /** @var list<string> $invalidProofIds */
+                $invalidProofIds = [];
 
                 foreach ($candidates as $candidateRow) {
-                    $proofs[$candidateRow->id] = new ConsentProof($candidateRow->consent_id, (string) $candidateRow->consent_revision);
+                    if ($candidateRow->consent_id === null && $candidateRow->consent_revision === null) {
+                        $proofs[$candidateRow->id] = null;
+                    } elseif ($candidateRow->consent_id !== null && $candidateRow->consent_revision !== null) {
+                        $proofs[$candidateRow->id] = new ConsentProof($candidateRow->consent_id, $candidateRow->consent_revision);
+                    } else {
+                        $invalidProofIds[] = (string) $candidateRow->id;
+                    }
                 }
 
                 if (! $property->is_active) {
-                    $resolved = ['valid' => [], 'deferred' => [], 'discardable' => array_keys($proofs)];
+                    $resolved = ['valid' => [], 'deferred' => [], 'discardable' => [...array_keys($proofs), ...$invalidProofIds]];
                 } else {
                     $resolved = $this->consent->resolveLockedProofBatch($property, $proofs);
+
+                    if ($invalidProofIds !== []) {
+                        $resolved['discardable'] = [...$resolved['discardable'], ...$invalidProofIds];
+                    }
                 }
 
                 $skippedResults = [];
@@ -335,7 +376,7 @@ final readonly class ProcessSignalInbox
                 $grants = array_intersect_key($resolved['valid'], array_flip($claimedIds));
                 $owner = OwnerContext::fromTypeAndId($property->owner_type, $property->owner_id);
 
-                /** @var array{results: list<array{status: 'processed'|'discarded'|'quarantined'|'skipped'|'retried', receipt_id: string}>, contended_actors: array<string, array{consent_id: string, anonymous_id: string}>} $batchOutcome */
+                /** @var array{results: list<array{status: 'processed'|'discarded'|'quarantined'|'skipped'|'retried', receipt_id: string}>, contended_actors: array<string, array{consent_id: string|null, anonymous_id: string}>} $batchOutcome */
                 $batchOutcome = OwnerContext::withOwner($owner, function () use ($property, $grants, $rows, &$candidate, &$claimedIds, &$createdEvents): array {
                     return LockedSignalContext::runLockedBatch(
                         $property,
@@ -401,7 +442,7 @@ final readonly class ProcessSignalInbox
      * @param  array<string, LockedSignalContext>  $contexts
      * @param  array<int, string>  $claimedIds
      * @param  list<array{id: string, tracked_property_id: string, owner_type: string|null, owner_id: string|null}>  $createdEvents
-     * @return array{results: list<array{status: 'processed'|'discarded'|'quarantined'|'skipped'|'retried', receipt_id: string}>, contended_actors: array<string, array{consent_id: string, anonymous_id: string}>}
+     * @return array{results: list<array{status: 'processed'|'discarded'|'quarantined'|'skipped'|'retried', receipt_id: string}>, contended_actors: array<string, array{consent_id: string|null, anonymous_id: string}>}
      */
     private function processBatchWithContexts(
         TrackedProperty $property,
@@ -501,7 +542,7 @@ final readonly class ProcessSignalInbox
                 $anonymousId = $payloadsByRow[$row->id]['anonymous_id'] ?? null;
 
                 if (is_string($anonymousId)) {
-                    $anonKey = $context->consentId() . "\0" . $anonymousId;
+                    $anonKey = ($context->consentId() ?? '') . "\0" . $anonymousId;
 
                     if (! isset($anonMap[$anonKey])) {
                         $anonMap[$anonKey] = count($anonItems);
@@ -525,7 +566,7 @@ final readonly class ProcessSignalInbox
                 if (! ($anonLockResults[$anonIdx] ?? false)) {
                     $outcomes[$row->id] = ['status' => 'skipped', 'event_id' => null, 'failure' => null];
                     $actor = $anonItems[$anonIdx];
-                    $contendedActors[$actor['consent_id'] . "\0" . $actor['anonymous_id']] = $actor;
+                    $contendedActors[($actor['consent_id'] ?? '') . "\0" . $actor['anonymous_id']] = $actor;
 
                     continue;
                 }
@@ -619,9 +660,10 @@ final readonly class ProcessSignalInbox
 
         $now = CarbonImmutable::now();
         $nowIso = $now->toIso8601String();
-        /** @var list<array{row: SignalInbox, grant: SignalConsent, payload: array<string, mixed>, ingestionSource: string, sourceEventId: ?string, idempotencyKey: ?string, occurredAt: CarbonImmutable, properties: array<string, mixed>|null, propertyTypes: array<string, mixed>|null, marketingKeys: list<string>, marketing: bool, linked: bool, revenueMinor: int, refundedMinor: int, activeDuration: int, currency: string, seenAt: CarbonImmutable, traits: array<string, mixed>|null, sessionIdentifier: ?string}> $staged */
+        /** @var list<array{row: SignalInbox, grant: SignalConsent|null, payload: array<string, mixed>, ingestionSource: string, sourceEventId: ?string, idempotencyKey: ?string, occurredAt: CarbonImmutable, properties: array<string, mixed>|null, propertyTypes: array<string, mixed>|null, marketingKeys: list<string>, marketing: bool, linked: bool, revenueMinor: int, refundedMinor: int, activeDuration: int, currency: string, seenAt: CarbonImmutable, traits: array<string, mixed>|null, sessionIdentifier: ?string}> $staged */
         $staged = [];
         $neededConsentIds = [];
+        $includeNullConsent = false;
         $neededExternalIds = [];
         $neededAnonymousIds = [];
         $neededSessionIds = [];
@@ -638,7 +680,17 @@ final readonly class ProcessSignalInbox
                 $trusted = $row->ingestion_source === SignalEvent::INGESTION_SOURCE_TRUSTED;
                 $prepared = $this->prepare->prepare($property, $rawPayload, $trusted);
                 $lockedProperty = $context->property();
-                $grant = $this->consent->grantFromContext($context, $property, $prepared['payload'], new ConsentProof($row->consent_id, $row->consent_revision));
+
+                if ($row->consent_id === null && $row->consent_revision === null) {
+                    $proof = null;
+                } elseif ($row->consent_id !== null && $row->consent_revision !== null) {
+                    $proof = new ConsentProof($row->consent_id, $row->consent_revision);
+                } else {
+                    throw new SignalConsentDenied;
+                }
+
+                $grant = $this->consent->grantFromContext($context, $property, $prepared['payload'], $proof);
+                $grantId = $grant?->id;
 
                 $idempotencyKey = $prepared['idempotencyKey'];
                 $ingestionSource = $prepared['ingestionSource'];
@@ -647,7 +699,7 @@ final readonly class ProcessSignalInbox
                     $existing = $existingEvents[$ingestionSource . "\0" . $idempotencyKey] ?? null;
 
                     if ($existing instanceof SignalEvent) {
-                        if ($existing->consent_id !== $grant->id) {
+                        if ($existing->consent_id !== $grantId) {
                             throw new SignalConsentDenied;
                         }
 
@@ -666,8 +718,8 @@ final readonly class ProcessSignalInbox
                 $properties = $properties === [] ? null : $properties;
                 $propertyTypes = $this->propertyTypeInferrer->infer($properties);
                 $marketingKeys = $this->prepare->marketingKeys((string) $restricted['event_name'], $properties ?? [], $acceptedKeys);
-                $marketing = $grant->allows('marketing', $now);
-                $linked = $grant->allows('identity_linkage', $now);
+                $marketing = $grant !== null && $grant->allows('marketing', $now);
+                $linked = $grant !== null && $grant->allows('identity_linkage', $now);
 
                 $eventCategory = (string) ($restricted['event_category'] ?? 'custom');
                 $currency = SignalOwnershipGuard::normalizeEventCurrency(
@@ -698,7 +750,11 @@ final readonly class ProcessSignalInbox
                     ? $this->privacy->filter(is_array($restricted['traits'] ?? null) ? $restricted['traits'] : null)
                     : null;
 
-                $neededConsentIds[$grant->id] = true;
+                if ($grantId === null) {
+                    $includeNullConsent = true;
+                } else {
+                    $neededConsentIds[$grantId] = true;
+                }
 
                 if (is_string($restricted['external_id'] ?? null)) {
                     $neededExternalIds[$restricted['external_id']] = true;
@@ -749,17 +805,17 @@ final readonly class ProcessSignalInbox
         $consentIds = array_keys($neededConsentIds);
         $externalIds = array_map('strval', array_keys($neededExternalIds));
         $externalClaims = CrossTenantQuery::externalIdentityClaims($property, $externalIds);
-        $identityPool = $this->prefetchIdentities($property, $consentIds, $externalIds, array_keys($neededAnonymousIds));
+        $identityPool = $this->prefetchIdentities($property, $consentIds, $includeNullConsent, $externalIds, array_keys($neededAnonymousIds));
         $sessionClaims = [];
 
         foreach ($staged as $item) {
             if ($item['sessionIdentifier'] !== null) {
-                $sessionClaims[] = ['consent_id' => $item['grant']->id, 'session_identifier' => $item['sessionIdentifier']];
+                $sessionClaims[] = ['consent_id' => $item['grant']?->id, 'session_identifier' => $item['sessionIdentifier']];
             }
         }
 
         CrossTenantQuery::lockSessionIdentities($property, $sessionClaims);
-        $sessionPool = $this->prefetchSessions($property, $consentIds, array_keys($neededSessionIds));
+        $sessionPool = $this->prefetchSessions($property, $consentIds, $includeNullConsent, array_keys($neededSessionIds));
         $bouncedSessionIds = [];
 
         foreach ($sessionPool['by_id'] as $sessionId => $sessionState) {
@@ -793,7 +849,8 @@ final readonly class ProcessSignalInbox
             $payload = $item['payload'];
 
             try {
-                $existingSession = $item['sessionIdentifier'] === null ? null : ($sessionPool['by_key'][$grant->id . "\0" . $item['sessionIdentifier']] ?? null);
+                $consentKey = $grant === null ? '' : $grant->id;
+                $existingSession = $item['sessionIdentifier'] === null ? null : ($sessionPool['by_key'][$consentKey . "\0" . $item['sessionIdentifier']] ?? null);
                 $requiredIdentity = $existingSession === null ? null : ($sessionPool['by_id'][$existingSession]['signal_identity_id'] ?? null);
                 $identityId = $this->resolveStagedIdentity(
                     $property,
@@ -893,7 +950,7 @@ final readonly class ProcessSignalInbox
                 $eventRows[] = [
                     'id' => $eventId,
                     'tracked_property_id' => $property->id,
-                    'consent_id' => $grant->id,
+                    'consent_id' => $grant?->id,
                     'signal_session_id' => $sessionId,
                     'signal_identity_id' => $identityId,
                     'owner_type' => $property->owner_type,
@@ -971,16 +1028,26 @@ final readonly class ProcessSignalInbox
      * @param  list<string>  $anonymousIds
      * @return array{by_id: array<string, array<string, mixed>>, by_external: array<string, array<string, string>>, by_anonymous: array<string, string>}
      */
-    private function prefetchIdentities(TrackedProperty $property, array $consentIds, array $externalIds, array $anonymousIds): array
+    private function prefetchIdentities(TrackedProperty $property, array $consentIds, bool $includeNullConsent, array $externalIds, array $anonymousIds): array
     {
         $pool = ['by_id' => [], 'by_external' => [], 'by_anonymous' => []];
 
-        if ($consentIds === [] || ($externalIds === [] && $anonymousIds === [])) {
+        if (($consentIds === [] && ! $includeNullConsent) || ($externalIds === [] && $anonymousIds === [])) {
             return $pool;
         }
 
         $rows = CrossTenantQuery::identitiesForProperty($property)
-            ->whereIn('consent_id', $consentIds)
+            ->where(static function ($consentMatch) use ($consentIds, $includeNullConsent): void {
+                if ($consentIds !== []) {
+                    $consentMatch->whereIn('consent_id', $consentIds);
+
+                    if ($includeNullConsent) {
+                        $consentMatch->orWhereNull('consent_id');
+                    }
+                } else {
+                    $consentMatch->whereNull('consent_id');
+                }
+            })
             ->where(static function ($match) use ($externalIds, $anonymousIds): void {
                 if ($externalIds !== []) {
                     $match->whereIn('external_id', $externalIds);
@@ -1042,19 +1109,19 @@ final readonly class ProcessSignalInbox
     {
         $id = (string) $state['id'];
         $pool['by_id'][$id] = $state;
-        $consentId = (string) $state['consent_id'];
+        $consentKey = $state['consent_id'] === null ? '' : (string) $state['consent_id'];
 
         if (is_string($state['external_id'])) {
-            $pool['by_external'][$state['external_id']][$consentId] = $id;
+            $pool['by_external'][$state['external_id']][$consentKey] = $id;
         }
 
         if (is_string($state['anonymous_id'])) {
-            $pool['by_anonymous'][$consentId . "\0" . $state['anonymous_id']] = $id;
+            $pool['by_anonymous'][$consentKey . "\0" . $state['anonymous_id']] = $id;
         }
 
         if (is_array($state['anonymous_aliases'])) {
             foreach ($state['anonymous_aliases'] as $alias) {
-                $pool['by_anonymous'][$consentId . "\0" . $alias] = $id;
+                $pool['by_anonymous'][$consentKey . "\0" . $alias] = $id;
             }
         }
     }
@@ -1069,7 +1136,7 @@ final readonly class ProcessSignalInbox
      */
     private function resolveStagedIdentity(
         TrackedProperty $property,
-        SignalConsent $grant,
+        ?SignalConsent $grant,
         array $payload,
         ?array $traits,
         CarbonImmutable $seenAt,
@@ -1089,15 +1156,17 @@ final readonly class ProcessSignalInbox
             return null;
         }
 
+        $grantId = $grant?->id;
+        $consentKey = $grantId ?? '';
         $identityId = null;
 
         if ($externalId !== null) {
             $claims = $externalClaims[$externalId] ?? [];
-            $hasOwnClaim = isset($claims[$grant->id]);
+            $hasOwnClaim = isset($claims[$consentKey]);
             $hasOtherClaim = false;
 
             foreach (array_keys($claims) as $claimant) {
-                if ($claimant !== $grant->id) {
+                if ($claimant !== $consentKey) {
                     $hasOtherClaim = true;
 
                     break;
@@ -1109,7 +1178,7 @@ final readonly class ProcessSignalInbox
             }
 
             $poolClaims = $pool['by_external'][$externalId] ?? [];
-            $identityId = $poolClaims[$grant->id] ?? null;
+            $identityId = $poolClaims[$consentKey] ?? null;
 
             if ($identityId === null && $poolClaims !== []) {
                 throw new SignalConsentDenied;
@@ -1117,7 +1186,7 @@ final readonly class ProcessSignalInbox
         }
 
         if ($identityId === null && $anonymousId !== null) {
-            $identityId = $pool['by_anonymous'][$grant->id . "\0" . $anonymousId] ?? null;
+            $identityId = $pool['by_anonymous'][$consentKey . "\0" . $anonymousId] ?? null;
         }
 
         if ($requiredIdentity !== null && $identityId !== $requiredIdentity) {
@@ -1141,7 +1210,7 @@ final readonly class ProcessSignalInbox
 
         $this->indexIdentityState($pool, [
             'id' => $newId,
-            'consent_id' => $grant->id,
+            'consent_id' => $grantId,
             'external_id' => $linked ? $externalId : null,
             'anonymous_id' => $anonymousId,
             'anonymous_aliases' => null,
@@ -1166,7 +1235,7 @@ final readonly class ProcessSignalInbox
     private function applyIdentityObservation(
         string $identityId,
         TrackedProperty $property,
-        SignalConsent $grant,
+        ?SignalConsent $grant,
         array $payload,
         ?array $traits,
         CarbonImmutable $seenAt,
@@ -1176,6 +1245,8 @@ final readonly class ProcessSignalInbox
         array &$dirtyIdentities,
     ): void {
         $state = $pool['by_id'][$identityId];
+        $grantId = $grant?->id;
+        $consentKey = $grantId ?? '';
 
         if ($linked && $state['external_id'] !== null && isset($payload['external_id']) && $state['external_id'] !== $payload['external_id']) {
             throw new SignalConsentDenied;
@@ -1186,15 +1257,14 @@ final readonly class ProcessSignalInbox
         $anonymousId = $payload['anonymous_id'] ?? null;
 
         if (is_string($anonymousId) && $state['anonymous_id'] !== $anonymousId) {
-            $cachedOtherId = $pool['by_anonymous'][$grant->id . "\0" . $anonymousId] ?? null;
+            $cachedOtherId = $pool['by_anonymous'][$consentKey . "\0" . $anonymousId] ?? null;
 
             if ($cachedOtherId !== null && $cachedOtherId !== $identityId) {
                 throw new SignalConsentDenied;
             }
 
             if ($cachedOtherId === null) {
-                $otherExists = CrossTenantQuery::identitiesForProperty($property)
-                    ->where('consent_id', $grant->id)
+                $otherExists = CrossTenantQuery::whereConsent(CrossTenantQuery::identitiesForProperty($property), $grantId)
                     ->matchingAnonymousIds([$anonymousId])
                     ->whereKeyNot($identityId)
                     ->exists();
@@ -1226,7 +1296,7 @@ final readonly class ProcessSignalInbox
         $firstSeenAt = $currentFirst === null || $seenAt->lessThan($currentFirst) ? $seenAt : $currentFirst;
         $lastSeenAt = $currentLast === null || $seenAt->greaterThan($currentLast) ? $seenAt : $currentLast;
 
-        $this->setStateField($pool['by_id'][$identityId], $dirtyIdentities, $identityId, 'consent_id', $grant->id);
+        $this->setStateField($pool['by_id'][$identityId], $dirtyIdentities, $identityId, 'consent_id', $grantId);
         $this->setStateField($pool['by_id'][$identityId], $dirtyIdentities, $identityId, 'email', $linked ? ($payload['email'] ?? $state['email']) : null);
         $this->setStateField($pool['by_id'][$identityId], $dirtyIdentities, $identityId, 'external_id', $linked ? ($payload['external_id'] ?? $state['external_id']) : null);
         $this->setStateField($pool['by_id'][$identityId], $dirtyIdentities, $identityId, 'anonymous_id', $state['anonymous_id'] ?? $anonymousId);
@@ -1243,16 +1313,26 @@ final readonly class ProcessSignalInbox
      * @param  list<string>  $sessionIdentifiers
      * @return array{by_id: array<string, array<string, mixed>>, by_key: array<string, string>}
      */
-    private function prefetchSessions(TrackedProperty $property, array $consentIds, array $sessionIdentifiers): array
+    private function prefetchSessions(TrackedProperty $property, array $consentIds, bool $includeNullConsent, array $sessionIdentifiers): array
     {
         $pool = ['by_id' => [], 'by_key' => []];
 
-        if ($consentIds === [] || $sessionIdentifiers === []) {
+        if (($consentIds === [] && ! $includeNullConsent) || $sessionIdentifiers === []) {
             return $pool;
         }
 
         $rows = CrossTenantQuery::sessionsForProperty($property)
-            ->whereIn('consent_id', $consentIds)
+            ->where(static function ($consentMatch) use ($consentIds, $includeNullConsent): void {
+                if ($consentIds !== []) {
+                    $consentMatch->whereIn('consent_id', $consentIds);
+
+                    if ($includeNullConsent) {
+                        $consentMatch->orWhereNull('consent_id');
+                    }
+                } else {
+                    $consentMatch->whereNull('consent_id');
+                }
+            })
             ->whereIn('session_identifier', $sessionIdentifiers)
             ->orderBy('id')
             ->lockForUpdate()
@@ -1269,8 +1349,9 @@ final readonly class ProcessSignalInbox
         foreach ($rows as $row) {
             $state = $this->sessionRowToState($row);
             $id = (string) $state['id'];
+            $consentKey = $state['consent_id'] === null ? '' : (string) $state['consent_id'];
             $pool['by_id'][$id] = $state;
-            $pool['by_key'][$state['consent_id'] . "\0" . $state['session_identifier']] = $id;
+            $pool['by_key'][$consentKey . "\0" . $state['session_identifier']] = $id;
         }
 
         return $pool;
@@ -1351,7 +1432,7 @@ final readonly class ProcessSignalInbox
      */
     private function resolveStagedSession(
         TrackedProperty $property,
-        SignalConsent $grant,
+        ?SignalConsent $grant,
         ?string $identityId,
         array $payload,
         string $sessionIdentifier,
@@ -1367,7 +1448,8 @@ final readonly class ProcessSignalInbox
     ): array {
         $sanitized = $this->sanitizeSessionPayload($payload, $marketing);
         $isBot = is_bool($sanitized['is_bot'] ?? null) ? $sanitized['is_bot'] : false;
-        $cacheKey = $grant->id . "\0" . $sessionIdentifier;
+        $grantId = $grant?->id;
+        $cacheKey = ($grantId ?? '') . "\0" . $sessionIdentifier;
         $existingId = $pool['by_key'][$cacheKey] ?? null;
 
         if ($existingId !== null) {
@@ -1390,7 +1472,7 @@ final readonly class ProcessSignalInbox
 
         $pool['by_id'][$newId] = [
             'id' => $newId,
-            'consent_id' => $grant->id,
+            'consent_id' => $grantId,
             'signal_identity_id' => $identityId,
             'session_identifier' => $sessionIdentifier,
             'started_at' => $startedAt,
@@ -1604,19 +1686,19 @@ final readonly class ProcessSignalInbox
                 }
             }
 
-            $grant = $item['grant'] ?? null;
-
-            if (! $grant instanceof SignalConsent || ! is_array($item['payload'] ?? null)) {
+            if ($item === null || ! is_array($item['payload'] ?? null)) {
                 throw new SignalConsentDenied;
             }
 
+            $grant = $item['grant'] ?? null;
+            $grantId = $grant instanceof SignalConsent ? $grant->id : null;
             $externalId = is_string($item['payload']['external_id'] ?? null) ? $item['payload']['external_id'] : null;
             $anonymousId = is_string($item['payload']['anonymous_id'] ?? null) ? $item['payload']['anonymous_id'] : null;
             $columns = [
                 'id', 'consent_id', 'external_id', 'anonymous_id', 'anonymous_aliases',
                 'email', 'traits', 'first_seen_at', 'last_seen_at', 'auth_user_type', 'auth_user_id',
             ];
-            $query = CrossTenantQuery::identitiesForProperty($property)->where('consent_id', $grant->id);
+            $query = CrossTenantQuery::whereConsent(CrossTenantQuery::identitiesForProperty($property), $grantId);
             $winnerRow = null;
 
             if ($externalId !== null) {
@@ -1638,18 +1720,19 @@ final readonly class ProcessSignalInbox
 
             foreach ($staged as $candidateItem) {
                 $candidateRow = $candidateItem['row'] ?? null;
-                $candidateGrant = $candidateItem['grant'] ?? null;
 
-                if (! $candidateRow instanceof SignalInbox || ! $candidateGrant instanceof SignalConsent
+                if (! $candidateRow instanceof SignalInbox
                     || ($identityIdByRow[(string) $candidateRow->id] ?? null) !== $coldId
                     || ! is_array($candidateItem['payload'] ?? null)) {
                     continue;
                 }
 
+                $candidateGrant = $candidateItem['grant'] ?? null;
+
                 $this->applyIdentityObservation(
                     $winnerId,
                     $property,
-                    $candidateGrant,
+                    $candidateGrant instanceof SignalConsent ? $candidateGrant : null,
                     $candidateItem['payload'],
                     is_array($candidateItem['traits'] ?? null) ? $candidateItem['traits'] : null,
                     $candidateItem['seenAt'] instanceof CarbonImmutable ? $candidateItem['seenAt'] : $now,
@@ -1777,15 +1860,17 @@ final readonly class ProcessSignalInbox
             }
 
             $provisional = $sessionPool['by_id'][$coldId];
+            $matched = false;
             $grant = null;
 
             foreach ($staged as $candidateItem) {
                 $candidateRow = $candidateItem['row'] ?? null;
-                $candidateGrant = $candidateItem['grant'] ?? null;
 
-                if ($candidateRow instanceof SignalInbox && $candidateGrant instanceof SignalConsent
+                if ($candidateRow instanceof SignalInbox
                     && ($sessionIdByRow[(string) $candidateRow->id] ?? null) === $coldId) {
-                    $grant = $candidateGrant;
+                    $candidateGrant = $candidateItem['grant'] ?? null;
+                    $grant = $candidateGrant instanceof SignalConsent ? $candidateGrant : null;
+                    $matched = true;
 
                     break;
                 }
@@ -1793,12 +1878,12 @@ final readonly class ProcessSignalInbox
 
             $sessionIdentifier = is_string($provisional['session_identifier'] ?? null) ? $provisional['session_identifier'] : null;
 
-            if (! $grant instanceof SignalConsent || $sessionIdentifier === null) {
+            if (! $matched || $sessionIdentifier === null) {
                 throw new SignalConsentDenied;
             }
 
-            $winnerRow = CrossTenantQuery::sessionQuery($property, $sessionIdentifier)
-                ->where('consent_id', $grant->id)
+            $grantId = $grant?->id;
+            $winnerRow = CrossTenantQuery::whereConsent(CrossTenantQuery::sessionQuery($property, $sessionIdentifier), $grantId)
                 ->lockForUpdate()
                 ->toBase()
                 ->first([
@@ -1816,7 +1901,7 @@ final readonly class ProcessSignalInbox
 
             $winnerState = $this->sessionRowToState($winnerRow);
             $winnerId = (string) $winnerState['id'];
-            $cacheKey = $grant->id . "\0" . $sessionIdentifier;
+            $cacheKey = ($grantId ?? '') . "\0" . $sessionIdentifier;
             unset($sessionPool['by_id'][$coldId]);
             $sessionPool['by_id'][$winnerId] = $winnerState;
             $sessionPool['by_key'][$cacheKey] = $winnerId;
@@ -2047,7 +2132,7 @@ final readonly class ProcessSignalInbox
                 return 'skipped';
             }
 
-            if (CrossTenantQuery::lockConsentsForShareSkipLocked($property, [$candidate->consent_id])->isEmpty()) {
+            if ($candidate->consent_id !== null && CrossTenantQuery::lockConsentsForShareSkipLocked($property, [$candidate->consent_id])->isEmpty()) {
                 return 'skipped';
             }
 

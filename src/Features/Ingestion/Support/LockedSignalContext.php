@@ -32,7 +32,7 @@ final class LockedSignalContext
 
     private function __construct(
         private readonly TrackedProperty $property,
-        private readonly SignalConsent $grant,
+        private readonly ?SignalConsent $grant,
         private readonly int $transactionLevel,
         private readonly PDO $pdo,
     ) {}
@@ -65,7 +65,7 @@ final class LockedSignalContext
     /**
      * @template TResult
      *
-     * @param  array<string, ConsentProof>  $proofs
+     * @param  array<string, ConsentProof|null>  $proofs
      * @param  Closure(array<string, self>): TResult  $callback
      * @return TResult
      */
@@ -110,7 +110,7 @@ final class LockedSignalContext
      * @param  Closure(self): TResult  $callback
      * @return TResult
      */
-    public static function runLocked(TrackedProperty $property, SignalConsent $grant, Closure $callback): mixed
+    public static function runLocked(TrackedProperty $property, ?SignalConsent $grant, Closure $callback): mixed
     {
         $connection = $property->getConnection();
         $level = $connection->transactionLevel();
@@ -131,7 +131,7 @@ final class LockedSignalContext
     /**
      * @template TResult
      *
-     * @param  array<string, SignalConsent>  $grants  receipt id => already-locked grant
+     * @param  array<string, SignalConsent|null>  $grants  receipt id => already-locked grant
      * @param  Closure(array<string, self>): TResult  $callback
      * @return TResult
      */
@@ -169,9 +169,17 @@ final class LockedSignalContext
         return clone $this->property;
     }
 
-    public function grantFor(TrackedProperty $property): SignalConsent
+    public function grantFor(TrackedProperty $property): ?SignalConsent
     {
         $this->assertActive($property);
+
+        if ($this->grant === null) {
+            if (! SignalConsentMode::current()->allowsAnonymousAnalytics()) {
+                throw new SignalConsentDenied;
+            }
+
+            return null;
+        }
 
         if (! $this->grant->allows('analytics', CarbonImmutable::now())) {
             throw new SignalConsentDenied;
@@ -180,9 +188,9 @@ final class LockedSignalContext
         return clone $this->grant;
     }
 
-    public function consentId(): string
+    public function consentId(): ?string
     {
-        return $this->grant->id;
+        return $this->grant?->id;
     }
 
     public function recordEventLock(TrackedProperty $property, string $source, string $key): void
@@ -229,7 +237,9 @@ final class LockedSignalContext
             return false;
         }
 
-        return $consentId === null || $this->grant->id === $consentId;
+        return $this->grant === null
+            ? $consentId === null
+            : ($consentId === null || $this->grant->id === $consentId);
     }
 
     public function tryLockEvent(TrackedProperty $property, string $source, string $key): bool
@@ -249,7 +259,7 @@ final class LockedSignalContext
     {
         $this->assertClaimLevel($property);
 
-        if (! CrossTenantQuery::lockAnonymousIdentity($property, $this->grant->id, $anonymousId, wait: false)) {
+        if (! CrossTenantQuery::lockAnonymousIdentity($property, $this->grant?->id, $anonymousId, wait: false)) {
             return false;
         }
 
@@ -267,11 +277,11 @@ final class LockedSignalContext
         }
     }
 
-    public function lockAnonymous(TrackedProperty $property, string $consentId, string $anonymousId): void
+    public function lockAnonymous(TrackedProperty $property, ?string $consentId, string $anonymousId): void
     {
         $this->assertActive($property);
 
-        if ($consentId !== $this->grant->id) {
+        if ($consentId !== $this->grant?->id) {
             throw new SignalConsentDenied;
         }
 

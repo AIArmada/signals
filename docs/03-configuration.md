@@ -232,18 +232,29 @@ Geolocation and reverse geocoding are independently opt-in (`enabled: false`) an
 ],
 ```
 
-### Privacy — Property Allowlist
+### Privacy — Consent Mode and Property Allowlist
 
 ```php
 // inside features
 'privacy' => [
+    'consent_mode' => 'required', // 'required' | 'anonymous_analytics'
     'property_allowlist' => [
-        'affiliate_code', 'affiliate_id', 'attribution_id',
-        'assignment_id',
+        'assignment_id', 'affiliate_code', 'affiliate_id', 'attribution_id',
         'cart_id', 'cart_identifier', 'cart_instance', 'cart_total_minor',
         'channel', 'checkout', 'checkout_session_id',
         'commission_minor', 'conversion_id', 'conversion_type',
         'currency', 'external_reference',
+        'depth_percent', 'interaction_key', 'result_count',
+        'client_origin', 'client_origin_source', 'client_platform', 'client_family', 'client_transport',
+        'surface', 'page', 'component', 'control', 'label',
+        'entity_type', 'entity_id', 'href', 'field_name', 'field_type',
+        'interaction_rule_id', 'interaction_rule_slug', 'interaction_rule_name',
+        'interaction_trigger_type', 'interaction_selector',
+        'element_tag', 'element_id', 'element_class', 'element_href',
+        'action', 'accordion_state', 'media_current_time', 'media_duration',
+        'app_version', 'app_build', 'network_type', 'screen',
+        'heatmap_cell', 'viewport_class', 'page_version',
+        'metric_name', 'metric_value', 'metric_unit', 'release_version', 'error_kind',
         'experiment_contexts', 'experiment_id', 'experiment_slug',
         'first_order', 'gateway', 'item_count', 'item_id', 'item_name',
         'items_count', 'landing_url', 'line_total_minor', 'medium',
@@ -254,13 +265,15 @@ Geolocation and reverse geocoding are independently opt-in (`enabled: false`) an
         'subtotal_minor', 'subject_key', 'subject_instance',
         'title', 'total_minor', 'total_quantity', 'transaction_id',
         'unique_item_count', 'unit_price_minor', 'value_minor',
-        'variant_code', 'variant_id',
         'voucher_code', 'voucher_id', 'voucher_name', 'voucher_type', 'voucher_value',
+        'variant_code', 'variant_id',
     ],
 ],
 ```
 
 Raw PII such as email, phone, names, and full metadata is excluded by default. Only the keys listed here are stored on `SignalEvent.properties`. Add operational fields that are safe to store; remove any that are sensitive for your use case.
+
+`consent_mode` defaults to `'required'`, which requires a live property-bound `SignalConsent` grant for all collection. Setting `consent_mode` to `'anonymous_analytics'` permits anonymous first-party analytics (page views, sessions, aggregate events, and anonymous visitor IDs with `consent_id = null` and `consent_revision = null`) only when `integrations.browser.consent.enabled` is `false`. Any invalid value or contradictory `integrations.browser.consent.enabled = true` fails closed to `'required'`. Even in `'anonymous_analytics'` mode, optional purposes (`marketing`, `identity_linkage`, `precise_location`, and `experience_recording`) remain strictly denied without a live `SignalConsent` grant, so UTMs, referrer, marketing properties, `external_id`, `email`, traits, geolocation, and heatmaps are stripped or rejected. Any request carrying an explicit consent credential (`consent_token`, `consent_revision`, query-string credential, `signals.consent_token` request attribute, or resolver-returned token) never falls back to anonymous mode and fails closed if invalid, expired, or revoked. Enabling `anonymous_analytics` removes the consent gate for baseline analytics; host operators are responsible for verifying legal compliance for their jurisdiction and disclosures.
 
 The default allowlist now includes Growth attribution keys such as `experiment_id`, `variant_id`, `assignment_id`, and `experiment_contexts`.
 

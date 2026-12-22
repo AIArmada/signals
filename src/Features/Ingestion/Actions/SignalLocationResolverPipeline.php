@@ -142,7 +142,7 @@ final class SignalLocationResolverPipeline
                         $lockedProperty = $context->property();
                         $grant = $context->grantFor($lockedProperty);
 
-                        if (! $grant->allows('precise_location', CarbonImmutable::now())) {
+                        if ($grant === null || ! $grant->allows('precise_location', CarbonImmutable::now())) {
                             return;
                         }
 

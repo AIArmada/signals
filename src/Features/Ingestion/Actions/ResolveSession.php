@@ -87,10 +87,10 @@ final readonly class ResolveSession
                 $context,
             ): SignalSession {
                 $grant = $context === null ? $this->consent->lock($trackedProperty, $payload, proof: $proof) : $this->consent->grantFromContext($context, $trackedProperty, $payload, $proof);
-                CrossTenantQuery::lockSessionIdentities($trackedProperty, [['consent_id' => $grant->id, 'session_identifier' => $sessionIdentifier]]);
-                $payload = $this->sanitize($payload, $grant->allows('marketing', CarbonImmutable::now()));
-                $locked = CrossTenantQuery::sessionQuery($trackedProperty, $sessionIdentifier)
-                    ->where('consent_id', $grant->id)
+                $grantId = $grant?->id;
+                CrossTenantQuery::lockSessionIdentities($trackedProperty, [['consent_id' => $grantId, 'session_identifier' => $sessionIdentifier]]);
+                $payload = $this->sanitize($payload, $grant !== null && $grant->allows('marketing', CarbonImmutable::now()));
+                $locked = CrossTenantQuery::whereConsent(CrossTenantQuery::sessionQuery($trackedProperty, $sessionIdentifier), $grantId)
                     ->lockForUpdate()
                     ->first();
 
@@ -107,7 +107,7 @@ final readonly class ResolveSession
 
                 $session = new SignalSession([
                     'tracked_property_id' => $trackedProperty->id,
-                    'consent_id' => $grant->id,
+                    'consent_id' => $grantId,
                     'session_identifier' => $sessionIdentifier,
                     'started_at' => $startedAt,
                 ]);
@@ -137,10 +137,10 @@ final readonly class ResolveSession
             $context,
         ): SignalSession {
             $grant = $context === null ? $this->consent->lock($trackedProperty, $payload, proof: $proof) : $this->consent->grantFromContext($context, $trackedProperty, $payload, $proof);
-            CrossTenantQuery::lockSessionIdentities($trackedProperty, [['consent_id' => $grant->id, 'session_identifier' => $sessionIdentifier]]);
-            $payload = $this->sanitize($payload, $grant->allows('marketing', CarbonImmutable::now()));
-            $session = CrossTenantQuery::sessionQuery($trackedProperty, $sessionIdentifier)
-                ->where('consent_id', $grant->id)
+            $grantId = $grant?->id;
+            CrossTenantQuery::lockSessionIdentities($trackedProperty, [['consent_id' => $grantId, 'session_identifier' => $sessionIdentifier]]);
+            $payload = $this->sanitize($payload, $grant !== null && $grant->allows('marketing', CarbonImmutable::now()));
+            $session = CrossTenantQuery::whereConsent(CrossTenantQuery::sessionQuery($trackedProperty, $sessionIdentifier), $grantId)
                 ->lockForUpdate()
                 ->firstOrFail();
 

@@ -11,9 +11,11 @@ use AIArmada\Signals\Features\Ingestion\Actions\ResolveTrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Api\ConsentTokenResolver;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Features\Ingestion\Support\SignalConsentMode;
 use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Http\Request;
 use InvalidArgumentException;
 
 /**
@@ -45,9 +47,20 @@ final class SignalRecorderSupport
 
     public function hasActiveConsent(TrackedProperty $trackedProperty, ?string $token = null): bool
     {
-        $token ??= $this->consentTokens->resolve((string) $trackedProperty->id, []);
+        $resolvedToken = $token ?? $this->consentTokens->resolve((string) $trackedProperty->id, []);
+        $request = app()->bound('request') ? app('request') : null;
+        $hasRequestCredential = $request instanceof Request
+            && ($request->query->has('consent_token')
+                || $request->query->has('consent_revision')
+                || $request->attributes->get('signals.consent_token') !== null);
 
-        if ($token === null || preg_match('/\A[a-f0-9]{64}\z/', $token) !== 1) {
+        if ($resolvedToken === null) {
+            return ! $hasRequestCredential
+                && (bool) $trackedProperty->is_active
+                && SignalConsentMode::current()->allowsAnonymousAnalytics();
+        }
+
+        if (preg_match('/\A[a-f0-9]{64}\z/', $resolvedToken) !== 1) {
             return false;
         }
 
@@ -55,7 +68,7 @@ final class SignalRecorderSupport
             ->where('tracked_property_id', $trackedProperty->id)
             ->where('owner_type', $trackedProperty->owner_type)
             ->where('owner_id', $trackedProperty->owner_id)
-            ->where('token_hash', hash('sha256', $token))
+            ->where('token_hash', hash('sha256', $resolvedToken))
             ->first();
 
         return $grant !== null && $grant->allows('analytics', CarbonImmutable::now());

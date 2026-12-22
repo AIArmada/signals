@@ -6,13 +6,13 @@
   }
 
   var writeKey = script.dataset.writeKey;
-  var consentRevision = script.dataset.consentRevision;
+  var consentRevision = script.dataset.consentRevision || null;
   var anonymousId = script.dataset.anonymousId || null;
   var sessionId = script.dataset.sessionId || null;
   var sessionStartedAt = script.dataset.sessionStartedAt || new Date().toISOString();
 
-  if (!writeKey || !consentRevision || !anonymousId || !sessionId) {
-    console.warn('Signals tracker requires write key, consent revision and identifiers.');
+  if (!writeKey || !anonymousId || !sessionId) {
+    console.warn('Signals tracker requires write key and identifiers.');
     return;
   }
 
@@ -220,7 +220,11 @@
       return;
     }
 
-    data.consent_revision = consentRevision;
+    if (consentRevision) {
+      data.consent_revision = consentRevision;
+    } else {
+      delete data.consent_revision;
+    }
     var body = JSON.stringify(data);
 
     if (navigator.sendBeacon && navigator.sendBeacon(endpointUrl, new Blob([body], { type: 'application/json' }))) {
@@ -653,12 +657,14 @@
           session_identifier: sessionId,
           latitude: position.coords.latitude,
           longitude: position.coords.longitude,
-          accuracy: position.coords.accuracy || null,
-          consent_revision: consentRevision
+          accuracy: position.coords.accuracy || null
         };
+        if (consentRevision) {
+          data.consent_revision = consentRevision;
+        }
         var attempts = 0;
         function deliver() {
-          if (!enabled || data.consent_revision !== consentRevision || ++attempts > 6 || new URL(geoEndpoint, location.href).origin !== location.origin) return;
+          if (!enabled || (data.consent_revision || null) !== (consentRevision || null) || ++attempts > 6 || new URL(geoEndpoint, location.href).origin !== location.origin) return;
           fetch(geoEndpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data), credentials: 'same-origin' }).then(function (response) {
             if (!enabled) return;
             if (response.ok) { try { sessionStorage.setItem(geoKey, '1'); } catch (error) {} }

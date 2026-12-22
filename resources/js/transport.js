@@ -51,8 +51,10 @@ export function createSignalsTransport(options) {
   }
   if (Array.isArray(options.initialQueue)) {
     var initialNow = options.now();
+    var expectedRevision = options.consentRevision || null;
     options.initialQueue.slice(0, 200).forEach(function (item) {
-      if (!item || !item.event || typeof item.event.event_name !== 'string' || typeof item.event.idempotency_key !== 'string' || item.event.idempotency_key.length > 255 || item.event.consent_revision !== options.consentRevision || ('consent_token' in item.event) || ('write_key' in item.event) || !Number.isInteger(item.attempts) || item.attempts < 0 || item.attempts >= 6 || !Number.isFinite(item.expiresAt) || item.expiresAt <= initialNow || item.expiresAt > initialNow + 300000) return;
+      var itemRevision = item && item.event && item.event.consent_revision !== undefined ? item.event.consent_revision : null;
+      if (!item || !item.event || typeof item.event.event_name !== 'string' || typeof item.event.idempotency_key !== 'string' || item.event.idempotency_key.length > 255 || itemRevision !== expectedRevision || ('consent_token' in item.event) || ('write_key' in item.event) || !Number.isInteger(item.attempts) || item.attempts < 0 || item.attempts >= 6 || !Number.isFinite(item.expiresAt) || item.expiresAt <= initialNow || item.expiresAt > initialNow + 300000) return;
       var bytes;
       try {
         bytes = byteLength(JSON.stringify(item.event));
@@ -125,7 +127,11 @@ export function createSignalsTransport(options) {
       var event = JSON.parse(JSON.stringify(data));
       delete event.write_key;
       delete event.consent_token;
-      event.consent_revision = options.consentRevision;
+      if (options.consentRevision) {
+        event.consent_revision = options.consentRevision;
+      } else {
+        delete event.consent_revision;
+      }
       event.idempotency_key = key;
       var bytes = byteLength(JSON.stringify(event));
       if (bytes > 24000) {

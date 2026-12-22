@@ -51,11 +51,11 @@ final class SignalsTrackerRenderer implements TrackerMarkup
             return '';
         }
 
-        $revision = $this->consent->revision($trackedProperty->id);
-
-        if ($revision === null) {
+        if (! $this->consent->allows($trackedProperty->id)) {
             return '';
         }
+
+        $revision = $this->consent->revision($trackedProperty->id);
 
         $context = $this->browserContextManager->current($request)
             ?? $this->browserContextManager->resolveOrCreate($request);

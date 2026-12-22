@@ -6,7 +6,9 @@ title: Usage
 
 ## Consent and subject lifecycle
 
-All collection requires current property-bound analytics consent, including trusted server outcomes. Write keys and signatures are separate authentication controls, not consent.
+By default (`signals.features.privacy.consent_mode = 'required'`), all collection requires current property-bound analytics consent, including trusted server outcomes. Write keys and signatures are separate authentication controls, not consent.
+
+When `signals.features.privacy.consent_mode` is set to `'anonymous_analytics'` and `signals.integrations.browser.consent.enabled` is `false`, baseline anonymous analytics may be collected without a `SignalConsent` grant (`consent_id` and `consent_revision` are stored as `null` across inbox receipts, identities, sessions, and events). Optional purposes (`marketing`, `identity_linkage`, `precise_location`, and `experience_recording`) stay strictly denied without a live grant, and any explicit consent credential (`consent_token`, `consent_revision`, query parameter, `signals.consent_token` attribute, or non-null resolver token) always validates strictly without falling back to anonymous mode. Switching back to `'required'` discards queued anonymous inbox items on processing. Operators choosing `'anonymous_analytics'` accept the legal/privacy tradeoff of collecting baseline analytics without an opt-in consent gate.
 
 The host application owns the consent UI, subject authentication, authorization and secure session storage. After an explicit user decision, call the owner-scoped actions from authorized server code:
 
@@ -348,10 +350,14 @@ Add a tracking attribute directly to any element in your Blade templates:
 - `client_platform` — detected OS (`ios`, `android`, `macos`, `windows`, `linux`, `web`)
 - `client_family` — `"mobile"`, `"desktop"`, or `"web"`
 - `client_transport` — `"web"`
+- `component` — from `data-signal-component` (or nearest ancestor)
+- `control` — from `data-signal-control`, `name`, or `id`
 - `label` — explicit non-sensitive `data-signal-label`
-- `href` — on `<a>` elements
+- `entity_type` — from `data-signal-entity-type`
+- `entity_id` — from `data-signal-entity-id`
+- `href` — on `<a>` elements (origin and pathname only)
 
-Change events may include `field_name` and `field_type`, but never input values.
+Change events may include `field_name` and `field_type`, but never input values. Rule-based interactions include `interaction_rule_id`, `interaction_rule_slug`, `interaction_rule_name`, `interaction_trigger_type`, `interaction_selector`, `element_tag`, `element_id`, `element_class`, `element_href`, `action`, `accordion_state`, `media_current_time`, and `media_duration`. These tracker-owned metadata keys are included in the default `signals.features.privacy.property_allowlist`; custom keys supplied via `data-signal-props` remain allowlist-gated and are still subject to recursive PII filtering and URL/path sanitization.
 
 ## Server-Side Event Recording
 

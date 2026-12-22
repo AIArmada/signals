@@ -15,8 +15,8 @@ use Illuminate\Database\Eloquent\Model;
  * @property string $tracked_property_id
  * @property string|null $owner_type
  * @property string|null $owner_id
- * @property string $consent_id
- * @property string $consent_revision
+ * @property string|null $consent_id
+ * @property string|null $consent_revision
  * @property string $ingestion_source
  * @property string $idempotency_key
  * @property array<string, mixed>|null $payload

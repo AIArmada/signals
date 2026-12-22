@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 return [
     'files' => [
-        'tracker.js' => 'a45e10a4d4c57a480b3829658ce17e58154d213715d9fafebd0c82407771149e',
-        'transport.js' => 'f5abb9f4fc6c81eff960850e295844020833c5596314faf4172a02a5177652ac',
+        'tracker.js' => '9878f82798ce4ab381aba83accb32d4073bde9d0b008404bb0b05898ff0c0a11',
+        'transport.js' => '9a3b25a16104afccbd2259b19dd0f51f834beb13243ab1aecd5521a4e440ed75',
         'performance.js' => 'c90e3e8b67e5e1768bbc6db88f06e68d7c9de0e0e978bef89217b699789be02d',
         'engagement.js' => '5b3db70b73264439e4405ccd9bf37d19bca2ec0b1f09dbdbf5ae0939b914c249',
     ],
-    'fingerprint' => 'de230bc20c295645fa9f3dc6f4591b87a167be39ef1bcf1436185c65d6d6dc80',
+    'fingerprint' => 'd2713465c26910dcf0d95452c04f908f12a2faece3cc65bbdb381a6d116ce8b6',
 ];

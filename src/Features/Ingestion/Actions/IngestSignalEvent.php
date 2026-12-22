@@ -74,13 +74,14 @@ final readonly class IngestSignalEvent
                 $record = function (LockedSignalContext $context) use ($trackedProperty, $payload, $ingestionSource, $sourceEventId, $idempotencyKey, $occurredAt, $revenueMinor, $refundedMinor, $activeDuration, $currency, $proof): SignalEvent {
                     $lockedProperty = $context->property();
                     $grant = $this->consent->grantFromContext($context, $trackedProperty, $payload, $proof);
+                    $grantId = $grant?->id;
 
                     if ($idempotencyKey !== null) {
                         $context->lockEvent($trackedProperty, $ingestionSource, $idempotencyKey);
                         $existing = CrossTenantQuery::findExistingEvent($trackedProperty, $ingestionSource, $idempotencyKey);
 
                         if ($existing instanceof SignalEvent) {
-                            if ($existing->consent_id !== $grant->id) {
+                            if ($existing->consent_id !== $grantId) {
                                 throw new SignalConsentDenied;
                             }
 
@@ -92,7 +93,7 @@ final readonly class IngestSignalEvent
                                 ->where('ingestion_source', $ingestionSource)->where('idempotency_key', $idempotencyKey)->first();
 
                             if ($receipt !== null) {
-                                if ($receipt->consent_id !== $grant->id || $receipt->owner_type !== $trackedProperty->owner_type || $receipt->owner_id !== $trackedProperty->owner_id) {
+                                if ($receipt->consent_id !== $grantId || $receipt->owner_type !== $trackedProperty->owner_type || $receipt->owner_id !== $trackedProperty->owner_id) {
                                     throw new SignalConsentDenied;
                                 }
 
@@ -110,7 +111,7 @@ final readonly class IngestSignalEvent
                     $properties = $properties === [] ? null : $properties;
                     $propertyTypes = $this->propertyTypeInferrer->infer($properties);
                     $marketingKeys = $this->prepare->marketingKeys((string) $payload['event_name'], $properties ?? [], $acceptedKeys);
-                    $marketing = $grant->allows('marketing', CarbonImmutable::now());
+                    $marketing = $grant !== null && $grant->allows('marketing', CarbonImmutable::now());
 
                     return SignalOwnershipGuard::withVerifiedContext($context, function () use (
                         $context,
@@ -125,7 +126,7 @@ final readonly class IngestSignalEvent
                         $activeDuration,
                         $currency,
                         $proof,
-                        $grant,
+                        $grantId,
                         $properties,
                         $propertyTypes,
                         $marketingKeys,
@@ -145,7 +146,7 @@ final readonly class IngestSignalEvent
 
                         $event = new SignalEvent([
                             'tracked_property_id' => $trackedProperty->id,
-                            'consent_id' => $grant->id,
+                            'consent_id' => $grantId,
                             'signal_session_id' => $session?->id,
                             'signal_identity_id' => $identity?->id,
                             'occurred_at' => $occurredAt,
@@ -237,7 +238,7 @@ final readonly class IngestSignalEvent
                     throw $e;
                 }
 
-                if ($existing->consent_id !== $grant->id) {
+                if ($existing->consent_id !== $grant?->id) {
                     throw new SignalConsentDenied;
                 }
 

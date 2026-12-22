@@ -14,9 +14,11 @@ use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Support\BrowserContextCache;
 use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
 use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
+use AIArmada\Signals\Features\Ingestion\Support\SignalConsentMode;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\Request;
 
 final readonly class ReadSignalConsent implements ConsentRead
 {
@@ -36,9 +38,43 @@ final readonly class ReadSignalConsent implements ConsentRead
 
     public function allows(string $propertyId, string $purpose = 'analytics'): bool
     {
+        if ($purpose === 'analytics'
+            && SignalConsentMode::current()->allowsAnonymousAnalytics()
+            && ! $this->hasExplicitConsentCredential($propertyId)) {
+            return $this->activeProperty($propertyId) instanceof TrackedProperty;
+        }
+
         $consent = $this->current($propertyId);
 
         return $consent !== null && $consent->allows($purpose, CarbonImmutable::now());
+    }
+
+    /** @param  array<string, mixed>  $payload */
+    public function hasExplicitConsentCredential(string $propertyId, array $payload = [], ?string $token = null): bool
+    {
+        if ($token !== null) {
+            return true;
+        }
+
+        if (array_key_exists('consent_token', $payload) && $payload['consent_token'] !== null) {
+            return true;
+        }
+
+        if (array_key_exists('consent_revision', $payload) && $payload['consent_revision'] !== null) {
+            return true;
+        }
+
+        $request = app()->bound('request') ? app('request') : null;
+
+        if ($request instanceof Request && (
+            $request->query->has('consent_token')
+            || $request->query->has('consent_revision')
+            || $request->attributes->get('signals.consent_token') !== null
+        )) {
+            return true;
+        }
+
+        return $this->tokens->resolve($propertyId, $payload) !== null;
     }
 
     public function current(string $propertyId, ?string $token = null): ?SignalConsent
@@ -53,14 +89,8 @@ final readonly class ReadSignalConsent implements ConsentRead
         $scoped = SignalOwnershipGuard::ownerScopingEnabled();
         $scope = $scoped ? OwnerScopeKey::forOwner(OwnerContext::resolve()) : OwnerScopeKey::GLOBAL;
 
-        return $this->cache->rememberConsent($scope, $propertyId, $hash, function () use ($propertyId, $hash, $scoped, $scope): ?SignalConsent {
-            $property = $this->cache->rememberTrackedProperty($scope, $propertyId, function () use ($propertyId, $scoped): ?TrackedProperty {
-                $query = TrackedProperty::query()->whereKey($propertyId)->where('is_active', true);
-
-                return $scoped
-                    ? $query->forOwner()->first()
-                    : $query->withoutOwnerScope()->whereNull('owner_type')->whereNull('owner_id')->first();
-            });
+        return $this->cache->rememberConsent($scope, $propertyId, $hash, function () use ($propertyId, $hash): ?SignalConsent {
+            $property = $this->activeProperty($propertyId);
 
             if (! $property instanceof TrackedProperty) {
                 return null;
@@ -71,14 +101,14 @@ final readonly class ReadSignalConsent implements ConsentRead
     }
 
     /** @param  array<string, mixed>  $payload */
-    public function lock(TrackedProperty $property, array $payload, string $purpose = 'analytics', ?ConsentProof $proof = null): SignalConsent
+    public function lock(TrackedProperty $property, array $payload, string $purpose = 'analytics', ?ConsentProof $proof = null): ?SignalConsent
     {
         return $this->lockEventContext($property, $payload, $purpose, $proof)['grant'];
     }
 
     /**
      * @param  array<string, mixed>  $payload
-     * @return array{property: TrackedProperty, grant: SignalConsent}
+     * @return array{property: TrackedProperty, grant: SignalConsent|null}
      */
     public function lockEventContext(TrackedProperty $property, array $payload, string $purpose = 'analytics', ?ConsentProof $proof = null): array
     {
@@ -95,19 +125,27 @@ final readonly class ReadSignalConsent implements ConsentRead
             return ['property' => $current, 'grant' => $grant];
         }
 
-        $hash = $this->tokenHash($current, $payload);
+        if ($this->hasExplicitConsentCredential((string) $current->id, $payload)) {
+            $hash = $this->tokenHash($current, $payload);
 
-        if ($hash === null) {
-            throw new SignalConsentDenied;
+            if ($hash === null) {
+                throw new SignalConsentDenied;
+            }
+
+            $grant = $this->propertyGrants($current)->where('token_hash', $hash)->sharedLock()->first();
+
+            if ($grant === null || ! $grant->allows($purpose, CarbonImmutable::now())) {
+                throw new SignalConsentDenied;
+            }
+
+            return ['property' => $current, 'grant' => $grant];
         }
 
-        $grant = $this->propertyGrants($current)->where('token_hash', $hash)->sharedLock()->first();
-
-        if ($grant === null || ! $grant->allows($purpose, CarbonImmutable::now())) {
-            throw new SignalConsentDenied;
+        if ($purpose === 'analytics' && SignalConsentMode::current()->allowsAnonymousAnalytics()) {
+            return ['property' => $current, 'grant' => null];
         }
 
-        return ['property' => $current, 'grant' => $grant];
+        throw new SignalConsentDenied;
     }
 
     /**
@@ -115,22 +153,30 @@ final readonly class ReadSignalConsent implements ConsentRead
      * Only valid grants are returned; the surrounding acceptance transaction owns all locks.
      *
      * @param  array<int, array<string, mixed>>  $payloads
-     * @return array{property: TrackedProperty, grants: array<int, SignalConsent>}
+     * @return array{property: TrackedProperty, grants: array<int, SignalConsent|null>}
      */
     public function lockBatchEventContexts(TrackedProperty $property, array $payloads): array
     {
         $current = $this->lockProperty($property);
+        $allowsAnonymous = SignalConsentMode::current()->allowsAnonymousAnalytics();
         $hashes = [];
+        $grants = [];
 
         foreach ($payloads as $index => $payload) {
-            $hash = $this->tokenHash($current, $payload);
+            if ($this->hasExplicitConsentCredential((string) $current->id, $payload)) {
+                $hash = $this->tokenHash($current, $payload);
 
-            if ($hash !== null) {
-                $hashes[$index] = $hash;
+                if ($hash !== null) {
+                    $hashes[$index] = $hash;
+                }
+
+                continue;
+            }
+
+            if ($allowsAnonymous) {
+                $grants[$index] = null;
             }
         }
-
-        $grants = [];
 
         if ($hashes !== []) {
             $now = CarbonImmutable::now();
@@ -154,29 +200,47 @@ final readonly class ReadSignalConsent implements ConsentRead
     }
 
     /**
-     * @param  array<string, ConsentProof>  $proofs
-     * @return array{property: TrackedProperty, grants: array<string, SignalConsent>}
+     * @param  array<string, ConsentProof|null>  $proofs
+     * @return array{property: TrackedProperty, grants: array<string, SignalConsent|null>}
      */
     public function lockBatchProofContexts(TrackedProperty $property, array $proofs, bool $propertyAlreadyLocked = false): array
     {
         $current = $propertyAlreadyLocked ? $this->assertLockedActiveProperty($property) : $this->lockProperty($property);
-        $ids = array_values(array_unique(array_map(static fn (ConsentProof $proof): string => $proof->consentId, $proofs)));
-        $rows = $this->propertyGrants($current)->whereIn('id', $ids)->orderBy('id')->sharedLock()->get()->keyBy('id');
-        $now = CarbonImmutable::now();
-        $resolvedById = [];
+        $allowsAnonymous = SignalConsentMode::current()->allowsAnonymousAnalytics();
+        /** @var array<string, ConsentProof> $explicitProofs */
+        $explicitProofs = [];
         $grants = [];
 
         foreach ($proofs as $key => $proof) {
-            if (! array_key_exists($proof->consentId, $resolvedById)) {
-                $grant = $rows->get($proof->consentId);
-                $revision = $grant instanceof SignalConsent && $grant->allows('analytics', $now) ? $grant->revision() : null;
-                $resolvedById[$proof->consentId] = $revision !== null ? [$grant, $revision] : null;
+            if ($proof === null) {
+                if ($allowsAnonymous) {
+                    $grants[$key] = null;
+                }
+
+                continue;
             }
 
-            $entry = $resolvedById[$proof->consentId];
+            $explicitProofs[$key] = $proof;
+        }
 
-            if ($entry !== null && hash_equals($entry[1], $proof->revision)) {
-                $grants[$key] = $entry[0];
+        if ($explicitProofs !== []) {
+            $ids = array_values(array_unique(array_map(static fn (ConsentProof $proof): string => $proof->consentId, $explicitProofs)));
+            $rows = $this->propertyGrants($current)->whereIn('id', $ids)->orderBy('id')->sharedLock()->get()->keyBy('id');
+            $now = CarbonImmutable::now();
+            $resolvedById = [];
+
+            foreach ($explicitProofs as $key => $proof) {
+                if (! array_key_exists($proof->consentId, $resolvedById)) {
+                    $grant = $rows->get($proof->consentId);
+                    $revision = $grant instanceof SignalConsent && $grant->allows('analytics', $now) ? $grant->revision() : null;
+                    $resolvedById[$proof->consentId] = $revision !== null ? [$grant, $revision] : null;
+                }
+
+                $entry = $resolvedById[$proof->consentId];
+
+                if ($entry !== null && hash_equals($entry[1], $proof->revision)) {
+                    $grants[$key] = $entry[0];
+                }
             }
         }
 
@@ -184,12 +248,37 @@ final readonly class ReadSignalConsent implements ConsentRead
     }
 
     /**
-     * @param  array<string, ConsentProof>  $proofs  receipt id => proof
-     * @return array{valid: array<string, SignalConsent>, deferred: list<string>, discardable: list<string>}
+     * @param  array<string, ConsentProof|null>  $proofs  receipt id => proof
+     * @return array{valid: array<string, SignalConsent|null>, deferred: list<string>, discardable: list<string>}
      */
     public function resolveLockedProofBatch(TrackedProperty $property, array $proofs): array
     {
-        $consentIds = array_values(array_unique(array_map(static fn (ConsentProof $proof): string => $proof->consentId, $proofs)));
+        $allowsAnonymous = SignalConsentMode::current()->allowsAnonymousAnalytics();
+        /** @var array<string, ConsentProof> $explicitProofs */
+        $explicitProofs = [];
+        $valid = [];
+        $deferred = [];
+        $discardable = [];
+
+        foreach ($proofs as $receiptId => $proof) {
+            if ($proof === null) {
+                if ($allowsAnonymous) {
+                    $valid[$receiptId] = null;
+                } else {
+                    $discardable[] = $receiptId;
+                }
+
+                continue;
+            }
+
+            $explicitProofs[$receiptId] = $proof;
+        }
+
+        if ($explicitProofs === []) {
+            return ['valid' => $valid, 'deferred' => $deferred, 'discardable' => $discardable];
+        }
+
+        $consentIds = array_values(array_unique(array_map(static fn (ConsentProof $proof): string => $proof->consentId, $explicitProofs)));
         $locked = CrossTenantQuery::lockConsentsForShareSkipLocked($property, $consentIds)->keyBy('id');
         $now = CarbonImmutable::now();
         $missingIds = array_values(array_diff($consentIds, $locked->keys()->all()));
@@ -201,11 +290,7 @@ final readonly class ReadSignalConsent implements ConsentRead
             $committed = $this->propertyGrants($property)->whereIn('id', $missingIds)->get()->keyBy('id')->all();
         }
 
-        $valid = [];
-        $deferred = [];
-        $discardable = [];
-
-        foreach ($proofs as $receiptId => $proof) {
+        foreach ($explicitProofs as $receiptId => $proof) {
             $grant = $locked->get($proof->consentId);
 
             if ($grant instanceof SignalConsent) {
@@ -232,6 +317,20 @@ final readonly class ReadSignalConsent implements ConsentRead
         return ['valid' => $valid, 'deferred' => $deferred, 'discardable' => $discardable];
     }
 
+    private function activeProperty(string $propertyId): ?TrackedProperty
+    {
+        $scoped = SignalOwnershipGuard::ownerScopingEnabled();
+        $scope = $scoped ? OwnerScopeKey::forOwner(OwnerContext::resolve()) : OwnerScopeKey::GLOBAL;
+
+        return $this->cache->rememberTrackedProperty($scope, $propertyId, function () use ($propertyId, $scoped): ?TrackedProperty {
+            $query = TrackedProperty::query()->whereKey($propertyId)->where('is_active', true);
+
+            return $scoped
+                ? $query->forOwner()->first()
+                : $query->withoutOwnerScope()->whereNull('owner_type')->whereNull('owner_id')->first();
+        });
+    }
+
     private function assertLockedActiveProperty(TrackedProperty $property): TrackedProperty
     {
         if (! $property->is_active) {
@@ -242,22 +341,36 @@ final readonly class ReadSignalConsent implements ConsentRead
     }
 
     /** @param array<string, mixed> $payload */
-    public function grantFromContext(LockedSignalContext $context, TrackedProperty $property, array $payload, ?ConsentProof $proof): SignalConsent
+    public function grantFromContext(LockedSignalContext $context, TrackedProperty $property, array $payload, ?ConsentProof $proof): ?SignalConsent
     {
         $grant = $context->grantFor($property);
 
         if ($proof !== null) {
+            if ($grant === null) {
+                throw new SignalConsentDenied;
+            }
+
             $revision = $grant->revision();
 
             if ($grant->id !== $proof->consentId || $revision === null || ! hash_equals($revision, $proof->revision)) {
                 throw new SignalConsentDenied;
             }
-        } else {
-            $hash = $this->tokenHash($property, $payload);
 
-            if ($hash === null || $grant->token_hash === null || ! hash_equals($grant->token_hash, $hash)) {
+            return $grant;
+        }
+
+        if ($grant === null) {
+            if (! SignalConsentMode::current()->allowsAnonymousAnalytics() || $this->hasExplicitConsentCredential((string) $property->id, $payload)) {
                 throw new SignalConsentDenied;
             }
+
+            return null;
+        }
+
+        $hash = $this->tokenHash($property, $payload);
+
+        if ($hash === null || $grant->token_hash === null || ! hash_equals($grant->token_hash, $hash)) {
+            throw new SignalConsentDenied;
         }
 
         return $grant;

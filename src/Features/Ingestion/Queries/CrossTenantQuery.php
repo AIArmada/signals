@@ -194,7 +194,7 @@ final class CrossTenantQuery
     }
 
     /**
-     * @param  list<array{consent_id: string, anonymous_id: string}>  $items
+     * @param  list<array{consent_id: string|null, anonymous_id: string}>  $items
      * @return array<int, bool>
      */
     public static function tryLockAnonymousIdentities(TrackedProperty $property, array $items): array
@@ -247,7 +247,7 @@ final class CrossTenantQuery
         }
     }
 
-    /** @param list<array{consent_id: string, session_identifier: string}> $sessions */
+    /** @param list<array{consent_id: string|null, session_identifier: string}> $sessions */
     public static function lockSessionIdentities(TrackedProperty $property, array $sessions): void
     {
         $keys = array_values(array_unique(array_map(
@@ -303,7 +303,7 @@ final class CrossTenantQuery
         }
     }
 
-    public static function lockAnonymousIdentity(TrackedProperty $property, string $consentId, string $anonymousId, bool $wait = true): bool
+    public static function lockAnonymousIdentity(TrackedProperty $property, ?string $consentId, string $anonymousId, bool $wait = true): bool
     {
         $key = self::anonymousLockIdentity($property, $consentId, $anonymousId);
 
@@ -341,7 +341,7 @@ final class CrossTenantQuery
         return json_encode(['signals:event', $property->id, $source, $key], JSON_THROW_ON_ERROR);
     }
 
-    private static function anonymousLockIdentity(TrackedProperty $property, string $consentId, string $anonymousId): string
+    private static function anonymousLockIdentity(TrackedProperty $property, ?string $consentId, string $anonymousId): string
     {
         return json_encode(['signals:anonymous', $property->id, $consentId, $anonymousId], JSON_THROW_ON_ERROR);
     }
@@ -427,6 +427,19 @@ final class CrossTenantQuery
     {
         return self::sessionsForProperty($trackedProperty)
             ->where('session_identifier', $sessionIdentifier);
+    }
+
+    /**
+     * @template TModel of SignalEvent|SignalSession|SignalIdentity|SignalInbox
+     *
+     * @param  Builder<TModel>  $query
+     * @return Builder<TModel>
+     */
+    public static function whereConsent(Builder $query, ?string $consentId): Builder
+    {
+        return $consentId === null
+            ? $query->whereNull('consent_id')
+            : $query->where('consent_id', $consentId);
     }
 
     /**

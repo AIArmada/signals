@@ -8,7 +8,7 @@ export type QueueMutation =
 export type Transport = { enqueue(data: SignalEvent): boolean; flush(urgent?: boolean): Promise<void>; clear(): void };
 export function createSignalsTransport(options: {
     writeKey: string;
-    consentRevision: string;
+    consentRevision?: string | null;
     endpoint: string;
     fetch: typeof fetch;
     now: () => number;

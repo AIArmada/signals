@@ -15,6 +15,7 @@ use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Support\HttpRequestSessionMetadata;
 use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
+use AIArmada\Signals\Features\Ingestion\Support\SignalConsentMode;
 use AIArmada\Signals\Features\Ingestion\Support\SignalPropertyFilter;
 use AIArmada\Signals\Support\RecordingTransaction;
 use AIArmada\Signals\Support\SignalIdentifier;
@@ -107,9 +108,18 @@ final readonly class AcceptSignalInbox
             foreach ($payloads as $index => $payload) {
                 try {
                     $prepared = $preparedPayloads[$index];
-                    $grant = $grants[$index] ?? null;
 
-                    if ($grant === null || ! $grant->allows('analytics', $now)) {
+                    if (! array_key_exists($index, $grants)) {
+                        throw new SignalConsentDenied;
+                    }
+
+                    $grant = $grants[$index];
+
+                    if ($grant !== null && ! $grant->allows('analytics', $now)) {
+                        throw new SignalConsentDenied;
+                    }
+
+                    if ($grant === null && ! SignalConsentMode::current()->allowsAnonymousAnalytics()) {
                         throw new SignalConsentDenied;
                     }
 
@@ -172,7 +182,7 @@ final readonly class AcceptSignalInbox
      * @param  array{payload: array<string,mixed>, ingestionSource: string, sourceEventId: ?string, idempotencyKey: ?string, occurredAt: CarbonImmutable, properties: array<string,mixed>|null, revenueMinor: int, refundedMinor: int, activeDuration: int, currency: string}  $prepared
      * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}
      */
-    private function acceptPrepared(TrackedProperty $property, TrackedProperty $lockedProperty, SignalConsent $grant, array $prepared, bool $trusted): array
+    private function acceptPrepared(TrackedProperty $property, TrackedProperty $lockedProperty, ?SignalConsent $grant, array $prepared, bool $trusted): array
     {
         $key = SignalIdentifier::normalize($prepared['idempotencyKey']);
 
@@ -201,7 +211,7 @@ final readonly class AcceptSignalInbox
      * @param  array{payload: array<string,mixed>, ingestionSource: string, sourceEventId: ?string, idempotencyKey: ?string, occurredAt: CarbonImmutable, properties: array<string,mixed>|null, revenueMinor: int, refundedMinor: int, activeDuration: int, currency: string}  $prepared
      * @return array{result: array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}, row: array<string, mixed>|null}
      */
-    private function planReceipt(TrackedProperty $property, TrackedProperty $lockedProperty, SignalConsent $grant, array $prepared, bool $trusted, ?SignalInbox $receipt, ?SignalEvent $existing, ?CarbonImmutable $now = null): array
+    private function planReceipt(TrackedProperty $property, TrackedProperty $lockedProperty, ?SignalConsent $grant, array $prepared, bool $trusted, ?SignalInbox $receipt, ?SignalEvent $existing, ?CarbonImmutable $now = null): array
     {
         $key = SignalIdentifier::normalize($prepared['idempotencyKey']);
 
@@ -209,9 +219,14 @@ final readonly class AcceptSignalInbox
             throw new InvalidArgumentException('Deferred ingestion requires a valid idempotency key.');
         }
 
-        $revision = $grant->revision();
+        $grantId = $grant?->id;
+        $revision = $grant === null ? null : $grant->revision();
 
-        if ($revision === null) {
+        if ($grant !== null && $revision === null) {
+            throw new SignalConsentDenied;
+        }
+
+        if ($grant === null && ! SignalConsentMode::current()->allowsAnonymousAnalytics()) {
             throw new SignalConsentDenied;
         }
 
@@ -222,7 +237,7 @@ final readonly class AcceptSignalInbox
         }
 
         if ($existing !== null) {
-            if ($existing->consent_id !== $grant->id) {
+            if ($existing->consent_id !== $grantId) {
                 throw new SignalConsentDenied;
             }
 
@@ -276,7 +291,7 @@ final readonly class AcceptSignalInbox
         $row = [
             'id' => $id, 'tracked_property_id' => $property->id,
             'owner_type' => $property->owner_type, 'owner_id' => $property->owner_id,
-            'consent_id' => $grant->id, 'consent_revision' => $revision,
+            'consent_id' => $grantId, 'consent_revision' => $revision,
             'ingestion_source' => $source, 'idempotency_key' => $key,
             'payload' => json_encode($safe, JSON_THROW_ON_ERROR),
             'status' => 'pending', 'attempts' => 0, 'available_at' => $nowIso,
@@ -288,9 +303,9 @@ final readonly class AcceptSignalInbox
     }
 
     /** @return array{receipt_id: string, event_id: string|null, status: string, duplicate: bool} */
-    private function existingReceipt(TrackedProperty $property, SignalConsent $grant, SignalInbox $receipt): array
+    private function existingReceipt(TrackedProperty $property, ?SignalConsent $grant, SignalInbox $receipt): array
     {
-        if ($receipt->consent_id !== $grant->id || $receipt->owner_type !== $property->owner_type || $receipt->owner_id !== $property->owner_id) {
+        if ($receipt->consent_id !== $grant?->id || $receipt->owner_type !== $property->owner_type || $receipt->owner_id !== $property->owner_id) {
             throw new SignalConsentDenied;
         }
 
