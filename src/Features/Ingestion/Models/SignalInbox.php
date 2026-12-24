@@ -16,6 +16,7 @@ use Illuminate\Database\Eloquent\Model;
  * @property string|null $owner_type
  * @property string|null $owner_id
  * @property string|null $consent_id
+ * @property string $consent_basis
  * @property string|null $consent_revision
  * @property string $ingestion_source
  * @property string $idempotency_key
@@ -36,7 +37,7 @@ final class SignalInbox extends Model
 
     protected static string $ownerScopeConfigKey = 'signals.owner';
 
-    protected $fillable = ['tracked_property_id', 'owner_type', 'owner_id', 'consent_id', 'consent_revision', 'ingestion_source', 'idempotency_key', 'payload', 'status', 'attempts', 'available_at', 'processed_at', 'event_id', 'failure_code', 'occurred_at'];
+    protected $fillable = ['tracked_property_id', 'owner_type', 'owner_id', 'consent_id', 'consent_basis', 'consent_revision', 'ingestion_source', 'idempotency_key', 'payload', 'status', 'attempts', 'available_at', 'processed_at', 'event_id', 'failure_code', 'occurred_at'];
 
     protected $hidden = ['consent_revision'];
 

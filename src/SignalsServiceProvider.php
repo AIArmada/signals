@@ -48,6 +48,7 @@ final class SignalsServiceProvider extends PackageServiceProvider
         $package
             ->name('signals')
             ->hasConfigFile()
+            ->hasTranslations()
             ->hasViews()
             ->runsMigrations()
             ->hasCommand(AggregateDailyMetricsCommand::class)

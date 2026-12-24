@@ -5,11 +5,14 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentBasis;
 use AIArmada\Signals\Features\Ingestion\Api\IdentityLinkAdministration;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
+use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
 use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
@@ -25,6 +28,7 @@ final readonly class LinkSignalIdentity implements IdentityLinkAdministration
     public function __construct(
         private IdentifySignalIdentity $identities,
         private ManageSignalConsent $consents,
+        private ReadSignalConsent $consentReader,
         private MarkSubjectProjectionWork $projectionWork,
         private InvalidatePropertyExports $exports,
     ) {}
@@ -58,8 +62,10 @@ final readonly class LinkSignalIdentity implements IdentityLinkAdministration
                 ->lockForUpdate()->first();
             $revision = $grant?->revision();
 
+            $policy = $this->consentReader->policy((string) $lockedProperty->id);
+
             if ($grant === null || $revision === null
-                || ! $grant->allows('identity_linkage', CarbonImmutable::now())
+                || $this->consentReader->evaluatePurpose($policy, SignalPurpose::IdentityLinkage, $grant, CarbonImmutable::now()) === null
                 || $grant->token_hash === null || ! hash_equals($grant->token_hash, hash('sha256', $consentToken))
                 || ! hash_equals($grant->subject_hash, $subjectHash)) {
                 throw new SignalConsentDenied;
@@ -79,6 +85,8 @@ final readonly class LinkSignalIdentity implements IdentityLinkAdministration
                         $context,
                     )->id;
                 },
+                ConsentBasis::Consent,
+                SignalPurpose::IdentityLinkage,
             );
         }, attempts: 5, connection: $property->getConnection());
     }

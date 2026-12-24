@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Support;
 
+use AIArmada\Signals\Contracts\ResolvedPrivacyPolicy;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Features\Ingestion\Api\EventCatalog;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
@@ -114,19 +116,36 @@ final readonly class PrepareSignalEvent
      * @param  list<string>  $acceptedMarketingKeys
      * @return array<string, mixed>
      */
-    public function restrict(array $payload, ?SignalConsent $grant, string $source, array $acceptedMarketingKeys = [], ?CarbonImmutable $now = null): array
+    public function restrict(array $payload, ?SignalConsent $grant, string $source, array $acceptedMarketingKeys = [], ?CarbonImmutable $now = null, ?ResolvedPrivacyPolicy $policy = null): array
     {
         $now ??= CarbonImmutable::now();
 
-        if (in_array($payload['event_name'] ?? null, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true) && (! config('signals.integrations.browser.heatmaps.enabled', false) || $grant === null || ! $grant->allows('experience_recording', $now))) {
+        $allowsPurpose = static function (SignalPurpose $purpose) use ($grant, $now, $policy): bool {
+            if ($policy === null) {
+                return $grant !== null && $grant->allows($purpose, $now);
+            }
+
+            if ($grant === null) {
+                return $policy->evaluate($purpose, hasLiveGrant: false, grantAllowsPurpose: false) !== null;
+            }
+
+            if (! $grant->isLive($now, $policy->policyVersion)) {
+                return false;
+            }
+
+            return $policy->evaluate($purpose, hasLiveGrant: true, grantAllowsPurpose: $grant->allows($purpose, $now, $policy->policyVersion)) !== null;
+        };
+
+        if (in_array($payload['event_name'] ?? null, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)
+            && (! config('signals.integrations.browser.heatmaps.enabled', false) || ! $allowsPurpose(SignalPurpose::ExperienceRecording))) {
             throw new SignalConsentDenied;
         }
 
-        if ($grant === null || ! $grant->allows('identity_linkage', $now)) {
+        if (! $allowsPurpose(SignalPurpose::IdentityLinkage)) {
             unset($payload['external_id'], $payload['email'], $payload['traits']);
         }
 
-        if ($grant === null || ! $grant->allows('marketing', $now)) {
+        if (! $allowsPurpose(SignalPurpose::Marketing)) {
             foreach (['source', 'medium', 'campaign', 'content', 'term', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term', 'referrer'] as $field) {
                 unset($payload[$field]);
             }
@@ -198,11 +217,13 @@ final readonly class PrepareSignalEvent
     private static function stripMarketing(array $values): array
     {
         $list = array_is_list($values);
+        $extraKeys = self::extraMarketingKeys();
         $result = [];
 
         foreach ($values as $key => $value) {
             $normalized = is_string($key) ? mb_strtolower(preg_replace('/[^a-z0-9]+/i', '', $key) ?? $key) : '';
             if (in_array($normalized, ['source', 'medium', 'campaign', 'content', 'term', 'referrer', 'referrerurl', 'landingurl', 'affiliatecode', 'affiliateid', 'attributionid'], true)
+                || isset($extraKeys[$normalized])
                 || str_starts_with($normalized, 'utm')) {
                 continue;
             }
@@ -216,6 +237,26 @@ final readonly class PrepareSignalEvent
         }
 
         return $list ? array_values($result) : $result;
+    }
+
+    /** @return array<string, true> */
+    private static function extraMarketingKeys(): array
+    {
+        $raw = config('signals.features.privacy.properties.extra_marketing_keys', []);
+
+        if (! is_array($raw)) {
+            return [];
+        }
+
+        $keys = [];
+
+        foreach ($raw as $key) {
+            if (is_string($key) && $key !== '') {
+                $keys[mb_strtolower(preg_replace('/[^a-z0-9]+/i', '', $key) ?? $key)] = true;
+            }
+        }
+
+        return $keys;
     }
 
     /**

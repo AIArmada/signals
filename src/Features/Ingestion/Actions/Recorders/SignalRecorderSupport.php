@@ -9,9 +9,10 @@ use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Features\Ingestion\Actions\AcceptSignalInbox;
 use AIArmada\Signals\Features\Ingestion\Actions\ResolveTrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Api\ConsentTokenResolver;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
-use AIArmada\Signals\Features\Ingestion\Support\SignalConsentMode;
+use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Database\Eloquent\Model;
@@ -53,11 +54,13 @@ final class SignalRecorderSupport
             && ($request->query->has('consent_token')
                 || $request->query->has('consent_revision')
                 || $request->attributes->get('signals.consent_token') !== null);
+        $reader = app(ReadSignalConsent::class);
+        $policy = $reader->policy((string) $trackedProperty->id);
 
         if ($resolvedToken === null) {
             return ! $hasRequestCredential
                 && (bool) $trackedProperty->is_active
-                && SignalConsentMode::current()->allowsAnonymousAnalytics();
+                && $reader->evaluatePurpose($policy, SignalPurpose::Analytics, null, CarbonImmutable::now()) !== null;
         }
 
         if (preg_match('/\A[a-f0-9]{64}\z/', $resolvedToken) !== 1) {
@@ -71,7 +74,8 @@ final class SignalRecorderSupport
             ->where('token_hash', hash('sha256', $resolvedToken))
             ->first();
 
-        return $grant !== null && $grant->allows('analytics', CarbonImmutable::now());
+        return $grant !== null
+            && $reader->evaluatePurpose($policy, SignalPurpose::Analytics, $grant, CarbonImmutable::now()) !== null;
     }
 
     /**

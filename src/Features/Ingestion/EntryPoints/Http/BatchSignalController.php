@@ -67,7 +67,7 @@ final readonly class BatchSignalController
         }
 
         if (! $trusted && $payloads !== []) {
-            $captured = $this->sessionMetadata->capture($request);
+            $captured = $this->sessionMetadata->capture($request, (string) $property->id);
 
             foreach ($payloads as $index => $payload) {
                 $payloads[$index] = $this->sessionMetadata->applyToBrowserPayload($payload, $captured);

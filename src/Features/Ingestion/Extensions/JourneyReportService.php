@@ -7,9 +7,11 @@ namespace AIArmada\Signals\Features\Ingestion\Extensions;
 use AIArmada\Signals\Contracts\ReportInterface;
 use AIArmada\Signals\Features\Ingestion\Api\JourneyReportRead;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
+use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
+use AIArmada\Signals\Support\ReportingPrivacy;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use Illuminate\Database\Eloquent\Builder;
 
@@ -63,7 +65,7 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
         $context = $this->resolveReportContext($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId);
         $dimension = $context['breakdown_dimension'];
 
-        return $this->baseQuery($context['tracked_property_id'], $context['from'], $context['until'], $context['signal_segment_id'])
+        $query = $this->baseQuery($context['tracked_property_id'], $context['from'], $context['until'], $context['signal_segment_id'])
             ->select('tracked_property_id')
             ->selectRaw('MIN(CAST(id AS text)) as id')
             ->selectRaw('MIN(entry_path) as journey_entry_path')
@@ -77,6 +79,12 @@ final class JourneyReportService implements JourneyReportRead, ReportInterface
             ->with('trackedProperty')
             ->groupBy('tracked_property_id')
             ->groupByRaw($this->groupByExpression($dimension));
+
+        if (ReportingPrivacy::appliesToAllBreakdowns()) {
+            $query->havingRaw('COUNT(DISTINCT (' . ReportActor::SESSION_COHORT_ACTOR_KEY . ')) >= ?', [ReportingPrivacy::minCohortSize()]);
+        }
+
+        return $query;
     }
 
     public function getBreakdownLabel(?string $savedReportId = null): string

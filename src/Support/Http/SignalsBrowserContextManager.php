@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Support\Http;
 
 use AIArmada\Signals\Data\SignalsBrowserContext;
+use AIArmada\Signals\Features\Ingestion\Api\BrowserIdentifierStrategy;
 use AIArmada\Signals\Support\SignalIdentifier;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
@@ -21,6 +22,21 @@ final class SignalsBrowserContextManager
 
     public const string SUPPRESSED_ATTRIBUTE = 'signals.browser.suppressed';
 
+    public function __construct(
+        private readonly EphemeralIdentifierGenerator $ephemeralIdentifiers,
+    ) {}
+
+    public function strategy(): BrowserIdentifierStrategy
+    {
+        $raw = config('signals.integrations.browser.identifiers.strategy', BrowserIdentifierStrategy::Cookie->value);
+
+        if (! is_string($raw)) {
+            return BrowserIdentifierStrategy::Stateless;
+        }
+
+        return BrowserIdentifierStrategy::tryFrom($raw) ?? BrowserIdentifierStrategy::Stateless;
+    }
+
     public function current(Request $request): ?SignalsBrowserContext
     {
         $context = $request->attributes->get(self::CONTEXT_ATTRIBUTE);
@@ -28,7 +44,7 @@ final class SignalsBrowserContextManager
         return $context instanceof SignalsBrowserContext ? $context : null;
     }
 
-    public function resolveOrCreate(Request $request): SignalsBrowserContext
+    public function resolveOrCreate(Request $request, ?string $propertyId = null): SignalsBrowserContext
     {
         $current = $this->current($request);
 
@@ -36,18 +52,20 @@ final class SignalsBrowserContextManager
             return $current;
         }
 
-        $visitorId = SignalIdentifier::normalize($request->cookies->get($this->visitorCookieName()));
-        $sessionId = SignalIdentifier::normalize($request->cookies->get($this->sessionCookieName()));
-        $visitorWasGenerated = $visitorId === null;
-        $sessionWasGenerated = $sessionId === null;
+        $strategy = $this->strategy();
 
-        $context = new SignalsBrowserContext(
-            visitorId: $visitorId ?? $this->generateVisitorId(),
-            sessionId: $sessionId ?? $this->generateSessionId(),
-            sessionStartedAt: $sessionWasGenerated ? CarbonImmutable::now()->toIso8601String() : null,
-            visitorWasGenerated: $visitorWasGenerated,
-            sessionWasGenerated: $sessionWasGenerated,
-        );
+        $context = match ($strategy) {
+            BrowserIdentifierStrategy::Cookie => $this->resolveCookieContext($request),
+            BrowserIdentifierStrategy::EphemeralHash => $this->resolveEphemeralContext($request, $propertyId ?? ''),
+            BrowserIdentifierStrategy::Stateless => new SignalsBrowserContext(
+                visitorId: null,
+                sessionId: null,
+                sessionStartedAt: CarbonImmutable::now()->toIso8601String(),
+                visitorWasGenerated: false,
+                sessionWasGenerated: false,
+                strategy: BrowserIdentifierStrategy::Stateless,
+            ),
+        };
 
         $this->store($request, $context);
 
@@ -98,6 +116,10 @@ final class SignalsBrowserContextManager
 
     public function queueCookies(Response $response, SignalsBrowserContext $context): void
     {
+        if ($context->strategy !== BrowserIdentifierStrategy::Cookie || $context->visitorId === null || $context->sessionId === null) {
+            return;
+        }
+
         $response->headers->setCookie(
             $this->makeCookie(
                 name: $this->visitorCookieName(),
@@ -130,6 +152,54 @@ final class SignalsBrowserContextManager
     public function sessionCookieName(): string
     {
         return $this->stringConfig('signals.integrations.browser.identifiers.session_cookie_name', 'sig_sid');
+    }
+
+    private function resolveCookieContext(Request $request): SignalsBrowserContext
+    {
+        $visitorId = SignalIdentifier::normalize($request->cookies->get($this->visitorCookieName()));
+        $sessionId = SignalIdentifier::normalize($request->cookies->get($this->sessionCookieName()));
+        $visitorWasGenerated = $visitorId === null;
+        $sessionWasGenerated = $sessionId === null;
+
+        return new SignalsBrowserContext(
+            visitorId: $visitorId ?? $this->generateVisitorId(),
+            sessionId: $sessionId ?? $this->generateSessionId(),
+            sessionStartedAt: $sessionWasGenerated ? CarbonImmutable::now()->toIso8601String() : null,
+            visitorWasGenerated: $visitorWasGenerated,
+            sessionWasGenerated: $sessionWasGenerated,
+            strategy: BrowserIdentifierStrategy::Cookie,
+        );
+    }
+
+    private function resolveEphemeralContext(Request $request, string $propertyId): SignalsBrowserContext
+    {
+        $derived = $this->ephemeralIdentifiers->derive(
+            $propertyId,
+            $this->resolveClientIp($request),
+            (string) $request->userAgent(),
+        );
+
+        return new SignalsBrowserContext(
+            visitorId: $derived['visitor_id'],
+            sessionId: $derived['session_id'],
+            sessionStartedAt: $derived['session_started_at'],
+            visitorWasGenerated: false,
+            sessionWasGenerated: false,
+            strategy: BrowserIdentifierStrategy::EphemeralHash,
+        );
+    }
+
+    private function resolveClientIp(Request $request): string
+    {
+        if ($request->isFromTrustedProxy()) {
+            $cfIp = $request->header('CF-Connecting-IP');
+
+            if ($cfIp !== null && filter_var($cfIp, FILTER_VALIDATE_IP) !== false) {
+                return $cfIp;
+            }
+        }
+
+        return $request->ip() ?? '';
     }
 
     private function visitorCookieTtlMinutes(): int

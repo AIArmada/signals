@@ -16,6 +16,7 @@ return new class extends Migration
             $table->uuid('id')->primary();
             $table->foreignUuid('tracked_property_id');
             $table->uuid('consent_id')->nullable()->index();
+            $table->string('consent_basis', 16)->default('consent');
             $table->foreignUuid('signal_identity_id')->nullable();
             $table->string('session_identifier')->nullable();
             $table->nullableUuidMorphs('owner');
@@ -55,7 +56,7 @@ return new class extends Migration
             $table->string('utm_term')->nullable();
             $table->timestampTz('bounced_at')->nullable();
             $table->timestampTz('identified_as_bot_at')->nullable();
-            $table->string('ip_address', 45)->nullable();
+            $table->string('ip_address', 64)->nullable();
             $table->timestampsTz();
 
             $table->index(['tracked_property_id', 'started_at', 'id']);
@@ -66,6 +67,9 @@ return new class extends Migration
 
         $grammar = DB::connection()->getQueryGrammar();
         $table = $grammar->wrapTable($tableName);
+        DB::statement('ALTER TABLE ' . $table . ' ADD CONSTRAINT ' . $grammar->wrap('signal_sessions_consent_basis_check') . " CHECK ((consent_basis = 'consent' AND consent_id IS NOT NULL) OR (consent_basis IN ('anonymous', 'exempt', 'anonymized') AND consent_id IS NULL))");
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_sessions_geo_idx') . ' ON ' . $table . ' (tracked_property_id, geolocation_captured_at, id) WHERE geolocation_captured_at IS NOT NULL');
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_sessions_ip_prune_idx') . ' ON ' . $table . ' (tracked_property_id, started_at, id) WHERE ip_address IS NOT NULL');
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_sessions_exempt_geo_idx') . ' ON ' . $table . " (tracked_property_id, geolocation_captured_at, id) WHERE consent_basis = 'exempt' AND geolocation_captured_at IS NOT NULL");
     }
 };

@@ -4,8 +4,14 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
+use AIArmada\Signals\Contracts\PrivacyPolicyResolver;
+use AIArmada\Signals\Contracts\ResolvedPrivacyPolicy;
 use AIArmada\Signals\Features\Ingestion\Api\ConsentAdministration;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentDecisionContext;
+use AIArmada\Signals\Features\Ingestion\Api\PurposePolicy;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
+use AIArmada\Signals\Features\Ingestion\Models\SignalConsentEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalInbox;
@@ -14,6 +20,7 @@ use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
 use AIArmada\Signals\Features\Ingestion\Support\BrowserContextCache;
 use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
+use AIArmada\Signals\Features\Ingestion\Support\PrivacyContextFactory;
 use AIArmada\Signals\Features\Ingestion\Support\SignalEventPropertyTypeInferrer;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
 use AIArmada\Signals\Features\Reporting\Api\InvalidatePropertyExports;
@@ -29,35 +36,67 @@ final readonly class ManageSignalConsent implements ConsentAdministration
         private SignalEventPropertyTypeInferrer $propertyTypes,
         private InvalidatePropertyExports $exports,
         private BrowserContextCache $cache,
+        private PrivacyPolicyResolver $policies,
     ) {}
 
-    /** @param list<string> $purposes */
-    public function grant(string $propertyId, string $subject, array $purposes, CarbonImmutable $expiresAt): string
-    {
+    /** @param list<SignalPurpose|string> $purposes */
+    public function grant(
+        string $propertyId,
+        string $subject,
+        array $purposes,
+        CarbonImmutable $expiresAt,
+        ?ConsentDecisionContext $context = null,
+    ): string {
         $now = CarbonImmutable::now();
+        $maxExpiryDays = min(730, max(1, (int) config('signals.integrations.browser.consent.max_expiry_days', 365)));
 
-        if ($expiresAt->lessThanOrEqualTo($now) || $expiresAt->greaterThan($now->addYear())
-            || ! in_array('analytics', $purposes, true) || array_diff($purposes, self::PURPOSES) !== []) {
-            throw new InvalidArgumentException('Invalid Signals consent purposes or expiry.');
+        if ($expiresAt->lessThanOrEqualTo($now) || $expiresAt->greaterThan($now->addDays($maxExpiryDays))) {
+            throw new InvalidArgumentException('Invalid Signals consent expiry.');
         }
 
+        $normalizedPurposes = $this->normalizePurposes($purposes);
+
+        if ($normalizedPurposes === []) {
+            throw new InvalidArgumentException('Invalid Signals consent purposes.');
+        }
+
+        $policy = $this->policies->resolve(PrivacyContextFactory::fromCurrentRequest($propertyId));
+
+        if ($policy->policyVersionInvalid) {
+            throw new InvalidArgumentException('Invalid configured Signals privacy policy version.');
+        }
+
+        foreach ($normalizedPurposes as $purposeValue) {
+            $purpose = SignalPurpose::from($purposeValue);
+
+            if ($policy->basePolicyFor($purpose) === PurposePolicy::Disabled) {
+                throw new InvalidArgumentException(sprintf('Cannot grant disabled Signals purpose [%s].', $purposeValue));
+            }
+        }
+
+        $decision = $this->validateDecisionContext($context, $policy->policyVersion);
         $token = bin2hex(random_bytes(32));
-        $this->decide($propertyId, $subject, 'granted', array_values(array_unique($purposes)), $expiresAt, hash('sha256', $token));
+        $this->decide($propertyId, $subject, 'granted', $normalizedPurposes, $expiresAt, hash('sha256', $token), $decision, $policy);
 
         return $token;
     }
 
-    public function reject(string $propertyId, string $subject): void
+    public function reject(string $propertyId, string $subject, ?ConsentDecisionContext $context = null): void
     {
-        $this->decide($propertyId, $subject, 'rejected', [], null, null);
+        $policy = $this->policies->resolve(PrivacyContextFactory::fromCurrentRequest($propertyId));
+        $decision = $this->validateDecisionContext($context, $policy->policyVersionInvalid ? null : $policy->policyVersion);
+        $this->decide($propertyId, $subject, 'rejected', [], null, null, $decision, $policy);
     }
 
-    public function withdraw(string $propertyId, string $subject): bool
+    public function withdraw(string $propertyId, string $subject, ?ConsentDecisionContext $context = null): bool
     {
-        return $this->decide($propertyId, $subject, 'withdrawn', [], null, null);
+        $policy = $this->policies->resolve(PrivacyContextFactory::fromCurrentRequest($propertyId));
+        $decision = $this->validateDecisionContext($context, $policy->policyVersionInvalid ? null : $policy->policyVersion);
+
+        return $this->decide($propertyId, $subject, 'withdrawn', [], null, null, $decision, $policy);
     }
 
-    public function withdrawSubject(string $subject): int
+    public function withdrawSubject(string $subject, ?ConsentDecisionContext $context = null): int
     {
         $this->assertSubject($subject);
         $owner = SignalOwnershipGuard::resolveOwnerOrFail('withdraw signal consent');
@@ -65,11 +104,11 @@ final readonly class ManageSignalConsent implements ConsentAdministration
             ->where('owner_type', $owner?->getMorphClass())
             ->where('owner_id', $owner?->getKey());
 
-        return $properties->getModel()->getConnection()->transaction(function () use ($properties, $subject): int {
+        return $properties->getModel()->getConnection()->transaction(function () use ($properties, $subject, $context): int {
             $withdrawn = 0;
 
             foreach ($properties->orderBy('id')->pluck('id') as $propertyId) {
-                if ($this->withdraw((string) $propertyId, $subject)) {
+                if ($this->withdraw((string) $propertyId, $subject, $context)) {
                     $withdrawn++;
                 }
             }
@@ -78,9 +117,11 @@ final readonly class ManageSignalConsent implements ConsentAdministration
         });
     }
 
-    public function expire(string $propertyId, string $subject): void
+    public function expire(string $propertyId, string $subject, ?ConsentDecisionContext $context = null): void
     {
-        $this->decide($propertyId, $subject, 'expired', [], null, null);
+        $policy = $this->policies->resolve(PrivacyContextFactory::fromCurrentRequest($propertyId));
+        $decision = $this->validateDecisionContext($context, $policy->policyVersionInvalid ? null : $policy->policyVersion);
+        $this->decide($propertyId, $subject, 'expired', [], null, null, $decision, $policy);
     }
 
     public function subjectHash(string $propertyId, string $subject): string
@@ -96,6 +137,73 @@ final readonly class ManageSignalConsent implements ConsentAdministration
         return hash_hmac('sha256', $propertyId . ':' . $subject, $key);
     }
 
+    /**
+     * @param  list<SignalPurpose|string>  $purposes
+     * @return list<string>
+     */
+    private function normalizePurposes(array $purposes): array
+    {
+        $normalized = [];
+
+        foreach ($purposes as $purpose) {
+            $resolved = $purpose instanceof SignalPurpose
+                ? $purpose
+                : SignalPurpose::tryFrom($purpose);
+
+            if ($resolved === null) {
+                throw new InvalidArgumentException('Invalid Signals consent purpose.');
+            }
+
+            $normalized[$resolved->value] = $resolved->value;
+        }
+
+        return array_values($normalized);
+    }
+
+    /**
+     * @return array{policy_version: string|null, decision_method: string|null, locale: string|null, jurisdiction: string|null, legal_basis: string}
+     */
+    public function validateDecisionContext(?ConsentDecisionContext $context, ?string $configuredPolicyVersion): array
+    {
+        if ($context === null) {
+            return [
+                'policy_version' => $configuredPolicyVersion,
+                'decision_method' => null,
+                'locale' => null,
+                'jurisdiction' => null,
+                'legal_basis' => 'consent',
+            ];
+        }
+
+        if ($context->policyVersion !== null && $context->policyVersion !== $configuredPolicyVersion) {
+            throw new InvalidArgumentException('Consent decision policy_version does not match the configured policy version.');
+        }
+
+        if ($context->method !== null && mb_strlen($context->method) > 32) {
+            throw new InvalidArgumentException('Consent decision method exceeds 32 characters.');
+        }
+
+        if ($context->locale !== null && mb_strlen($context->locale) > 16) {
+            throw new InvalidArgumentException('Consent decision locale exceeds 16 characters.');
+        }
+
+        if ($context->jurisdiction !== null && mb_strlen($context->jurisdiction) > 32) {
+            throw new InvalidArgumentException('Consent decision jurisdiction exceeds 32 characters.');
+        }
+
+        if ($context->legalBasis === '' || mb_strlen($context->legalBasis) > 32) {
+            throw new InvalidArgumentException('Invalid consent legal basis.');
+        }
+
+        return [
+            'policy_version' => $configuredPolicyVersion,
+            'decision_method' => $context->method,
+            'locale' => $context->locale,
+            'jurisdiction' => $context->jurisdiction,
+            'legal_basis' => $context->legalBasis,
+        ];
+    }
+
     private function assertSubject(string $subject): void
     {
         if ($subject === '' || mb_strlen($subject, '8bit') > 255) {
@@ -103,13 +211,24 @@ final readonly class ManageSignalConsent implements ConsentAdministration
         }
     }
 
-    /** @param list<string> $purposes */
-    private function decide(string $propertyId, string $subject, string $status, array $purposes, ?CarbonImmutable $expiresAt, ?string $tokenHash): bool
-    {
+    /**
+     * @param  list<string>  $purposes
+     * @param  array{policy_version: string|null, decision_method: string|null, locale: string|null, jurisdiction: string|null, legal_basis: string}  $decision
+     */
+    private function decide(
+        string $propertyId,
+        string $subject,
+        string $status,
+        array $purposes,
+        ?CarbonImmutable $expiresAt,
+        ?string $tokenHash,
+        array $decision,
+        ResolvedPrivacyPolicy $policy,
+    ): bool {
         $owner = SignalOwnershipGuard::resolveOwnerOrFail('manage signal consent');
         $property = SignalOwnershipGuard::findPropertyOrFail($propertyId, $owner);
 
-        return $property->getConnection()->transaction(function () use ($property, $subject, $status, $purposes, $expiresAt, $tokenHash): bool {
+        return $property->getConnection()->transaction(function () use ($property, $subject, $status, $purposes, $expiresAt, $tokenHash, $decision, $policy): bool {
             $lockedProperty = TrackedProperty::query()->forOwner()->whereKey($property->id)->sharedLock()->firstOrFail();
             $this->cache->forgetConsent((string) $lockedProperty->id);
             $hash = $this->subjectHash((string) $lockedProperty->id, $subject);
@@ -123,17 +242,37 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                 return false;
             }
 
+            $now = CarbonImmutable::now();
+            $existed = $consent !== null;
+            $previousStatus = $consent?->status;
+            $previousPurposes = $consent !== null ? ($consent->purposes ?? []) : null;
             $consent ??= new SignalConsent;
 
-            $previouslyActive = $consent->exists && $consent->allows('analytics', CarbonImmutable::now());
-            $previouslyLinked = $consent->exists && $consent->allows('identity_linkage', CarbonImmutable::now());
-            $nextLinked = $status === 'granted' && in_array('identity_linkage', $purposes, true);
+            $previouslyActive = $consent->exists && $consent->isLive($now);
+            $identityExempt = $policy->policyFor(SignalPurpose::IdentityLinkage) === PurposePolicy::Exempt;
+            $previouslyLinked = $consent->exists && ($consent->allows(SignalPurpose::IdentityLinkage, $now) || $identityExempt);
+            $nextLinked = $status === 'granted' && (
+                in_array(SignalPurpose::IdentityLinkage->value, $purposes, true)
+                || $identityExempt
+            );
+            $keepMarketing = $status === 'granted' && (
+                in_array(SignalPurpose::Marketing->value, $purposes, true)
+                || $policy->policyFor(SignalPurpose::Marketing) === PurposePolicy::Exempt
+            );
+            $keepPreciseLocation = $status === 'granted' && (
+                in_array(SignalPurpose::PreciseLocation->value, $purposes, true)
+                || $policy->policyFor(SignalPurpose::PreciseLocation) === PurposePolicy::Exempt
+            );
+            $keepExperienceRecording = $status === 'granted' && (
+                in_array(SignalPurpose::ExperienceRecording->value, $purposes, true)
+                || $policy->policyFor(SignalPurpose::ExperienceRecording) === PurposePolicy::Exempt
+            );
             $retireIdentity = $consent->exists && (! $previouslyActive || $status !== 'granted' || $previouslyLinked !== $nextLinked);
 
             if ($consent->exists) {
                 SignalInbox::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)->whereIn('status', ['pending', 'quarantined'])->update([
-                        'status' => 'discarded', 'payload' => null, 'failure_code' => 'consent_changed', 'processed_at' => CarbonImmutable::now(),
+                        'status' => 'discarded', 'payload' => null, 'failure_code' => 'consent_changed', 'processed_at' => $now,
                     ]);
             }
 
@@ -151,7 +290,7 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                     ]);
             }
 
-            if ($consent->exists && ! in_array('marketing', $purposes, true)) {
+            if ($consent->exists && ! $keepMarketing) {
                 $this->scrubMarketingTraits($lockedProperty, $consent->id);
             }
 
@@ -160,7 +299,7 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                     ->where('consent_id', $consent->id)->update(['session_identifier' => null]);
             }
 
-            if ($consent->exists && ! in_array('marketing', $purposes, true)) {
+            if ($consent->exists && ! $keepMarketing) {
                 SignalSession::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)->update([
                         'referrer' => null, 'utm_source' => null, 'utm_medium' => null,
@@ -168,7 +307,7 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                     ]);
             }
 
-            if ($consent->exists && ! in_array('precise_location', $purposes, true)) {
+            if ($consent->exists && ! $keepPreciseLocation) {
                 SignalSession::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)->update([
                         'latitude' => null, 'longitude' => null, 'accuracy_meters' => null,
@@ -180,7 +319,7 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                     ]);
             }
 
-            if ($consent->exists && ! in_array('marketing', $purposes, true)) {
+            if ($consent->exists && ! $keepMarketing) {
                 SignalEvent::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)->update([
                         'referrer' => null, 'source' => null, 'medium' => null,
@@ -188,20 +327,26 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                     ]);
             }
 
-            if ($consent->exists && ! in_array('experience_recording', $purposes, true)) {
+            if ($consent->exists && ! $keepExperienceRecording) {
                 SignalEvent::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)
                     ->whereIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)
                     ->update(['properties' => null, 'property_types' => null, 'marketing_property_keys' => null]);
             }
 
-            if ($consent->exists && ! in_array('marketing', $purposes, true)) {
+            if ($consent->exists && ! $keepMarketing) {
                 $this->scrubMarketingProperties($lockedProperty, $consent->id);
             }
 
             if ($consent->exists && ($retireIdentity || $status !== 'granted' || array_diff($consent->purposes ?? [], $purposes) !== [])) {
                 $this->exports->invalidate($lockedProperty->id);
             }
+
+            $withdrawnAt = match ($status) {
+                'withdrawn' => $now,
+                'granted' => null,
+                default => $consent->withdrawn_at,
+            };
 
             $consent->fill([
                 'tracked_property_id' => $lockedProperty->id,
@@ -211,9 +356,40 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                 'token_hash' => $tokenHash,
                 'status' => $status,
                 'purposes' => $purposes,
-                'decided_at' => CarbonImmutable::now(),
+                'policy_version' => $decision['policy_version'],
+                'decision_method' => $decision['decision_method'],
+                'locale' => $decision['locale'],
+                'jurisdiction' => $decision['jurisdiction'],
+                'legal_basis' => $decision['legal_basis'],
+                'decided_at' => $now,
                 'expires_at' => $expiresAt,
+                'withdrawn_at' => $withdrawnAt,
             ])->save();
+
+            $eventType = $status === 'granted' && $existed && $previousStatus === 'granted'
+                ? 'updated'
+                : $status;
+
+            SignalConsentEvent::query()->create([
+                'tracked_property_id' => $lockedProperty->id,
+                'consent_id' => $consent->id,
+                'owner_type' => $lockedProperty->owner_type,
+                'owner_id' => $lockedProperty->owner_id,
+                'subject_hash' => $hash,
+                'event_type' => $eventType,
+                'previous_status' => $previousStatus,
+                'status' => $status,
+                'previous_purposes' => $previousPurposes,
+                'purposes' => $purposes,
+                'policy_version' => $decision['policy_version'],
+                'decision_method' => $decision['decision_method'],
+                'locale' => $decision['locale'],
+                'jurisdiction' => $decision['jurisdiction'],
+                'legal_basis' => $decision['legal_basis'],
+                'expires_at' => $expiresAt,
+                'occurred_at' => $now,
+                'created_at' => $now,
+            ]);
 
             return true;
         });

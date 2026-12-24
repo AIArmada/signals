@@ -44,6 +44,7 @@ The `aiarmada/signals` package is the analytics foundation for Commerce. It owns
 - Signals data is owner-aware and should follow the `commerce-support` owner-boundary rules
 - Analytics filters are not authorization; reporting endpoints and alert actions should still resolve records inside the current owner scope
 - Reverse geocoding and enrichment should be treated as analytics context, not identity proof or security validation
+- Privacy behavior is governed by a per-purpose policy matrix (`analytics`, `marketing`, `identity_linkage`, `precise_location`, `experience_recording`), each set to `required` (default), `anonymous`, `exempt`, or `disabled`, alongside configurable GPC/DNT signal handling, policy-version re-consent, append-only `signal_consent_events` audit logs, IP treatment modes (`drop`, `truncate`, `keyed_hash`, `raw`), browser identifier strategies (`cookie`, `ephemeral_hash`, `stateless`), recursive PII filtering/redaction, tiered retention, and actor-keyed k-anonymity suppression. Relaxed settings are explicit operator choices and never claim automatic legal compliance.
 
 ## Key Features
 
@@ -77,7 +78,7 @@ The package registers listeners only when related packages/events exist:
 
 Optional lifecycle integrations also cover affiliate network, Cashier, communications, customers, engagement, events, feedback, growth, inventory, membership, products, promotions, referrals, rewards, shipping and ticketing. Discover the installed event contract with `php artisan signals:catalog`; integration enablement is not consent.
 
-When browser integration is enabled, Signals can also auto-create a browser tracked property per owner/global context and inject tracker markup into eligible successful HTML responses only with a live property-scoped analytics grant. Browser and Expo clients share receipt-aware batching; the native adapter uses encrypted offline storage. Session replay is excluded.
+When browser integration is enabled, Signals can also auto-create a browser tracked property per owner/global context and inject tracker markup into eligible successful HTML responses whenever analytics collection is authorized by the effective per-purpose policy (a live property-scoped grant when `required`, or baseline anonymous/exempt policy when configured). Browser and Expo clients share receipt-aware batching; the native adapter uses encrypted offline storage. Session replay is excluded.
 
 ## Package Structure
 

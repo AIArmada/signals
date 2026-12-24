@@ -6,6 +6,7 @@ namespace AIArmada\Signals\Features\Ingestion\Models;
 
 use AIArmada\CommerceSupport\Traits\HasOwner;
 use AIArmada\CommerceSupport\Traits\HasOwnerScopeConfig;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Concerns\HasUuids;
 use Illuminate\Database\Eloquent\Model;
@@ -19,8 +20,15 @@ use Illuminate\Database\Eloquent\Model;
  * @property string|null $token_hash
  * @property string $status
  * @property list<string> $purposes
+ * @property string|null $policy_version
+ * @property string|null $decision_method
+ * @property string|null $locale
+ * @property string|null $jurisdiction
+ * @property string $legal_basis
  * @property CarbonImmutable $decided_at
  * @property CarbonImmutable|null $expires_at
+ * @property CarbonImmutable|null $withdrawn_at
+ * @property CarbonImmutable|null $erased_at
  */
 final class SignalConsent extends Model
 {
@@ -40,8 +48,15 @@ final class SignalConsent extends Model
         'token_hash',
         'status',
         'purposes',
+        'policy_version',
+        'decision_method',
+        'locale',
+        'jurisdiction',
+        'legal_basis',
         'decided_at',
         'expires_at',
+        'withdrawn_at',
+        'erased_at',
     ];
 
     protected $hidden = ['subject_hash', 'token_hash'];
@@ -50,6 +65,8 @@ final class SignalConsent extends Model
         'purposes' => 'array',
         'decided_at' => 'immutable_datetime',
         'expires_at' => 'immutable_datetime',
+        'withdrawn_at' => 'immutable_datetime',
+        'erased_at' => 'immutable_datetime',
     ];
 
     private ?string $cachedExpiresAtRaw = null;
@@ -86,7 +103,7 @@ final class SignalConsent extends Model
         return $this->cachedRevision;
     }
 
-    public function allows(string $purpose, CarbonImmutable $now): bool
+    public function isLive(CarbonImmutable $now, ?string $expectedPolicyVersion = null): bool
     {
         if (($this->attributes['status'] ?? null) !== 'granted') {
             return false;
@@ -98,9 +115,22 @@ final class SignalConsent extends Model
             return false;
         }
 
-        $purposes = $this->resolvedPurposes();
+        if ($expectedPolicyVersion !== null && ($this->attributes['policy_version'] ?? null) !== $expectedPolicyVersion) {
+            return false;
+        }
 
-        return in_array('analytics', $purposes, true) && in_array($purpose, $purposes, true);
+        return true;
+    }
+
+    public function allows(SignalPurpose | string $purpose, CarbonImmutable $now, ?string $expectedPolicyVersion = null): bool
+    {
+        if (! $this->isLive($now, $expectedPolicyVersion)) {
+            return false;
+        }
+
+        $purposeValue = $purpose instanceof SignalPurpose ? $purpose->value : $purpose;
+
+        return in_array($purposeValue, $this->resolvedPurposes(), true);
     }
 
     private function resolvedExpiresAt(): ?CarbonImmutable

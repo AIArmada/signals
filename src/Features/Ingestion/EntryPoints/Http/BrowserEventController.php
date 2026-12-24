@@ -27,7 +27,7 @@ final readonly class BrowserEventController
             eventName: (string) $payload['event_name'],
         );
         $trackedProperty = $this->requestValidator->resolveTrackedProperty($request, (string) $payload['write_key']);
-        $payload = $this->sessionMetadata->applyToBrowserPayload($payload, $this->sessionMetadata->capture($request));
+        $payload = $this->sessionMetadata->applyToBrowserPayload($payload, $this->sessionMetadata->capture($request, (string) $trackedProperty->id));
         $event = $this->action->handle($trackedProperty, $payload, trusted: false);
 
         return response()->json([

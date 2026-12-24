@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Support;
 
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentBasis;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
@@ -33,6 +35,8 @@ final class LockedSignalContext
     private function __construct(
         private readonly TrackedProperty $property,
         private readonly ?SignalConsent $grant,
+        private readonly ConsentBasis $consentBasis,
+        private readonly SignalPurpose $purpose,
         private readonly int $transactionLevel,
         private readonly PDO $pdo,
     ) {}
@@ -44,16 +48,22 @@ final class LockedSignalContext
      * @param  Closure(self): TResult  $callback
      * @return TResult
      */
-    public static function run(ReadSignalConsent $reader, TrackedProperty $property, array $payload, ?ConsentProof $proof, Closure $callback): mixed
-    {
+    public static function run(
+        ReadSignalConsent $reader,
+        TrackedProperty $property,
+        array $payload,
+        ?ConsentProof $proof,
+        Closure $callback,
+        SignalPurpose $purpose = SignalPurpose::Analytics,
+    ): mixed {
         $level = $property->getConnection()->transactionLevel();
 
         if ($level === 0) {
             throw new LogicException('A locked Signals context requires a transaction.');
         }
 
-        ['property' => $locked, 'grant' => $grant] = $reader->lockEventContext($property, $payload, proof: $proof);
-        $context = new self($locked, $grant, $level, $property->getConnection()->getPdo());
+        ['property' => $locked, 'grant' => $grant, 'basis' => $basis] = $reader->lockEventContext($property, $payload, $purpose, $proof);
+        $context = new self($locked, $grant, $basis, $purpose, $level, $property->getConnection()->getPdo());
 
         try {
             return $callback($context);
@@ -83,7 +93,7 @@ final class LockedSignalContext
         }
 
         try {
-            ['property' => $locked, 'grants' => $grants] = $reader->lockBatchProofContexts($property, $proofs, $propertyAlreadyLocked);
+            ['property' => $locked, 'grants' => $grants, 'bases' => $bases] = $reader->lockBatchProofContexts($property, $proofs, $propertyAlreadyLocked);
         } catch (SignalConsentDenied) {
             return $callback([]);
         }
@@ -92,7 +102,8 @@ final class LockedSignalContext
         $pdo = $connection->getPdo();
 
         foreach ($grants as $key => $grant) {
-            $contexts[$key] = new self($locked, $grant, $level, $pdo);
+            $basis = $bases[$key] ?? ($grant !== null ? ConsentBasis::Consent : ConsentBasis::Anonymous);
+            $contexts[$key] = new self($locked, $grant, $basis, SignalPurpose::Analytics, $level, $pdo);
         }
 
         try {
@@ -110,8 +121,13 @@ final class LockedSignalContext
      * @param  Closure(self): TResult  $callback
      * @return TResult
      */
-    public static function runLocked(TrackedProperty $property, ?SignalConsent $grant, Closure $callback): mixed
-    {
+    public static function runLocked(
+        TrackedProperty $property,
+        ?SignalConsent $grant,
+        Closure $callback,
+        ?ConsentBasis $consentBasis = null,
+        SignalPurpose $purpose = SignalPurpose::Analytics,
+    ): mixed {
         $connection = $property->getConnection();
         $level = $connection->transactionLevel();
 
@@ -119,7 +135,8 @@ final class LockedSignalContext
             throw new LogicException('A locked Signals context requires a transaction.');
         }
 
-        $context = new self($property, $grant, $level, $connection->getPdo());
+        $basis = $consentBasis ?? ($grant !== null ? ConsentBasis::Consent : ConsentBasis::Exempt);
+        $context = new self($property, $grant, $basis, $purpose, $level, $connection->getPdo());
 
         try {
             return $callback($context);
@@ -131,11 +148,12 @@ final class LockedSignalContext
     /**
      * @template TResult
      *
-     * @param  array<string, SignalConsent|null>  $grants  receipt id => already-locked grant
+     * @param  array<string, SignalConsent|null>  $grants
      * @param  Closure(array<string, self>): TResult  $callback
+     * @param  array<string, ConsentBasis>  $bases
      * @return TResult
      */
-    public static function runLockedBatch(TrackedProperty $property, array $grants, Closure $callback): mixed
+    public static function runLockedBatch(TrackedProperty $property, array $grants, Closure $callback, array $bases = []): mixed
     {
         $connection = $property->getConnection();
         $level = $connection->transactionLevel();
@@ -148,7 +166,8 @@ final class LockedSignalContext
         $pdo = $connection->getPdo();
 
         foreach ($grants as $key => $grant) {
-            $contexts[$key] = new self($property, $grant, $level, $pdo);
+            $basis = $bases[$key] ?? ($grant !== null ? ConsentBasis::Consent : ConsentBasis::Anonymous);
+            $contexts[$key] = new self($property, $grant, $basis, SignalPurpose::Analytics, $level, $pdo);
         }
 
         try {
@@ -173,15 +192,27 @@ final class LockedSignalContext
     {
         $this->assertActive($property);
 
+        $reader = app(ReadSignalConsent::class);
+        $policy = $reader->policy((string) $property->id);
+        $now = CarbonImmutable::now();
+
         if ($this->grant === null) {
-            if (! SignalConsentMode::current()->allowsAnonymousAnalytics()) {
+            $resolved = $policy->evaluate($this->purpose, hasLiveGrant: false, grantAllowsPurpose: false);
+
+            if ($resolved === null) {
                 throw new SignalConsentDenied;
             }
 
             return null;
         }
 
-        if (! $this->grant->allows('analytics', CarbonImmutable::now())) {
+        if (! $this->grant->isLive($now, $policy->policyVersion)) {
+            throw new SignalConsentDenied;
+        }
+
+        $resolved = $policy->evaluate($this->purpose, hasLiveGrant: true, grantAllowsPurpose: $this->grant->allows($this->purpose, $now, $policy->policyVersion));
+
+        if ($resolved === null) {
             throw new SignalConsentDenied;
         }
 
@@ -191,6 +222,11 @@ final class LockedSignalContext
     public function consentId(): ?string
     {
         return $this->grant?->id;
+    }
+
+    public function consentBasis(): ConsentBasis
+    {
+        return $this->consentBasis;
     }
 
     public function recordEventLock(TrackedProperty $property, string $source, string $key): void

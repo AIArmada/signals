@@ -6,6 +6,8 @@ namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentBasis;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Jobs\ReverseGeocodeSessionJob;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
@@ -60,21 +62,22 @@ final readonly class CaptureSignalGeolocation
 
             $persist = function () use ($sessionIdentifier, $trackedProperty, $payload, $latitude, $longitude): ?SignalSession {
                 try {
-                    ['property' => $lockedProperty, 'grant' => $grant] = $this->grants->lockEventContext($trackedProperty, $payload, 'precise_location');
+                    ['property' => $lockedProperty, 'grant' => $grant, 'basis' => $basis] = $this->grants->lockEventContext($trackedProperty, $payload, SignalPurpose::PreciseLocation);
                 } catch (SignalConsentDenied) {
                     return null;
                 }
 
+                $sessionQuery = SignalSession::query()
+                    ->where('session_identifier', $sessionIdentifier)
+                    ->where('tracked_property_id', $trackedProperty->id);
+
                 if ($grant === null) {
-                    return null;
+                    $sessionQuery->whereNull('consent_id');
+                } else {
+                    $sessionQuery->where('consent_id', $grant->id);
                 }
 
-                $session = SignalSession::query()
-                    ->where('consent_id', $grant->id)
-                    ->where('session_identifier', $sessionIdentifier)
-                    ->where('tracked_property_id', $trackedProperty->id)
-                    ->lockForUpdate()
-                    ->first();
+                $session = $sessionQuery->lockForUpdate()->first();
 
                 if ($session === null || ($session->latitude !== null && $session->longitude !== null)) {
                     return null;
@@ -85,21 +88,33 @@ final readonly class CaptureSignalGeolocation
                     ? (int) round((float) $accuracy)
                     : null;
 
-                LockedSignalContext::runLocked($lockedProperty, $grant, function (LockedSignalContext $context) use ($session, $latitude, $longitude, $accuracy): void {
-                    if ($session->signal_identity_id !== null) {
-                        $context->markVerifiedIdentity((string) $session->signal_identity_id);
-                    }
+                LockedSignalContext::runLocked(
+                    $lockedProperty,
+                    $grant,
+                    function (LockedSignalContext $context) use ($session, $grant, $latitude, $longitude, $accuracy): void {
+                        if ($session->signal_identity_id !== null) {
+                            $context->markVerifiedIdentity((string) $session->signal_identity_id);
+                        }
 
-                    SignalOwnershipGuard::withVerifiedContext($context, function () use ($session, $latitude, $longitude, $accuracy): void {
-                        $session->update([
-                            'latitude' => (float) $latitude,
-                            'longitude' => (float) $longitude,
-                            'accuracy_meters' => $accuracy,
-                            'geolocation_source' => 'browser',
-                            'geolocation_captured_at' => CarbonImmutable::now(),
-                        ]);
-                    });
-                });
+                        SignalOwnershipGuard::withVerifiedContext($context, function () use ($session, $grant, $latitude, $longitude, $accuracy): void {
+                            $attributes = [
+                                'latitude' => (float) $latitude,
+                                'longitude' => (float) $longitude,
+                                'accuracy_meters' => $accuracy,
+                                'geolocation_source' => 'browser',
+                                'geolocation_captured_at' => CarbonImmutable::now(),
+                            ];
+
+                            if ($grant === null && $session->consent_id === null) {
+                                $attributes['consent_basis'] = ConsentBasis::Exempt->value;
+                            }
+
+                            $session->update($attributes);
+                        });
+                    },
+                    $basis,
+                    SignalPurpose::PreciseLocation,
+                );
 
                 return $session;
             };

@@ -7,7 +7,7 @@ title: Troubleshooting
 ## No Events Are Ingested
 
 - Confirm `write_key` belongs to an existing active `TrackedProperty` in the selected owner context.
-- Confirm the host has issued a live property-scoped analytics grant and supplies its token or the current browser grant revision. Never issue a grant automatically to resolve missing telemetry.
+- Confirm the effective privacy policy under `signals.features.privacy.purposes.*` allows collection: purposes set to `'required'` need a live property-scoped grant (and token or matching browser grant revision), `'anonymous'` or `'exempt'` permit collection without a grant unless suppressed by GPC/DNT or an explicit invalid credential, and `'disabled'` rejects collection unconditionally. Never issue a grant automatically to resolve missing telemetry.
 - An explicit non-null `tracked_property.id` must be a valid UUID of the selected active property; malformed or unavailable IDs fail closed rather than falling back to another property.
 - Confirm `signals.http.prefix` and `signals.http.middleware` match your app routing.
 - Check request validation errors for required fields (`session_identifier`, `path`, `url` for page views).
@@ -30,7 +30,7 @@ title: Troubleshooting
 
 - Ensure the `signals.browser` middleware ran for the request that rendered the page.
 - If you disabled automatic middleware registration, attach `signals.browser` manually to your web routes or middleware group.
-- Check cookie settings under `signals.integrations.browser.identifiers.*` if you are serving across subdomains or HTTPS-only environments.
+- Check identifier strategy and cookie settings under `signals.integrations.browser.identifiers.*` (`strategy = 'cookie'` is required for visitor/session cookies; `'ephemeral_hash'` and `'stateless'` intentionally omit persistent cookies). Check path/domain/secure/SameSite if serving across subdomains or HTTPS-only environments.
 
 ## Device / Browser Fields Stay Empty
 
@@ -42,7 +42,9 @@ title: Troubleshooting
 
 - Ensure `signals.features.geolocation.enabled` is true.
 - Confirm the rendered tracker script includes `data-enable-geolocation="true"`.
-- Verify the subject granted the separate `precise_location` purpose and the browser granted geolocation permission.
+- Verify the subject granted the separate `precise_location` purpose (or `precise_location` is configured as `exempt`) and the browser granted geolocation permission.
+- Check `signals.features.privacy.policy_version` and `ConsentRead::reconsentRequired()` if existing browser grants stopped collecting after a policy bump.
+- Inspect the **Privacy posture** section in Filament Data Health (or `PrivacyPostureRead::current()`) for fail-closed configuration errors, relaxed-mode warnings (`exempt`, `raw` IP, `min_cohort_size = 0`), and effective GPC/DNT overrides.
 - Confirm `POST /api/signals/collect/geo` is reachable through the configured Signals HTTP prefix.
 
 ## Cloudflare IP / Country Headers Are Ignored

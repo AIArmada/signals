@@ -5,11 +5,18 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Support;
 
 use AIArmada\Signals\Contracts\UserAgentParser;
+use AIArmada\Signals\Features\Ingestion\Api\IpTreatmentMode;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Throwable;
 
 final readonly class HttpRequestSessionMetadata
 {
+    public const string HASH_SALT_CACHE_PREFIX = 'signals:ip-hash-salt:';
+
+    public const string HASHED_IP_PATTERN = '/\Ah:[0-9a-f]{32}\z/';
+
     /** @var list<string> */
     public const array CLIENT_OVERRIDE_KEYS = [
         'device_type',
@@ -67,7 +74,7 @@ final readonly class HttpRequestSessionMetadata
      *     ip_address: string|null,
      * }
      */
-    public function capture(Request $request): array
+    public function capture(Request $request, string $propertyId = ''): array
     {
         $parsed = $this->parseUserAgent((string) $request->userAgent());
         $countryCode = null;
@@ -84,11 +91,11 @@ final readonly class HttpRequestSessionMetadata
 
         $ipAddress = null;
 
-        if ((bool) config('signals.features.ip_tracking.enabled', true)) {
+        if ($this->ipMode() !== IpTreatmentMode::Drop) {
             $clientIp = $this->resolveClientIp($request);
 
             if ($clientIp !== null) {
-                $ipAddress = $this->anonymizeIpAddress($clientIp);
+                $ipAddress = $this->processIpAddress($clientIp, $propertyId);
             }
         }
 
@@ -257,13 +264,19 @@ final readonly class HttpRequestSessionMetadata
         return is_string($value) && in_array($value, self::COUNTRY_SOURCES, true) ? $value : null;
     }
 
-    public function normalizePayloadIpAddress(mixed $value): ?string
+    public function normalizePayloadIpAddress(mixed $value, string $propertyId = ''): ?string
     {
-        if (! (bool) config('signals.features.ip_tracking.enabled', true) || ! is_string($value)) {
+        $mode = $this->ipMode();
+
+        if ($mode === IpTreatmentMode::Drop || ! is_string($value)) {
             return null;
         }
 
-        return $this->anonymizeIpAddress($value);
+        if ($mode === IpTreatmentMode::KeyedHash && preg_match(self::HASHED_IP_PATTERN, $value) === 1) {
+            return $value;
+        }
+
+        return $this->processIpAddress($value, $propertyId);
     }
 
     public function resolveClientIp(Request $request): ?string
@@ -279,28 +292,130 @@ final readonly class HttpRequestSessionMetadata
         return $request->ip();
     }
 
-    public function anonymizeIpAddress(string $ip): ?string
+    public function ipMode(): IpTreatmentMode
     {
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false) {
-            $packed = inet_pton($ip);
+        $raw = config('signals.features.ip_tracking.mode', IpTreatmentMode::Truncate->value);
 
-            if ($packed === false) {
+        if (! is_string($raw)) {
+            return IpTreatmentMode::Drop;
+        }
+
+        return IpTreatmentMode::tryFrom($raw) ?? IpTreatmentMode::Drop;
+    }
+
+    public function processIpAddress(string $ip, string $propertyId = ''): ?string
+    {
+        $mode = $this->ipMode();
+
+        if ($mode === IpTreatmentMode::Drop) {
+            return null;
+        }
+
+        $isIpv6 = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+        $isIpv4 = ! $isIpv6 && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+
+        if (! $isIpv4 && ! $isIpv6) {
+            return null;
+        }
+
+        return match ($mode) {
+            IpTreatmentMode::Raw => $ip,
+            IpTreatmentMode::Truncate => $this->truncateIp($ip, $isIpv6),
+            IpTreatmentMode::KeyedHash => $this->hashIp($ip, $propertyId),
+        };
+    }
+
+    private function truncateIp(string $ip, bool $isIpv6): ?string
+    {
+        if ($isIpv6) {
+            $prefixBits = config('signals.features.ip_tracking.ipv6_prefix_bits', 48);
+
+            if (! is_int($prefixBits) || $prefixBits < 16 || $prefixBits > 128) {
                 return null;
             }
 
-            $anonymized = mb_substr($packed, 0, 6, '8bit') . str_repeat("\x00", 10);
-
-            return inet_ntop($anonymized) ?: null;
+            return $this->applyBitMask($ip, $prefixBits, 16);
         }
 
-        $parts = explode('.', $ip);
+        $prefixBits = config('signals.features.ip_tracking.ipv4_prefix_bits', 24);
 
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false && count($parts) === 4) {
-            $parts[3] = '0';
-
-            return implode('.', $parts);
+        if (! is_int($prefixBits) || $prefixBits < 8 || $prefixBits > 32) {
+            return null;
         }
 
-        return null;
+        return $this->applyBitMask($ip, $prefixBits, 4);
+    }
+
+    private function applyBitMask(string $ip, int $prefixBits, int $byteLength): ?string
+    {
+        $packed = inet_pton($ip);
+
+        if ($packed === false || mb_strlen($packed, '8bit') !== $byteLength) {
+            return null;
+        }
+
+        $masked = '';
+        $remaining = $prefixBits;
+
+        for ($i = 0; $i < $byteLength; $i++) {
+            $byte = ord($packed[$i]);
+
+            if ($remaining >= 8) {
+                $masked .= chr($byte);
+                $remaining -= 8;
+            } elseif ($remaining > 0) {
+                $mask = (0xFF << (8 - $remaining)) & 0xFF;
+                $masked .= chr($byte & $mask);
+                $remaining = 0;
+            } else {
+                $masked .= "\x00";
+            }
+        }
+
+        $result = inet_ntop($masked);
+
+        return is_string($result) ? $result : null;
+    }
+
+    private function hashIp(string $ip, string $propertyId): ?string
+    {
+        $rotationDays = config('signals.features.ip_tracking.hash_rotation_days', 1);
+
+        if (! is_int($rotationDays) || $rotationDays < 1 || $rotationDays > 30) {
+            return null;
+        }
+
+        $now = CarbonImmutable::now()->utc();
+        $bucket = (string) intdiv($now->getTimestamp(), $rotationDays * 86400);
+        $salt = $this->saltForBucket($bucket, $now, $rotationDays);
+
+        if ($salt === null) {
+            return null;
+        }
+
+        return 'h:' . mb_substr(hash_hmac('sha256', "{$propertyId}|{$bucket}|{$ip}", $salt), 0, 32);
+    }
+
+    private function saltForBucket(string $bucket, CarbonImmutable $now, int $rotationDays): ?string
+    {
+        $key = self::HASH_SALT_CACHE_PREFIX . $bucket;
+        $ttl = $now->addDays($rotationDays + 1);
+
+        try {
+            $existing = Cache::get($key);
+
+            if (is_string($existing) && $existing !== '') {
+                return $existing;
+            }
+
+            $candidate = bin2hex(random_bytes(32));
+            Cache::add($key, $candidate, $ttl);
+
+            $resolved = Cache::get($key);
+
+            return is_string($resolved) && $resolved !== '' ? $resolved : null;
+        } catch (Throwable) {
+            return null;
+        }
     }
 }

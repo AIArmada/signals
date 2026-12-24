@@ -35,11 +35,7 @@ Route::middleware([
 Route::middleware($middleware)
     ->prefix($prefix)
     ->group(function (): void {
-        $browserMiddleware = config('signals.integrations.browser.consent.enabled', false)
-            ? [EncryptCookies::class, 'throttle:signals-collect']
-            : ['throttle:signals-collect'];
-
-        Route::middleware($browserMiddleware)->group(function (): void {
+        Route::middleware([EncryptCookies::class, 'throttle:signals-collect'])->group(function (): void {
             Route::post('/collect/identify', IdentifyController::class)
                 ->name('signals.collect.identify');
 

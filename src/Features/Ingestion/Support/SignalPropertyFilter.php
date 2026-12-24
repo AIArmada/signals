@@ -14,12 +14,16 @@ namespace AIArmada\Signals\Features\Ingestion\Support;
  * drop entries that collapse to empty containers; maps drop keys that
  * collapse the same way. Traversal is bounded fail-closed: subtrees past
  * the depth bound are dropped, and keys past the node budget are dropped
- * without throwing.
+ * without throwing. Invalid regex pattern configs fail closed.
  */
 final class SignalPropertyFilter
 {
+    public const int MAX_CUSTOM_PATTERNS = 32;
+
+    public const int MAX_PATTERN_BYTES = 256;
+
     /** @var array<string, true> */
-    private const BLOCKED_KEYS = [
+    private const array CORE_BLOCKED_KEYS = [
         'email' => true,
         'phone' => true,
         'name' => true,
@@ -71,10 +75,6 @@ final class SignalPropertyFilter
         'csrftoken' => true,
     ];
 
-    private const MAX_DEPTH = 10;
-
-    private const MAX_NODES = 1000;
-
     /**
      * @param  array<string, mixed>|null  $properties
      * @return array<string, mixed>|null
@@ -85,13 +85,39 @@ final class SignalPropertyFilter
             return null;
         }
 
-        $allowlist = config('signals.features.privacy.property_allowlist', []);
+        $keyPatterns = $this->compilePatterns('signals.features.privacy.properties.extra_blocked_patterns');
+        $valuePatterns = $this->compilePatterns('signals.features.privacy.properties.value_redaction.extra_blocked_value_patterns');
+
+        if ($keyPatterns === null || $valuePatterns === null) {
+            return null;
+        }
+
+        $allowlist = config('signals.features.privacy.properties.allowlist', []);
         $allowedKeys = is_array($allowlist) ? array_values(array_filter($allowlist, 'is_string')) : [];
-        $allowAll = $trusted || in_array('*', $allowedKeys, true);
+        $trustedEnforceAllowlist = (bool) config('signals.features.privacy.properties.trusted_enforce_allowlist', false);
+        $allowAll = ($trusted && ! $trustedEnforceAllowlist) || in_array('*', $allowedKeys, true);
         $allowedKeyMap = array_flip($allowedKeys);
+        $blockedKeys = $this->resolveBlockedKeys();
+        $maxDepth = $this->boundedInt('signals.features.privacy.properties.max_depth', 10, 1, 32);
+        $maxNodes = $this->boundedInt('signals.features.privacy.properties.max_nodes', 1000, 1, 10000);
+        $blockEmails = (bool) config('signals.features.privacy.properties.value_redaction.block_emails', true);
+        $blockSecrets = (bool) config('signals.features.privacy.properties.value_redaction.block_secrets', true);
         $nodes = 0;
 
-        $filtered = $this->filterMap($properties, 1, $allowAll, $allowedKeyMap, $nodes);
+        $filtered = $this->filterMap(
+            $properties,
+            1,
+            $allowAll,
+            $allowedKeyMap,
+            $blockedKeys,
+            $keyPatterns,
+            $valuePatterns,
+            $blockEmails,
+            $blockSecrets,
+            $maxDepth,
+            $maxNodes,
+            $nodes,
+        );
 
         return $filtered === [] ? null : $filtered;
     }
@@ -99,14 +125,29 @@ final class SignalPropertyFilter
     /**
      * @param  array<mixed>  $map
      * @param  array<string, int>  $allowedKeyMap
+     * @param  array<string, true>  $blockedKeys
+     * @param  list<string>  $keyPatterns
+     * @param  list<string>  $valuePatterns
      * @return array<string, mixed>
      */
-    private function filterMap(array $map, int $depth, bool $allowAll, array $allowedKeyMap, int &$nodes): array
-    {
+    private function filterMap(
+        array $map,
+        int $depth,
+        bool $allowAll,
+        array $allowedKeyMap,
+        array $blockedKeys,
+        array $keyPatterns,
+        array $valuePatterns,
+        bool $blockEmails,
+        bool $blockSecrets,
+        int $maxDepth,
+        int $maxNodes,
+        int &$nodes,
+    ): array {
         $filtered = [];
 
         foreach ($map as $key => $value) {
-            if ($nodes >= self::MAX_NODES) {
+            if ($nodes >= $maxNodes) {
                 break;
             }
 
@@ -120,20 +161,20 @@ final class SignalPropertyFilter
                 continue;
             }
 
-            $normalized = mb_strtolower(preg_replace('/[^a-z0-9]+/i', '', $key) ?? $key);
+            $normalized = $this->normalizeKey($key);
 
-            if (isset(self::BLOCKED_KEYS[$normalized])) {
+            if (isset($blockedKeys[$normalized]) || $this->matchesAnyPattern($key, $keyPatterns)) {
                 continue;
             }
 
             if (is_array($value)) {
-                if ($depth + 1 > self::MAX_DEPTH) {
+                if ($depth + 1 > $maxDepth) {
                     continue;
                 }
 
                 $filteredValue = array_is_list($value)
-                    ? $this->filterList($value, $depth + 1, $nodes)
-                    : $this->filterMap($value, $depth + 1, false, [], $nodes);
+                    ? $this->filterList($value, $depth + 1, $blockedKeys, $keyPatterns, $valuePatterns, $blockEmails, $blockSecrets, $maxDepth, $maxNodes, $nodes)
+                    : $this->filterMap($value, $depth + 1, false, [], $blockedKeys, $keyPatterns, $valuePatterns, $blockEmails, $blockSecrets, $maxDepth, $maxNodes, $nodes);
 
                 if ($filteredValue === []) {
                     continue;
@@ -145,7 +186,7 @@ final class SignalPropertyFilter
             }
 
             if (is_string($value)) {
-                $value = $this->safeText($value);
+                $value = $this->sanitizeString($value, $blockEmails, $blockSecrets, $valuePatterns);
 
                 if ($value === null) {
                     continue;
@@ -162,23 +203,16 @@ final class SignalPropertyFilter
 
     public function safeText(mixed $value): ?string
     {
-        if (! is_string($value) || ! mb_check_encoding($value, 'UTF-8') || preg_match('/[\\x00-\\x1f\\x7f]/', $value) === 1) {
+        $valuePatterns = $this->compilePatterns('signals.features.privacy.properties.value_redaction.extra_blocked_value_patterns');
+
+        if ($valuePatterns === null) {
             return null;
         }
 
-        if (preg_match('/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/i', $value) === 1 || preg_match('/(?:Bearer\\s+\\S+|sk-[A-Za-z0-9_-]{12,}|(?:password|secret|token|api[_-]?key)=)/i', $value) === 1) {
-            return null;
-        }
+        $blockEmails = (bool) config('signals.features.privacy.properties.value_redaction.block_emails', true);
+        $blockSecrets = (bool) config('signals.features.privacy.properties.value_redaction.block_secrets', true);
 
-        if (preg_match('~^https?://~i', $value) === 1) {
-            return $this->safeUrl($value);
-        }
-
-        if (str_starts_with($value, '/')) {
-            return $this->safePath($value);
-        }
-
-        return mb_substr($value, 0, 1024);
+        return $this->sanitizeString($value, $blockEmails, $blockSecrets, $valuePatterns);
     }
 
     public function safeUrl(mixed $value): ?string
@@ -207,14 +241,27 @@ final class SignalPropertyFilter
 
     /**
      * @param  array<mixed>  $list
+     * @param  array<string, true>  $blockedKeys
+     * @param  list<string>  $keyPatterns
+     * @param  list<string>  $valuePatterns
      * @return list<mixed>
      */
-    private function filterList(array $list, int $depth, int &$nodes): array
-    {
+    private function filterList(
+        array $list,
+        int $depth,
+        array $blockedKeys,
+        array $keyPatterns,
+        array $valuePatterns,
+        bool $blockEmails,
+        bool $blockSecrets,
+        int $maxDepth,
+        int $maxNodes,
+        int &$nodes,
+    ): array {
         $filtered = [];
 
         foreach ($list as $item) {
-            if ($nodes >= self::MAX_NODES) {
+            if ($nodes >= $maxNodes) {
                 break;
             }
 
@@ -222,7 +269,7 @@ final class SignalPropertyFilter
 
             if (! is_array($item)) {
                 if (is_string($item)) {
-                    $item = $this->safeText($item);
+                    $item = $this->sanitizeString($item, $blockEmails, $blockSecrets, $valuePatterns);
 
                     if ($item === null) {
                         continue;
@@ -236,13 +283,13 @@ final class SignalPropertyFilter
                 continue;
             }
 
-            if ($depth + 1 > self::MAX_DEPTH) {
+            if ($depth + 1 > $maxDepth) {
                 continue;
             }
 
             $filteredItem = array_is_list($item)
-                ? $this->filterList($item, $depth + 1, $nodes)
-                : $this->filterMap($item, $depth + 1, false, [], $nodes);
+                ? $this->filterList($item, $depth + 1, $blockedKeys, $keyPatterns, $valuePatterns, $blockEmails, $blockSecrets, $maxDepth, $maxNodes, $nodes)
+                : $this->filterMap($item, $depth + 1, false, [], $blockedKeys, $keyPatterns, $valuePatterns, $blockEmails, $blockSecrets, $maxDepth, $maxNodes, $nodes);
 
             if ($filteredItem === []) {
                 continue;
@@ -252,5 +299,104 @@ final class SignalPropertyFilter
         }
 
         return $filtered;
+    }
+
+    /** @param list<string> $valuePatterns */
+    private function sanitizeString(mixed $value, bool $blockEmails, bool $blockSecrets, array $valuePatterns): ?string
+    {
+        if (! is_string($value) || ! mb_check_encoding($value, 'UTF-8') || preg_match('/[\\x00-\\x1f\\x7f]/', $value) === 1) {
+            return null;
+        }
+
+        if ($blockEmails && preg_match('/[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}/i', $value) === 1) {
+            return null;
+        }
+
+        if ($blockSecrets && preg_match('/(?:Bearer\\s+\\S+|sk-[A-Za-z0-9_-]{12,}|(?:password|secret|token|api[_-]?key)=)/i', $value) === 1) {
+            return null;
+        }
+
+        if ($this->matchesAnyPattern($value, $valuePatterns)) {
+            return null;
+        }
+
+        if (preg_match('~^https?://~i', $value) === 1) {
+            return $this->safeUrl($value);
+        }
+
+        if (str_starts_with($value, '/')) {
+            return $this->safePath($value);
+        }
+
+        return mb_substr($value, 0, 1024);
+    }
+
+    /** @return array<string, true> */
+    private function resolveBlockedKeys(): array
+    {
+        $blocked = self::CORE_BLOCKED_KEYS;
+        $extra = config('signals.features.privacy.properties.extra_blocked_keys', []);
+
+        if (is_array($extra)) {
+            foreach ($extra as $key) {
+                if (is_string($key) && $key !== '') {
+                    $blocked[$this->normalizeKey($key)] = true;
+                }
+            }
+        }
+
+        return $blocked;
+    }
+
+    /** @return list<string>|null */
+    private function compilePatterns(string $configKey): ?array
+    {
+        $raw = config($configKey, []);
+
+        if (! is_array($raw) || count($raw) > self::MAX_CUSTOM_PATTERNS) {
+            return null;
+        }
+
+        $patterns = [];
+
+        foreach ($raw as $pattern) {
+            if (! is_string($pattern) || mb_strlen($pattern, '8bit') > self::MAX_PATTERN_BYTES || @preg_match($pattern, '') === false) {
+                return null;
+            }
+
+            $patterns[] = $pattern;
+        }
+
+        return $patterns;
+    }
+
+    /** @param list<string> $patterns */
+    private function matchesAnyPattern(string $subject, array $patterns): bool
+    {
+        foreach ($patterns as $pattern) {
+            $match = @preg_match($pattern, $subject);
+
+            if ($match === 1 || $match === false) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function normalizeKey(string $key): string
+    {
+        return mb_strtolower(preg_replace('/[^a-z0-9]+/i', '', $key) ?? $key);
+    }
+
+    private function boundedInt(string $configKey, int $default, int $min, int $max): int
+    {
+        $raw = config($configKey, $default);
+
+        if (! is_int($raw)) {
+            return $default;
+        }
+
+        return max($min, min($max, $raw));
     }
 }

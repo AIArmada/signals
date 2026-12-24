@@ -14,6 +14,7 @@ Signals configuration lives in `config/signals.php`.
     'tables' => [
         'tracked_properties'  => 'signal_tracked_properties',
         'consents'            => 'signal_consents',
+        'consent_events'      => 'signal_consent_events',
         'inbox'               => 'signal_inbox',
         'identities'          => 'signal_identities',
         'sessions'            => 'signal_sessions',
@@ -38,7 +39,7 @@ Signals configuration lives in `config/signals.php`.
 ],
 ```
 
-Table names can be overridden individually in `database.tables`. All tables default to the `signal_` prefix. The package owns 22 tables, including `signal_report_export_artifacts`, which durably tracks every report-export file from claim allocation to physical deletion. All database JSON columns use PostgreSQL JSONB.
+Table names can be overridden individually in `database.tables`. All tables default to the `signal_` prefix. The package owns 23 tables, including `signal_consent_events` (append-only consent decision audit log) and `signal_report_export_artifacts`, which durably tracks every report-export file from claim allocation to physical deletion. All database JSON columns use PostgreSQL JSONB.
 
 Alert destination columns are the exception: `signal_alert_rules.inline_destinations` and `signal_alert_deliveries.destination` store encrypted payloads, so they use `text` rather than JSONB.
 
@@ -161,6 +162,10 @@ Funnel and retention reports use a default date window, and interactive report r
         ],
     ],
     'statement_timeout_ms' => 15000,
+    'privacy' => [
+        'min_cohort_size' => 5,
+        'suppression_scope' => 'sensitive', // 'sensitive' | 'exports' | 'all_breakdowns'
+    ],
     'funnel' => [
         'default_window_days' => 90,
     ],
@@ -169,6 +174,19 @@ Funnel and retention reports use a default date window, and interactive report r
     ],
 ],
 ```
+
+`reporting.privacy` controls actor-keyed k-anonymity suppression across analytics queries and exports:
+
+- `min_cohort_size` (default `5`, integer `>= 0`): minimum distinct actors required to publish a grouped row. Setting `0` disables cohort suppression and emits a warning in `PrivacyPostureRead` and the Filament Data Health page.
+- `suppression_scope` (default `'sensitive'`, enum `CohortSuppressionScope`):
+  - `'sensitive'` — suppresses small groups on click heatmaps and resolved precise geography queries.
+  - `'exports'` — suppresses sensitive queries plus all grouped export breakdowns.
+  - `'all_breakdowns'` — suppresses all grouped analytics queries and exports.
+
+Invalid `min_cohort_size` values fail closed to `5`; invalid `suppression_scope` values fail closed to `'all_breakdowns'`.
+
+> **warning**
+> Setting `min_cohort_size` to `0` removes small-group suppression entirely. Treat it as an explicit operator choice and verify disclosure risk; k-anonymity suppression is a privacy safeguard, not a guarantee against all inference or legal compliance.
 
 When no explicit date range is passed, reports default to the trailing `default_window_days`. Reports calculate over the complete matching dataset using PostgreSQL aggregation. `statement_timeout_ms` (default `15000`) is enforced as a PostgreSQL `statement_timeout` for interactive analytics, dashboard, funnel, and retention reads both outside and inside caller transactions: outside a transaction it runs in its own transaction, while inside a caller transaction it applies through a PostgreSQL savepoint without weakening a stricter caller timeout or leaking after return or failure. A value at or below zero disables it, and background report exports retain their 30-second statement timeout budget. `requester_provider` supplies explicit report requester identity where configured, and `notifications.destinations` lists named email, Slack, and webhook destinations available to report schedules.
 
@@ -192,9 +210,24 @@ with one of them would drop the sibling keys.
 ```php
 // inside features
 'ip_tracking' => [
-    'enabled'   => true,
+    'mode'               => 'truncate', // 'drop' | 'truncate' | 'keyed_hash' | 'raw'
+    'ipv4_prefix_bits'   => 24,         // 8..32
+    'ipv6_prefix_bits'   => 48,         // 16..128
+    'hash_rotation_days' => 1,          // 1..30
 ],
 ```
+
+`mode` (`IpTreatmentMode`) controls how client IP addresses are stored at ingestion:
+
+- `'truncate'` (default) — masks IPv4 addresses to `ipv4_prefix_bits` (default `/24`) and IPv6 addresses to `ipv6_prefix_bits` (default `/48`).
+- `'keyed_hash'` — stores a keyed HMAC digest rotated every `hash_rotation_days` (default `1`).
+- `'drop'` — discards IP addresses completely (`null`).
+- `'raw'` — stores the full IP address without truncation or hashing. Emits a privacy warning in `PrivacyPostureRead` and Filament Data Health.
+
+Invalid `mode` values fail closed to `'drop'`. Invalid prefix bits or rotation days report configuration errors in `PrivacyPostureRead`.
+
+> **warning**
+> Setting `ip_tracking.mode` to `'raw'` persists full client IP addresses. Only enable it when explicitly required and legally justified for your jurisdiction. This package never certifies automatic legal compliance.
 
 ### Auth Tracking
 
@@ -232,52 +265,112 @@ Geolocation and reverse geocoding are independently opt-in (`enabled: false`) an
 ],
 ```
 
-### Privacy — Consent Mode and Property Allowlist
+### Privacy — Per-Purpose Policies, Browser Signals, and Property Filtering
 
 ```php
 // inside features
 'privacy' => [
-    'consent_mode' => 'required', // 'required' | 'anonymous_analytics'
-    'property_allowlist' => [
-        'assignment_id', 'affiliate_code', 'affiliate_id', 'attribution_id',
-        'cart_id', 'cart_identifier', 'cart_instance', 'cart_total_minor',
-        'channel', 'checkout', 'checkout_session_id',
-        'commission_minor', 'conversion_id', 'conversion_type',
-        'currency', 'external_reference',
-        'depth_percent', 'interaction_key', 'result_count',
-        'client_origin', 'client_origin_source', 'client_platform', 'client_family', 'client_transport',
-        'surface', 'page', 'component', 'control', 'label',
-        'entity_type', 'entity_id', 'href', 'field_name', 'field_type',
-        'interaction_rule_id', 'interaction_rule_slug', 'interaction_rule_name',
-        'interaction_trigger_type', 'interaction_selector',
-        'element_tag', 'element_id', 'element_class', 'element_href',
-        'action', 'accordion_state', 'media_current_time', 'media_duration',
-        'app_version', 'app_build', 'network_type', 'screen',
-        'heatmap_cell', 'viewport_class', 'page_version',
-        'metric_name', 'metric_value', 'metric_unit', 'release_version', 'error_kind',
-        'experiment_contexts', 'experiment_id', 'experiment_slug',
-        'first_order', 'gateway', 'item_count', 'item_id', 'item_name',
-        'items_count', 'landing_url', 'line_total_minor', 'medium',
-        'module_type',
-        'order_id', 'order_number', 'order_reference',
-        'payment_gateway', 'quantity', 'referrer_url',
-        'shipping_method', 'source_event_id', 'status',
-        'subtotal_minor', 'subject_key', 'subject_instance',
-        'title', 'total_minor', 'total_quantity', 'transaction_id',
-        'unique_item_count', 'unit_price_minor', 'value_minor',
-        'voucher_code', 'voucher_id', 'voucher_name', 'voucher_type', 'voucher_value',
-        'variant_code', 'variant_id',
+    'policy_version' => null, // optional string version for re-consent tracking
+    'purposes' => [
+        'analytics' => 'required',            // 'required' | 'anonymous' | 'exempt' | 'disabled'
+        'marketing' => 'required',            // 'required' | 'exempt' | 'disabled'
+        'identity_linkage' => 'required',     // 'required' | 'exempt' | 'disabled'
+        'precise_location' => 'required',     // 'required' | 'exempt' | 'disabled'
+        'experience_recording' => 'required', // 'required' | 'exempt' | 'disabled'
+    ],
+    'browser_signals' => [
+        'gpc_mode' => 'suppress_implicit', // 'ignore' | 'suppress_implicit' | 'override_all'
+        'gpc_suppressed_purposes' => [
+            'marketing',
+            'identity_linkage',
+            'precise_location',
+            'experience_recording',
+        ],
+        'dnt_mode' => 'ignore', // 'ignore' | 'suppress_implicit' | 'override_all'
+        'dnt_suppressed_purposes' => [
+            'marketing',
+            'identity_linkage',
+            'precise_location',
+            'experience_recording',
+        ],
+    ],
+    'properties' => [
+        'allowlist' => [
+            'assignment_id', 'affiliate_code', 'affiliate_id', 'attribution_id',
+            'cart_id', 'cart_identifier', 'cart_instance', 'cart_total_minor',
+            'channel', 'checkout', 'checkout_session_id',
+            'commission_minor', 'conversion_id', 'conversion_type',
+            'currency', 'external_reference',
+            'depth_percent', 'interaction_key', 'result_count',
+            'client_origin', 'client_origin_source', 'client_platform', 'client_family', 'client_transport',
+            'surface', 'page', 'component', 'control', 'label',
+            'entity_type', 'entity_id', 'href', 'field_name', 'field_type',
+            'interaction_rule_id', 'interaction_rule_slug', 'interaction_rule_name',
+            'interaction_trigger_type', 'interaction_selector',
+            'element_tag', 'element_id', 'element_class', 'element_href',
+            'action', 'accordion_state', 'media_current_time', 'media_duration',
+            'app_version', 'app_build', 'network_type', 'screen',
+            'heatmap_cell', 'viewport_class', 'page_version',
+            'metric_name', 'metric_value', 'metric_unit', 'release_version', 'error_kind',
+            'experiment_contexts', 'experiment_id', 'experiment_slug',
+            'first_order', 'gateway', 'item_count', 'item_id', 'item_name',
+            'items_count', 'landing_url', 'line_total_minor', 'medium',
+            'module_type',
+            'order_id', 'order_number', 'order_reference',
+            'payment_gateway', 'quantity', 'referrer_url',
+            'shipping_method', 'source_event_id', 'status',
+            'subtotal_minor', 'subject_key', 'subject_instance',
+            'title', 'total_minor', 'total_quantity', 'transaction_id',
+            'unique_item_count', 'unit_price_minor', 'value_minor',
+            'voucher_code', 'voucher_id', 'voucher_name', 'voucher_type', 'voucher_value',
+            'variant_code', 'variant_id',
+        ],
+        'trusted_enforce_allowlist' => false,
+        'extra_blocked_keys' => [],
+        'extra_blocked_patterns' => [],
+        'extra_marketing_keys' => [],
+        'value_redaction' => [
+            'block_emails' => true,
+            'block_secrets' => true,
+            'extra_blocked_value_patterns' => [],
+        ],
+        'max_depth' => 10,
+        'max_nodes' => 1000,
     ],
 ],
 ```
 
-Raw PII such as email, phone, names, and full metadata is excluded by default. Only the keys listed here are stored on `SignalEvent.properties`. Add operational fields that are safe to store; remove any that are sensitive for your use case.
+All five purposes (`SignalPurpose`) default to `'required'`, which requires a live property-bound `SignalConsent` grant (`consent_basis = 'consent'`). Each purpose (`analytics`, `marketing`, `identity_linkage`, `precise_location`, `experience_recording`) accepts one `PurposePolicy` value:
 
-`consent_mode` defaults to `'required'`, which requires a live property-bound `SignalConsent` grant for all collection. Setting `consent_mode` to `'anonymous_analytics'` permits anonymous first-party analytics (page views, sessions, aggregate events, and anonymous visitor IDs with `consent_id = null` and `consent_revision = null`) only when `integrations.browser.consent.enabled` is `false`. Any invalid value or contradictory `integrations.browser.consent.enabled = true` fails closed to `'required'`. Even in `'anonymous_analytics'` mode, optional purposes (`marketing`, `identity_linkage`, `precise_location`, and `experience_recording`) remain strictly denied without a live `SignalConsent` grant, so UTMs, referrer, marketing properties, `external_id`, `email`, traits, geolocation, and heatmaps are stripped or rejected. Any request carrying an explicit consent credential (`consent_token`, `consent_revision`, query-string credential, `signals.consent_token` request attribute, or resolver-returned token) never falls back to anonymous mode and fails closed if invalid, expired, or revoked. Enabling `anonymous_analytics` removes the consent gate for baseline analytics; host operators are responsible for verifying legal compliance for their jurisdiction and disclosures.
+- `'required'` — requires a live property-bound `SignalConsent` grant.
+- `'anonymous'` — valid **only** for `analytics`; permits collection without a grant (`consent_basis = 'anonymous'`, `consent_id = null`, `consent_revision = null`). Configuring `'anonymous'` on any other purpose fails closed to `'required'` with a configuration error.
+- `'exempt'` — explicitly exempts the purpose from consent (`consent_basis = 'exempt'`). Emits a privacy warning in `PrivacyPostureRead` and Filament Data Health.
+- `'disabled'` — hard-disables the purpose even when a grant exists.
 
-The default allowlist now includes Growth attribution keys such as `experiment_id`, `variant_id`, `assignment_id`, and `experiment_contexts`.
+Invalid policy values fail closed to `'required'`. When `policy_version` is set to a non-empty string, grants record that version; bumping `policy_version` marks older grants as `reconsentRequired` until refreshed. An invalid `policy_version` fails closed and disables offering purposes on the consent gate. Bind a custom `PrivacyPolicyResolver` when you need request-aware policies or named profiles.
 
-Property filtering is recursive. The blocklist is applied to every nested map and to maps inside lists, so an allowlisted container cannot smuggle a blocked key such as `email`, `phone`, or `metadata`. The allowlist gates top-level keys only; it does not exempt descendants from the blocklist. Traversal is bounded fail-closed at 10 levels and 1000 nodes, and anything past those bounds is dropped instead of persisted. Identity traits use the same filter. Trusted ingestion bypasses the top-level allowlist, not recursive sensitivity filtering, size bounds, or URL minimization. Producers must still send only explicitly approved, non-sensitive properties.
+`browser_signals` configures Global Privacy Control (`gpc_mode`) and Do Not Track (`dnt_mode`) handling using `BrowserSignalMode`:
+
+- `'ignore'` — does not alter purpose policies when the browser signal is present.
+- `'suppress_implicit'` — downgrades listed `*_suppressed_purposes` from `anonymous`/`exempt` to `required` while still honoring an explicit user grant.
+- `'override_all'` — hard-disables listed `*_suppressed_purposes` even when a grant exists.
+
+By default, `gpc_mode` is `'suppress_implicit'` and `dnt_mode` is `'ignore'`, both targeting the four non-analytics purposes (`marketing`, `identity_linkage`, `precise_location`, `experience_recording`).
+
+> **warning**
+> Configuring purposes as `'anonymous'` or `'exempt'`, setting `ip_tracking.mode` to `'raw'`, or setting `reporting.privacy.min_cohort_size` to `0` are explicit operator choices. Signals does not provide legal advice or certify automatic compliance with any privacy regulation. Clean-break policy changes include no backward-compatibility aliases or historical backfills.
+
+Property filtering under `features.privacy.properties`:
+
+- `allowlist` — top-level keys permitted on untrusted browser payloads. Includes Growth attribution keys (`experiment_id`, `variant_id`, `assignment_id`, `experiment_contexts`) and tracker interaction metadata.
+- `trusted_enforce_allowlist` (default `false`) — when `true`, applies the top-level allowlist to trusted server events as well.
+- `extra_blocked_keys` — additional key names stripped recursively alongside the built-in PII blocklist.
+- `extra_blocked_patterns` — up to 32 PCRE regex patterns (max 256 bytes each) matching blocked key names; invalid patterns fail closed and report errors in `PrivacyPostureRead`.
+- `extra_marketing_keys` — additional property keys classified as marketing-sensitive and scrubbed on marketing consent withdrawal or narrowing.
+- `value_redaction` — value-level redaction toggles (`block_emails`, `block_secrets`) and `extra_blocked_value_patterns` (same pattern count/byte limits and fail-closed behavior).
+- `max_depth` (default `10`, bounded `1..32`) and `max_nodes` (default `1000`, bounded `1..10000`) — fail-closed recursive traversal bounds.
+
+Raw PII such as email, phone, names, and full metadata is excluded by default. The blocklist and value redaction run recursively on every nested map and list inside allowlisted containers. Identity traits pass through the same filter.
 
 ### Alerts
 
@@ -328,7 +421,32 @@ Each integration is independently toggled. `browser`, `cart`, and `filament_cart
     'exclude_routes' => [],
     'consent' => [
         'enabled' => false,
+        'route_prefix' => 'signals/privacy',
         'view' => 'signals::browser-consent',
+        'purposes' => ['analytics'],
+        'expiry_days' => 90,
+        'max_expiry_days' => 365,
+        'policy_url' => null,
+        'return_url' => '/',
+        'cookie' => [
+            'name_prefix' => 'signals_consent_',
+            'path' => '/',
+            'domain' => null,
+            'secure' => null,
+            'same_site' => 'lax',
+        ],
+        'csp_nonce' => null,
+        'copy' => [
+            'title' => null,
+            'intro' => null,
+            'baseline_notice' => null,
+            'policy_link_label' => null,
+            'save_label' => null,
+            'accept_all_label' => null,
+            'reject_all_label' => null,
+            'return_label' => null,
+            'purposes' => [],
+        ],
     ],
     'engagement' => [
         'enabled' => true,
@@ -348,6 +466,8 @@ Each integration is independently toggled. `browser`, `cart`, and `filament_cart
         ],
     ],
     'identifiers' => [
+        'strategy' => 'cookie', // 'cookie' | 'ephemeral_hash' | 'stateless'
+        'ephemeral_rotation_hours' => 24, // 1..24
         'visitor_cookie_name' => 'sig_vid',
         'session_cookie_name' => 'sig_sid',
         'visitor_cookie_ttl_seconds' => 31_536_000,
@@ -381,7 +501,9 @@ Browser integration controls:
 - default cookie names and lifetimes
 - automatic tracked-property creation for browser analytics
 - whether browser identify / geolocation payloads should be emitted
-- optional first-party consent UI, engagement, heatmap, and performance observations
+- optional first-party consent gate (`route_prefix`, `purposes`, `expiry_days` / `max_expiry_days`, `policy_url`, safe same-origin `return_url`, cookie `name_prefix`/`path`/`domain`/`secure`/`same_site`, optional `csp_nonce` string or closure, and localized `copy` overrides backed by `signals::consent.*`). Rebuild Laravel's route cache after changing `route_prefix` because it is bound at route registration.
+- browser identifier strategy (`BrowserIdentifierStrategy`): `'cookie'` (default persistent `sig_vid`/`sig_sid` cookies), `'ephemeral_hash'` (cookieless HMAC rotated every `ephemeral_rotation_hours`, `1..24`), or `'stateless'` (no persistent visitor/session cookie). Invalid values fail closed to `'stateless'`. Using `'cookie'` alongside an `'anonymous'` analytics policy emits a warning in `PrivacyPostureRead`.
+- optional engagement, heatmap, and performance observations
 
 `TrackerScriptController` serves the cached tracker bundle with a content-version query string (`?v=<hash>`), a SHA-256 `ETag`, `304` conditional responses, and public immutable caching for matching versions (`Cache-Control: public, max-age=86400, immutable`; unversioned requests revalidate with `public, max-age=3600, must-revalidate`). Personalized HTML responses that inject browser state remain `Cache-Control: private, no-store`. Browser property and interaction-rule metadata use `OwnerCache` with immediate invalidation on model changes, while consent reads use an Octane-safe request-scoped cache that is invalidated immediately on consent or subject mutation.
 
@@ -516,9 +638,22 @@ Browser property resolution selects the configured `tracked_property.id` (when s
 
 ## Retention
 
-`signals.retention.days` defaults to events 90, identities and sessions 180, precise geo 30, daily rollups 365, and alert logs and deliveries 90 days. Session replay storage is excluded and has no retention setting. Override an owner with `signals.retention.owners['<morph-type>:<id>']` and a property with its `settings.retention` map. Property values override owner values, which override the defaults. Values must be integer days in 1–3650.
+`signals.retention.days` defaults to:
 
-Schedule `signals:prune --batch=500` in the host's Laravel scheduler, for example `Schedule::command('signals:prune --batch=500')->hourly()->withoutOverlapping();`. The command iterates owner contexts and property batches. Each pass limits each deletion category per property to 1–1000 rows, and later passes continue the work. Raw events are deleted before orphan sessions and identities; precise location fields are cleared separately. Terminal alert deliveries are pruned before unreferenced logs. Active delivery work is preserved. Aggregate metrics have a separate retention window. No historical backfill is performed.
+- `ip`: `30` (nullable integer `1..3650`; clears stored IP addresses separately from raw events)
+- `geo`: `30` (nullable/integer `1..3650`; clears precise geolocation fields separately)
+- `anonymize_raw`: `null` (nullable integer `1..3650`; when set, must be strictly less than `min(events, sessions)` and strips identifying fields from raw rows before hard deletion)
+- `events`: `90`
+- `identities`: `180`
+- `sessions`: `180`
+- `rollups`: `365`
+- `logs`: `90`
+- `deliveries`: `90`
+- `consent_audit`: `1095` (append-only `signal_consent_events` retention)
+
+Session replay storage is excluded and has no retention setting. Override an owner with `signals.retention.owners['<morph-type>:<id>']` and a property with its `settings.retention` map. Property values override owner values, which override the defaults. Values must be integer days in `1..3650` (with `null` allowed for `ip` and `anonymize_raw`).
+
+Schedule `signals:prune --batch=500` in the host's Laravel scheduler, for example `Schedule::command('signals:prune --batch=500')->hourly()->withoutOverlapping();`. The command iterates owner contexts and property batches. Each pass limits each deletion category per property to 1–1000 rows, and later passes continue the work. IP and precise location fields are cleared on their own horizons, optional `anonymize_raw` strips raw identifying columns before hard deletion, raw events are deleted before orphan sessions and identities, and `consent_audit` prunes aged `signal_consent_events` rows independently. Terminal alert deliveries are pruned before unreferenced logs. Active delivery work is preserved. Aggregate metrics have a separate retention window. No historical backfill is performed.
 
 ### Marketing consent narrowing
 
@@ -526,4 +661,4 @@ The ingestion pipeline records the names of marketing-classified custom properti
 
 ## Deployment and authorization
 
-Rebuild Laravel's configuration and route caches when changing browser consent configuration: the collect-route cookie middleware is selected at route registration. Hosts must explicitly grant the documented `signal-report.view`, `signal-report.export`, `signal-report.schedule` and delivery-channel abilities; installation alone does not authorize access. The canonical keys are the `AIArmada\Signals\Authorization\SignalPermission` enum cases, registered under the `Signals` group in `PermissionCatalog`; grant users the enum values and use the enum cases in host authorization checks. Reporting operations require an explicit `OwnerContext::withOwner(null, ...)` when no owner is resolved, including installations that disable owner scoping. This fail-closed reporting requirement prevents treating a missing owner as implicit authorization; browser consent follows its separate property-bound contract.
+Rebuild Laravel's configuration and route caches when changing `signals.integrations.browser.consent.route_prefix` or `signals.http.analytics_middleware` (both are bound at route registration). Collect routes always apply Laravel's `EncryptCookies` middleware unconditionally. Hosts must explicitly grant the documented `signal-report.view`, `signal-report.export`, `signal-report.schedule` and delivery-channel abilities; installation alone does not authorize access. The canonical keys are the `AIArmada\Signals\Authorization\SignalPermission` enum cases, registered under the `Signals` group in `PermissionCatalog`; grant users the enum values and use the enum cases in host authorization checks. Reporting operations require an explicit `OwnerContext::withOwner(null, ...)` when no owner is resolved, including installations that disable owner scoping. This fail-closed reporting requirement prevents treating a missing owner as implicit authorization; browser consent follows its separate property-bound contract.

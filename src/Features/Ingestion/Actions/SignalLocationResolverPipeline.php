@@ -8,6 +8,9 @@ use AIArmada\Signals\Contracts\ReverseGeocoderContract;
 use AIArmada\Signals\Contracts\SignalLocationResolverContract;
 use AIArmada\Signals\Data\SessionLocation;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentBasis;
+use AIArmada\Signals\Features\Ingestion\Api\PurposePolicy;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
@@ -39,33 +42,6 @@ final class SignalLocationResolverPipeline
         }
     }
 
-    /**
-     * Resolve reverse-geocoded address fields for a session.
-     *
-     * External coordinate disclosure uses a three-phase authorization boundary
-     * with no network I/O inside a database transaction. Phase 1
-     * (`authorizeDispatch()`) executes a brief locked transaction
-     * (`TrackedProperty FOR SHARE` → `SignalConsent FOR SHARE` →
-     * `SignalSession FOR SHARE`) immediately before each external geocoder
-     * dispatch. Its transaction commit is the exact authorization
-     * linearization point for outbound coordinate disclosure: a revocation
-     * committed or holding the consent lock before that point blocks the
-     * dispatch, while no database lock is held across network I/O. A
-     * revocation that commits after Phase 1 (immediately before or during
-     * the outbound HTTP request) cannot recall an already-dispatched network
-     * call; Phase 3 revalidates consent, revision, capture timestamp, and
-     * coordinates under lock (`TrackedProperty FOR SHARE` →
-     * `SignalConsent FOR SHARE` → `SignalSession FOR UPDATE`) and discards
-     * the result so zero unauthorized data is persisted.
-     *
-     * `run()` additionally fails closed with zero provider calls whenever
-     * the session connection is inside any active transaction at entry or
-     * immediately before a provider call: a Laravel transaction level above
-     * zero or an unmanaged raw PDO transaction both reject the run, because
-     * Phase 1's commit can only serve as the authorization linearization
-     * point on a real autocommit connection. Callers must invoke `run()`
-     * only outside any transaction.
-     */
     public function run(SignalSession $session): void
     {
         $connection = $session->getConnection();
@@ -75,8 +51,7 @@ final class SignalLocationResolverPipeline
         }
 
         if (! config('signals.features.geolocation.enabled', false)
-            || ! config('signals.features.geolocation.reverse_geocode.enabled', false)
-            || $session->consent_id === null) {
+            || ! config('signals.features.geolocation.reverse_geocode.enabled', false)) {
             return;
         }
 
@@ -133,21 +108,27 @@ final class SignalLocationResolverPipeline
 
         $session->getConnection()->transaction(function () use ($connectionName, $property, $sessionId, $consentId, $consentRevision, $latitude, $longitude, $geolocationCapturedAt, $result, $providerName): void {
             try {
+                $proof = $consentId !== null && $consentRevision !== null
+                    ? new ConsentProof($consentId, $consentRevision)
+                    : null;
+
                 LockedSignalContext::run(
                     app(ReadSignalConsent::class),
                     $property,
                     [],
-                    new ConsentProof($consentId, $consentRevision),
+                    $proof,
                     function (LockedSignalContext $context) use ($connectionName, $sessionId, $consentId, $consentRevision, $latitude, $longitude, $geolocationCapturedAt, $result, $providerName): void {
                         $lockedProperty = $context->property();
                         $grant = $context->grantFor($lockedProperty);
+                        $reader = app(ReadSignalConsent::class);
+                        $policy = $reader->policy((string) $lockedProperty->id);
+                        $now = CarbonImmutable::now();
 
-                        if ($grant === null || ! $grant->allows('precise_location', CarbonImmutable::now())) {
+                        if ($reader->evaluatePurpose($policy, SignalPurpose::PreciseLocation, $grant, $now) === null) {
                             return;
                         }
 
                         $locked = SignalSession::on($connectionName)->forOwner()->whereKey($sessionId)->lockForUpdate()->first();
-                        $grantRevision = $grant->revision();
 
                         if ($locked === null) {
                             return;
@@ -158,13 +139,26 @@ final class SignalLocationResolverPipeline
 
                         if ($locked->reverse_geocoded_at !== null
                             || $locked->consent_id !== $consentId
-                            || $grantRevision === null || ! hash_equals($grantRevision, $consentRevision)
                             || $locked->geolocation_captured_at === null
                             || ! $locked->geolocation_captured_at->equalTo($geolocationCapturedAt)
-                            || $locked->geolocation_captured_at->lessThan($grant->decided_at)
                             || $locked->latitude === null || $locked->longitude === null
                             || ! is_numeric($lockedLatitude)
                             || ! is_numeric($lockedLongitude)) {
+                            return;
+                        }
+
+                        if ($consentId !== null) {
+                            $grantRevision = $grant?->revision();
+
+                            if ($grant === null
+                                || $consentRevision === null
+                                || $grantRevision === null
+                                || ! hash_equals($grantRevision, $consentRevision)
+                                || $locked->geolocation_captured_at->lessThan($grant->decided_at)) {
+                                return;
+                            }
+                        } elseif ($locked->consent_basis !== ConsentBasis::Exempt->value
+                            || $policy->policyFor(SignalPurpose::PreciseLocation) !== PurposePolicy::Exempt) {
                             return;
                         }
 
@@ -205,6 +199,7 @@ final class SignalLocationResolverPipeline
                             $resolver->resolve($location);
                         }
                     },
+                    SignalPurpose::PreciseLocation,
                 );
             } catch (SignalConsentDenied) {
                 return;
@@ -213,9 +208,9 @@ final class SignalLocationResolverPipeline
     }
 
     /**
-     * @return array{property: TrackedProperty, consentRevision: string, latitude: float, longitude: float, geolocationCapturedAt: CarbonImmutable}|null
+     * @return array{property: TrackedProperty, consentRevision: string|null, latitude: float, longitude: float, geolocationCapturedAt: CarbonImmutable}|null
      */
-    private function authorizeDispatch(SignalSession $session, string $propertyId, string $consentId, string $sessionId): ?array
+    private function authorizeDispatch(SignalSession $session, string $propertyId, ?string $consentId, string $sessionId): ?array
     {
         $connectionName = $session->getConnectionName();
 
@@ -226,15 +221,25 @@ final class SignalLocationResolverPipeline
                 return null;
             }
 
-            $grant = SignalConsent::on($connectionName)->forOwner()->where('tracked_property_id', $propertyId)->whereKey($consentId)->sharedLock()->first();
+            $reader = app(ReadSignalConsent::class);
+            $policy = $reader->policy((string) $lockedProperty->id);
+            $now = CarbonImmutable::now();
+            $revision = null;
+            $grant = null;
 
-            if ($grant === null || ! $grant->allows('precise_location', CarbonImmutable::now())) {
-                return null;
-            }
+            if ($consentId !== null) {
+                $grant = SignalConsent::on($connectionName)->forOwner()->where('tracked_property_id', $propertyId)->whereKey($consentId)->sharedLock()->first();
 
-            $revision = $grant->revision();
+                if ($grant === null || $reader->evaluatePurpose($policy, SignalPurpose::PreciseLocation, $grant, $now) === null) {
+                    return null;
+                }
 
-            if ($revision === null) {
+                $revision = $grant->revision();
+
+                if ($revision === null) {
+                    return null;
+                }
+            } elseif ($policy->policyFor(SignalPurpose::PreciseLocation) !== PurposePolicy::Exempt) {
                 return null;
             }
 
@@ -245,8 +250,15 @@ final class SignalLocationResolverPipeline
                 || $locked->latitude === null || $locked->longitude === null
                 || ! is_numeric($locked->getAttributes()['latitude'] ?? null)
                 || ! is_numeric($locked->getAttributes()['longitude'] ?? null)
-                || $locked->geolocation_captured_at === null
-                || $locked->geolocation_captured_at->lessThan($grant->decided_at)) {
+                || $locked->geolocation_captured_at === null) {
+                return null;
+            }
+
+            if ($grant !== null && $locked->geolocation_captured_at->lessThan($grant->decided_at)) {
+                return null;
+            }
+
+            if ($grant === null && $locked->consent_basis !== ConsentBasis::Exempt->value) {
                 return null;
             }
 

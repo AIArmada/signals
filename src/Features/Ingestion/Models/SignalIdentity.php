@@ -20,6 +20,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string $id
  * @property string $tracked_property_id
  * @property string|null $consent_id
+ * @property string $consent_basis
  * @property string|null $external_id
  * @property string|null $anonymous_id
  * @property list<string>|null $anonymous_aliases
@@ -49,6 +50,7 @@ final class SignalIdentity extends Model
     protected $fillable = [
         'tracked_property_id',
         'consent_id',
+        'consent_basis',
         'external_id',
         'anonymous_id',
         'anonymous_aliases',

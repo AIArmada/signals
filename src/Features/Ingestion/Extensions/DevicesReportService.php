@@ -10,6 +10,7 @@ use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
+use AIArmada\Signals\Support\ReportingPrivacy;
 use Illuminate\Database\Eloquent\Builder;
 
 final class DevicesReportService implements DevicesReportRead, ReportInterface
@@ -36,7 +37,7 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
         ?string $signalSegmentId = null,
         bool $excludeBots = true,
     ): Builder {
-        return $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $excludeBots)
+        $query = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $excludeBots)
             ->whereNotNull('device_type')
             ->selectRaw('device_type AS id')
             ->selectRaw('device_type')
@@ -44,6 +45,8 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
             ->selectRaw('COUNT(DISTINCT (' . ReportActor::SESSION_KEY . ')) as visitors')
             ->groupBy('device_type')
             ->orderByDesc('sessions');
+
+        return $this->applyCohortSuppression($query);
     }
 
     /**
@@ -56,7 +59,7 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
         ?string $signalSegmentId = null,
         bool $excludeBots = true,
     ): Builder {
-        return $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $excludeBots)
+        $query = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $excludeBots)
             ->whereNotNull('browser')
             ->selectRaw('browser AS id')
             ->selectRaw('browser')
@@ -64,6 +67,8 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
             ->selectRaw('COUNT(DISTINCT (' . ReportActor::SESSION_KEY . ')) as visitors')
             ->groupBy('browser')
             ->orderByDesc('sessions');
+
+        return $this->applyCohortSuppression($query);
     }
 
     /**
@@ -76,7 +81,7 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
         ?string $signalSegmentId = null,
         bool $excludeBots = true,
     ): Builder {
-        return $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $excludeBots)
+        $query = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $excludeBots)
             ->whereNotNull('os')
             ->selectRaw('os AS id')
             ->selectRaw('os')
@@ -84,6 +89,8 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
             ->selectRaw('COUNT(DISTINCT (' . ReportActor::SESSION_KEY . ')) as visitors')
             ->groupBy('os')
             ->orderByDesc('sessions');
+
+        return $this->applyCohortSuppression($query);
     }
 
     /**
@@ -96,7 +103,7 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
         ?string $signalSegmentId = null,
         bool $excludeBots = true,
     ): Builder {
-        return $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $excludeBots)
+        $query = $this->baseQuery($trackedPropertyId, $from, $until, $signalSegmentId, $excludeBots)
             ->whereNotNull('device_brand')
             ->selectRaw('device_brand AS id')
             ->selectRaw('device_brand')
@@ -105,6 +112,8 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
             ->selectRaw('COUNT(DISTINCT (' . ReportActor::SESSION_KEY . ')) as visitors')
             ->groupBy('device_brand')
             ->orderByDesc('sessions');
+
+        return $this->applyCohortSuppression($query);
     }
 
     /**
@@ -151,5 +160,18 @@ final class DevicesReportService implements DevicesReportRead, ReportInterface
                 $excludeBots,
                 fn (Builder $query): Builder => $query->whereNull('identified_as_bot_at')
             );
+    }
+
+    /**
+     * @param  Builder<SignalSession>  $query
+     * @return Builder<SignalSession>
+     */
+    private function applyCohortSuppression(Builder $query): Builder
+    {
+        if (ReportingPrivacy::appliesToAllBreakdowns()) {
+            $query->havingRaw('COUNT(DISTINCT (' . ReportActor::SESSION_COHORT_ACTOR_KEY . ')) >= ?', [ReportingPrivacy::minCohortSize()]);
+        }
+
+        return $query;
     }
 }

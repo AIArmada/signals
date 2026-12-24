@@ -9,6 +9,7 @@ use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
+use AIArmada\Signals\Support\ReportingPrivacy;
 use Carbon\CarbonImmutable;
 use Illuminate\Database\Eloquent\Builder;
 
@@ -35,7 +36,7 @@ final class PageViewReportService implements ReportInterface
         ?CarbonImmutable $from = null,
         ?CarbonImmutable $until = null,
     ): Builder {
-        return $this->baseQuery($trackedPropertyId, $from?->toDateString(), $until?->toDateString(), $signalSegmentId)
+        $query = $this->baseQuery($trackedPropertyId, $from?->toDateString(), $until?->toDateString(), $signalSegmentId)
             ->select('tracked_property_id')
             ->selectRaw('MIN(CAST(id AS text)) as id')
             ->selectRaw("COALESCE(path, '/') as page_path")
@@ -47,6 +48,12 @@ final class PageViewReportService implements ReportInterface
             ->with('trackedProperty')
             ->groupBy('tracked_property_id')
             ->groupByRaw("COALESCE(path, '/')");
+
+        if (ReportingPrivacy::appliesToAllBreakdowns()) {
+            $query->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [ReportingPrivacy::minCohortSize()]);
+        }
+
+        return $query;
     }
 
     /**

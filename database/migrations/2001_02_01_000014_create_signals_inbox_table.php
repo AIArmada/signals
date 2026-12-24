@@ -18,6 +18,7 @@ return new class extends Migration
             $table->uuid('tracked_property_id');
             $table->nullableUuidMorphs('owner');
             $table->uuid('consent_id')->nullable()->index();
+            $table->string('consent_basis', 16)->default('consent');
             $table->string('consent_revision', 64)->nullable();
             $table->string('ingestion_source', 16);
             $table->string('idempotency_key');
@@ -35,6 +36,7 @@ return new class extends Migration
 
         $grammar = DB::connection()->getQueryGrammar();
         $quotedTable = $grammar->wrapTable($tableName);
+        DB::statement('ALTER TABLE ' . $quotedTable . ' ADD CONSTRAINT ' . $grammar->wrap('signal_inbox_consent_basis_check') . " CHECK ((consent_basis = 'consent' AND consent_id IS NOT NULL) OR (consent_basis IN ('anonymous', 'exempt') AND consent_id IS NULL))");
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_ready_idx') . ' ON ' . $quotedTable . " (tracked_property_id, available_at, id) WHERE status = 'pending'");
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_global_ready_idx') . ' ON ' . $quotedTable . " (available_at, id) WHERE status = 'pending'");
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_owner_ready_idx') . ' ON ' . $quotedTable . " (owner_type, owner_id, available_at, id) WHERE status = 'pending'");

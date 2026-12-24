@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Browser\EntryPoints\Http\Middleware;
 
+use AIArmada\Signals\Features\Ingestion\Api\BrowserIdentifierStrategy;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserPropertyResolver;
 use AIArmada\Signals\Features\Ingestion\Api\ConsentRead;
 use AIArmada\Signals\Support\Http\SignalsBrowserContextManager;
@@ -29,6 +30,8 @@ final class BootstrapSignalsBrowserContext
         }
 
         $property = $this->properties->resolve();
+        $hasStaleCookies = $request->cookies->has($this->browserContextManager->visitorCookieName())
+            || $request->cookies->has($this->browserContextManager->sessionCookieName());
 
         if ($property === null || ! $this->consent->allows($property->id)) {
             $response = $next($request);
@@ -37,7 +40,7 @@ final class BootstrapSignalsBrowserContext
                 return $response;
             }
 
-            if ($request->cookies->has($this->browserContextManager->visitorCookieName()) || $request->cookies->has($this->browserContextManager->sessionCookieName())) {
+            if ($hasStaleCookies) {
                 $this->browserContextManager->forgetCookies($response);
                 $response->headers->set('Cache-Control', 'private, no-store');
             }
@@ -45,7 +48,7 @@ final class BootstrapSignalsBrowserContext
             return $response;
         }
 
-        $context = $this->browserContextManager->resolveOrCreate($request);
+        $context = $this->browserContextManager->resolveOrCreate($request, $property->id);
 
         /** @var Response $response */
         $response = $next($request);
@@ -54,9 +57,9 @@ final class BootstrapSignalsBrowserContext
             return $response;
         }
 
-        if (app(ConsentRead::class)->allows($property->id)) {
+        if ($context->strategy === BrowserIdentifierStrategy::Cookie && app(ConsentRead::class)->allows($property->id)) {
             $this->browserContextManager->queueCookies($response, $context);
-        } else {
+        } elseif ($hasStaleCookies || $context->strategy === BrowserIdentifierStrategy::Cookie) {
             $this->browserContextManager->forgetCookies($response);
         }
 

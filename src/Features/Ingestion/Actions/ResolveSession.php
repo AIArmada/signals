@@ -6,6 +6,8 @@ namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
+use AIArmada\Signals\Features\Ingestion\Api\IpTreatmentMode;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
@@ -60,11 +62,11 @@ final readonly class ResolveSession
                 $parsed = $this->requestSessionMetadata->parseUserAgent($request->userAgent() ?? '');
             }
 
-            if (config('signals.features.ip_tracking.enabled', true)) {
+            if ($this->requestSessionMetadata->ipMode() !== IpTreatmentMode::Drop) {
                 $ip = $this->resolveClientIp($request);
 
                 if ($ip !== null) {
-                    $capturedIp = $this->anonymizeIpAddress($ip);
+                    $capturedIp = $this->requestSessionMetadata->processIpAddress($ip, (string) $trackedProperty->id);
                 }
             }
         }
@@ -86,10 +88,17 @@ final readonly class ResolveSession
                 $proof,
                 $context,
             ): SignalSession {
-                $grant = $context === null ? $this->consent->lock($trackedProperty, $payload, proof: $proof) : $this->consent->grantFromContext($context, $trackedProperty, $payload, $proof);
+                if ($context === null) {
+                    ['grant' => $grant, 'basis' => $basis] = $this->consent->lockEventContext($trackedProperty, $payload, SignalPurpose::Analytics, $proof);
+                } else {
+                    $grant = $this->consent->grantFromContext($context, $trackedProperty, $payload, $proof);
+                    $basis = $context->consentBasis();
+                }
+
                 $grantId = $grant?->id;
+                $policy = $this->consent->policy((string) $trackedProperty->id);
                 CrossTenantQuery::lockSessionIdentities($trackedProperty, [['consent_id' => $grantId, 'session_identifier' => $sessionIdentifier]]);
-                $payload = $this->sanitize($payload, $grant !== null && $grant->allows('marketing', CarbonImmutable::now()));
+                $payload = $this->sanitize($payload, $this->consent->evaluatePurpose($policy, SignalPurpose::Marketing, $grant) !== null);
                 $locked = CrossTenantQuery::whereConsent(CrossTenantQuery::sessionQuery($trackedProperty, $sessionIdentifier), $grantId)
                     ->lockForUpdate()
                     ->first();
@@ -108,6 +117,7 @@ final readonly class ResolveSession
                 $session = new SignalSession([
                     'tracked_property_id' => $trackedProperty->id,
                     'consent_id' => $grantId,
+                    'consent_basis' => $basis->value,
                     'session_identifier' => $sessionIdentifier,
                     'started_at' => $startedAt,
                 ]);
@@ -138,8 +148,9 @@ final readonly class ResolveSession
         ): SignalSession {
             $grant = $context === null ? $this->consent->lock($trackedProperty, $payload, proof: $proof) : $this->consent->grantFromContext($context, $trackedProperty, $payload, $proof);
             $grantId = $grant?->id;
+            $policy = $this->consent->policy((string) $trackedProperty->id);
             CrossTenantQuery::lockSessionIdentities($trackedProperty, [['consent_id' => $grantId, 'session_identifier' => $sessionIdentifier]]);
-            $payload = $this->sanitize($payload, $grant !== null && $grant->allows('marketing', CarbonImmutable::now()));
+            $payload = $this->sanitize($payload, $this->consent->evaluatePurpose($policy, SignalPurpose::Marketing, $grant) !== null);
             $session = CrossTenantQuery::whereConsent(CrossTenantQuery::sessionQuery($trackedProperty, $sessionIdentifier), $grantId)
                 ->lockForUpdate()
                 ->firstOrFail();
@@ -188,7 +199,7 @@ final readonly class ResolveSession
             throw new SignalConsentDenied;
         }
 
-        $payloadIp = $this->requestSessionMetadata->normalizePayloadIpAddress($payload['ip_address'] ?? null);
+        $payloadIp = $this->requestSessionMetadata->normalizePayloadIpAddress($payload['ip_address'] ?? null, (string) $session->tracked_property_id);
 
         $session->fill([
             'signal_identity_id' => $identity->id ?? $session->signal_identity_id,
@@ -266,10 +277,5 @@ final readonly class ResolveSession
     private function resolveClientIp(Request $request): ?string
     {
         return $this->requestSessionMetadata->resolveClientIp($request);
-    }
-
-    private function anonymizeIpAddress(string $ip): ?string
-    {
-        return $this->requestSessionMetadata->anonymizeIpAddress($ip);
     }
 }

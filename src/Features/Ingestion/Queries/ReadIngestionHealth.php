@@ -7,6 +7,7 @@ namespace AIArmada\Signals\Features\Ingestion\Queries;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\CommerceSupport\Support\OwnerScopeConfigFactory;
 use AIArmada\Signals\Features\Ingestion\Api\IngestionHealthRead;
+use AIArmada\Signals\Features\Ingestion\Api\PrivacyPostureRead;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalInbox;
 use AIArmada\Signals\Features\Reporting\Api\ProjectionHealth;
@@ -16,7 +17,10 @@ use InvalidArgumentException;
 
 final readonly class ReadIngestionHealth implements IngestionHealthRead
 {
-    public function __construct(private ProjectionHealth $projections) {}
+    public function __construct(
+        private ProjectionHealth $projections,
+        private PrivacyPostureRead $privacyPosture,
+    ) {}
 
     /** @return array<string, mixed> */
     public function snapshot(?string $propertyId = null): array
@@ -56,6 +60,7 @@ final readonly class ReadIngestionHealth implements IngestionHealthRead
             'max_processing_seconds' => $row?->max_processing_seconds === null ? null : (float) $row->max_processing_seconds,
             'retained_events' => $events->count(),
             'projections' => $this->projections->snapshot($propertyId),
+            'privacy' => $this->privacyPosture->current($propertyId)->toArray(),
         ];
     }
 }

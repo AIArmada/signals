@@ -7,6 +7,7 @@ namespace AIArmada\Signals\Features\Ingestion\Support;
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\CommerceSupport\Support\OwnerScopeConfigFactory;
 use AIArmada\CommerceSupport\Support\OwnerWriteGuard;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentBasis;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
@@ -70,12 +71,14 @@ final class SignalOwnershipGuard
         ]);
 
         self::assertEventCurrency($event, $property);
+        self::assertConsentInvariant($event);
     }
 
     public static function assertSessionWrite(SignalSession $session): void
     {
         self::assertTrackedPropertyImmutable($session);
         self::assertReferences($session, 'save signal sessions', ['signal_identity_id' => SignalIdentity::class]);
+        self::assertConsentInvariant($session);
     }
 
     public static function assertIdentityWrite(SignalIdentity $identity): void
@@ -83,11 +86,14 @@ final class SignalOwnershipGuard
         self::assertTrackedPropertyImmutable($identity);
 
         if (self::verifiedPropertyFor($identity, 'save signal identities', []) !== null) {
+            self::assertConsentInvariant($identity);
+
             return;
         }
 
         if (! self::ownerScopingEnabled()) {
             self::findPropertyUnscopedOrFail((string) $identity->tracked_property_id);
+            self::assertConsentInvariant($identity);
 
             return;
         }
@@ -95,6 +101,7 @@ final class SignalOwnershipGuard
         $owner = self::resolveOwnerOrFail('save signal identities');
 
         self::findPropertyOrFail((string) $identity->tracked_property_id, $owner);
+        self::assertConsentInvariant($identity);
     }
 
     public static function normalizeEventCurrency(
@@ -165,6 +172,31 @@ final class SignalOwnershipGuard
     {
         /** @var TModel */
         return OwnerWriteGuard::findOrFailForOwner($modelClass, $id, $owner, includeGlobal: false);
+    }
+
+    private static function assertConsentInvariant(Model $model): void
+    {
+        $consentId = $model->getAttribute('consent_id');
+        $rawBasis = $model->getAttribute('consent_basis');
+
+        if ($rawBasis === null || $rawBasis === '') {
+            $rawBasis = ConsentBasis::Consent->value;
+            $model->setAttribute('consent_basis', $rawBasis);
+        }
+
+        $basis = is_string($rawBasis) ? ConsentBasis::tryFrom($rawBasis) : null;
+
+        if ($basis === null) {
+            throw new AuthorizationException('Invalid consent_basis value.');
+        }
+
+        if ($basis === ConsentBasis::Consent && ($consentId === null || $consentId === '')) {
+            throw new AuthorizationException('consent_basis [consent] requires a non-null consent_id.');
+        }
+
+        if ($basis !== ConsentBasis::Consent && $consentId !== null && $consentId !== '') {
+            throw new AuthorizationException(sprintf('consent_basis [%s] requires a null consent_id.', $basis->value));
+        }
     }
 
     private static function assertValidIngestionSource(SignalEvent $event): void

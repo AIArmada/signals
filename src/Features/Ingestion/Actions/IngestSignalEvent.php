@@ -8,6 +8,7 @@ use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Exceptions\CommerceSignalRecordingFailed;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Features\Alerts\Api\AlertEventEvaluation;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\SignalInbox;
@@ -103,15 +104,25 @@ final readonly class IngestSignalEvent
                     }
 
                     CrossTenantQuery::assertOpenLockedEvent($lockedProperty, $occurredAt);
+                    $policy = $this->consent->policy((string) $lockedProperty->id);
+                    $now = CarbonImmutable::now();
                     $acceptedKeys = $proof !== null && is_array($payload['marketing_property_keys'] ?? null)
                         ? array_values(array_filter($payload['marketing_property_keys'], 'is_string'))
                         : [];
-                    $payload = $this->prepare->restrict($payload, $grant, $ingestionSource, $acceptedKeys);
+                    $payload = $this->prepare->restrict($payload, $grant, $ingestionSource, $acceptedKeys, $now, $policy);
+                    $eventBasis = in_array($payload['event_name'] ?? null, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)
+                        ? $this->consent->evaluatePurpose($policy, SignalPurpose::ExperienceRecording, $grant, $now)
+                        : $context->consentBasis();
+
+                    if ($eventBasis === null) {
+                        throw new SignalConsentDenied;
+                    }
+
                     $properties = is_array($payload['properties'] ?? null) ? $payload['properties'] : null;
                     $properties = $properties === [] ? null : $properties;
                     $propertyTypes = $this->propertyTypeInferrer->infer($properties);
                     $marketingKeys = $this->prepare->marketingKeys((string) $payload['event_name'], $properties ?? [], $acceptedKeys);
-                    $marketing = $grant !== null && $grant->allows('marketing', CarbonImmutable::now());
+                    $marketing = $this->consent->evaluatePurpose($policy, SignalPurpose::Marketing, $grant, $now) !== null;
 
                     return SignalOwnershipGuard::withVerifiedContext($context, function () use (
                         $context,
@@ -127,6 +138,7 @@ final readonly class IngestSignalEvent
                         $currency,
                         $proof,
                         $grantId,
+                        $eventBasis,
                         $properties,
                         $propertyTypes,
                         $marketingKeys,
@@ -147,6 +159,7 @@ final readonly class IngestSignalEvent
                         $event = new SignalEvent([
                             'tracked_property_id' => $trackedProperty->id,
                             'consent_id' => $grantId,
+                            'consent_basis' => $eventBasis->value,
                             'signal_session_id' => $session?->id,
                             'signal_identity_id' => $identity?->id,
                             'occurred_at' => $occurredAt,

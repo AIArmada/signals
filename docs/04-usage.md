@@ -6,35 +6,73 @@ title: Usage
 
 ## Consent and subject lifecycle
 
-By default (`signals.features.privacy.consent_mode = 'required'`), all collection requires current property-bound analytics consent, including trusted server outcomes. Write keys and signatures are separate authentication controls, not consent.
+Privacy policy evaluation is governed per purpose under `signals.features.privacy.purposes`:
 
-When `signals.features.privacy.consent_mode` is set to `'anonymous_analytics'` and `signals.integrations.browser.consent.enabled` is `false`, baseline anonymous analytics may be collected without a `SignalConsent` grant (`consent_id` and `consent_revision` are stored as `null` across inbox receipts, identities, sessions, and events). Optional purposes (`marketing`, `identity_linkage`, `precise_location`, and `experience_recording`) stay strictly denied without a live grant, and any explicit consent credential (`consent_token`, `consent_revision`, query parameter, `signals.consent_token` attribute, or non-null resolver token) always validates strictly without falling back to anonymous mode. Switching back to `'required'` discards queued anonymous inbox items on processing. Operators choosing `'anonymous_analytics'` accept the legal/privacy tradeoff of collecting baseline analytics without an opt-in consent gate.
+- `analytics` (default `'required'`)
+- `marketing` (default `'required'`)
+- `identity_linkage` (default `'required'`)
+- `precise_location` (default `'required'`)
+- `experience_recording` (default `'required'`)
 
-The host application owns the consent UI, subject authentication, authorization and secure session storage. After an explicit user decision, call the owner-scoped actions from authorized server code:
+Each purpose accepts a `PurposePolicy` value: `'required'`, `'anonymous'` (valid only for `analytics`; other purposes fail closed to `'required'`), `'exempt'`, or `'disabled'`. By default, all five purposes require a live property-bound `SignalConsent` grant (`consent_basis = 'consent'`). Write keys and signatures are separate authentication controls, not consent.
+
+When `analytics` is set to `'anonymous'`, or a purpose is set to `'exempt'`, collection is allowed without a `SignalConsent` grant (`consent_basis = 'anonymous'` or `'exempt'`, with `consent_id = null` and `consent_revision = null`). Explicit consent credentials (`consent_token`, `consent_revision`, query parameters, `signals.consent_token` request attribute, or non-null resolver token) never fall back to implicit policy and fail closed if invalid, expired, or revoked. Under GPC (`navigator.globalPrivacyControl` / `Sec-GPC`) or DNT (`DNT: 1`), `suppress_implicit` downgrades configured purposes from `anonymous`/`exempt` to `required` while honoring explicit grants, whereas `override_all` hard-disables them even with a grant.
+
+Setting `signals.features.privacy.policy_version` stamps new grants with that version. When `policy_version` changes, existing grants are flagged by `ConsentRead::reconsentRequired($propertyId, $token)` until the user re-consents. Every grant, rejection, withdrawal, and subject erasure appends an immutable audit row to `signal_consent_events` (retained independently under `signals.retention.days.consent_audit`, default `1095` days).
+
+> **warning**
+> Relaxed settings (`anonymous`, `exempt`, `ip_tracking.mode = 'raw'`, `reporting.privacy.min_cohort_size = 0`) are explicit operator choices and never certify automatic legal compliance. No backward-compatibility aliases or historical backfills exist.
+
+The host application owns the consent UI (or enables the built-in configurable gate), subject authentication, authorization and secure session storage. After an explicit user decision, call the owner-scoped actions (or `ConsentAdministration`) from authorized server code:
 
 ```php
 use AIArmada\Signals\Features\Ingestion\Actions\ManageSignalConsent;
-use AIArmada\Signals\Features\Ingestion\Actions\ManageSignalSubject;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentDecisionContext;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use Carbon\CarbonImmutable;
 
 $consent = app(ManageSignalConsent::class);
-$token = $consent->grant($propertyId, $authenticatedOpaqueSubject, ['analytics'], CarbonImmutable::now()->addDays(30));
+$context = new ConsentDecisionContext(
+    policyVersion: config('signals.features.privacy.policy_version'),
+    method: 'host_banner',
+    locale: app()->getLocale(),
+    legalBasis: 'consent',
+);
+
+$token = $consent->grant(
+    $propertyId,
+    $authenticatedOpaqueSubject,
+    [SignalPurpose::Analytics],
+    CarbonImmutable::now()->addDays(90),
+    $context,
+);
 ```
 
-The opaque subject identifier is resolved by the host, never accepted blindly from a client. Additional purposes are `identity_linkage`, `marketing`, `precise_location`, and `experience_recording`. Session replay is intentionally excluded. A grant rotates its bearer token; only the token hash and an HMAC of the subject are stored. Reject, withdraw and expire using the corresponding methods with the same property and subject. Tokens expire within one year and cannot be reused after revocation. Keep the HMAC key stable; treat key rotation as a planned security operation.
+Analytics grants are never forced: callers may grant any subset of enabled non-analytics purposes (for example `['marketing']` alone) without granting `analytics`. The `ConsentRead` API exposes `policy(?string $propertyId = null)`, `revision(string $propertyId, ?string $token = null)`, `allows(string $propertyId, SignalPurpose|string $purpose = SignalPurpose::Analytics)`, `grantedPurposes(string $propertyId, ?string $token = null)`, and `reconsentRequired(string $propertyId, ?string $token = null)`.
 
-For browser use, store the token in an authenticated host session and set the request attribute `signals.consent_token` in host middleware before Signals middleware, rendering and the collect routes (including the API routes). Alternatively bind a host implementation of `ConsentTokenResolver` that resolves the current property's token without creating grants. For explicit HTTP and asynchronous ingestion, supply the original grant's `consent_token` in the body, never the query string; never look up a newer grant on retry. Never log tokens, include them in URLs/analytics properties or send them to unrelated origins. If host middleware uses sessions for API routes, apply its session/authentication middleware to these routes too. Browser markup and identifiers are suppressed without consent. The built-in tracker sends a non-secret grant revision with every request; it is not a bearer token. The default resolver requires an explicit token or matching revision on collection routes. A newly granted token has a different revision, so requests from an older page or queued beacon are denied. A custom resolver must preserve this binding and never silently substitute a newer token. Notify the running tracker after withdrawal with `window.dispatchEvent(new Event('signals:consent-withdrawn'))`, revoke the server grant and remove host token state. Browser collection then fails closed; old identifiers are cleared on the next eligible response.
+The opaque subject identifier is resolved by the host, never accepted blindly from a client. Additional purposes are `identity_linkage`, `marketing`, `precise_location`, and `experience_recording`. Session replay is intentionally excluded. A grant rotates its bearer token; only the token hash and an HMAC of the subject are stored. Reject, withdraw and expire using the corresponding methods with the same property and subject. Keep the HMAC key stable; treat key rotation as a planned security operation.
 
-For authenticated subject access and deletion:
+For browser use, store the token in an authenticated host session and set the request attribute `signals.consent_token` in host middleware before Signals middleware, rendering and the collect routes (including the API routes). Alternatively bind a host implementation of `ConsentTokenResolver` that resolves the current property's token without creating grants. For explicit HTTP and asynchronous ingestion, supply the original grant's `consent_token` in the body, never the query string; never look up a newer grant on retry. Never log tokens, include them in URLs/analytics properties or send them to unrelated origins. Browser markup and identifiers follow the resolved policy and `signals.integrations.browser.identifiers.strategy` (`cookie`, `ephemeral_hash`, or `stateless`). The built-in tracker exposes `window.Signals.updateConsent(detail)` and `window.Signals.withdrawConsent()`, listens for `signals:consent-granted` / `signals:consent-withdrawn`, synchronizes across tabs via `BroadcastChannel` (`signals:consent:<writeKey>`) and `localStorage` ping fallback, and enforces client-side GPC rules matching `data-gpc-mode` and `data-gpc-suppressed-purposes`.
+
+For authenticated subject access, anonymization, and deletion (including cross-property DSAR):
 
 ```php
-$subjects = app(ManageSignalSubject::class);
+use AIArmada\Signals\Features\Ingestion\Api\SubjectAdministration;
+
+$subjects = app(SubjectAdministration::class);
+
 $page = $subjects->export($propertyId, $authenticatedOpaqueSubject, 'events', after: null, limit: 100);
-$subjects->anonymize($propertyId, $authenticatedOpaqueSubject);
-// Or use delete() for permanent raw telemetry deletion.
+$auditPage = $subjects->export($propertyId, $authenticatedOpaqueSubject, 'consent_events', after: null, limit: 100);
+$allProperties = $subjects->exportSubject($authenticatedOpaqueSubject, 'consent_events', after: null, limit: 100);
+
+$subjects->anonymize($propertyId, $authenticatedOpaqueSubject, $context);
+$subjects->anonymizeSubject($authenticatedOpaqueSubject, $context);
+
+$subjects->delete($propertyId, $authenticatedOpaqueSubject, $context);
+$subjects->deleteSubject($authenticatedOpaqueSubject, $context);
 ```
 
-Export supports events, sessions, identities and inbox receipts, with an opaque next-id cursor and bounded page size. Both erasure operations conservatively remove raw subject telemetry rather than keeping potentially reidentifiable rows. Existing property-level rollups are retained until their separate retention deadline; a pseudonymous revoked consent tombstone remains to prevent stale-token recreation. These are host-authorized actions, not public endpoints. Schedule the pruning command described in configuration.
+Export supports `events`, `sessions`, `identities`, `inbox`, and `consent_events`, with an opaque next-id cursor and bounded page size (1–1000). `anonymize` / `anonymizeSubject` tombstone the consent row, discard pending/quarantined inbox payloads, and scrub identifying fields while setting `consent_basis = 'anonymized'` so non-identifying historical rows can remain for aggregate reporting until retention expiry. `delete` / `deleteSubject` permanently delete raw subject telemetry across one or all accessible properties. Existing property-level rollups remain until their separate retention deadline; a pseudonymous revoked consent tombstone remains to prevent stale-token recreation. Schedule the pruning command described in configuration (`ip`, `geo`, `anonymize_raw`, `events`, `identities`, `sessions`, `rollups`, `logs`, `deliveries`, `consent_audit`).
 
 ## Ingestion Endpoints
 
@@ -63,7 +101,7 @@ Example browser body:
 }
 ```
 
-The batch is limited to 100 events and 256 KiB by default (signals.ingestion.batch); individual event size, shape, source and shared ingress rate limits still apply. Each valid item is committed independently before acknowledgment. HTTP 202 returns indexed receipts: pending, processed, discarded, quarantined or rejected. A repeated key returns its original receipt or already recorded event with duplicate=true, not another contribution. Correct a rejected event before resubmission; use the same key after uncertain transport failure. Do not submit a newer consent token to revive an older observation. A grant change invalidates deferred items, including quarantined payloads. No raw bearer token, write key or signature is persisted in inbox JSON. For browser batches, `HttpRequestSessionMetadata` captures server-side UA/bot classification, trusted proxy `CF-IPCountry` (`country_source = 'cloudflare'`), and anonymized client IP at HTTP ingress after raw payload validation, stripping client-supplied overrides (while preserving validated mobile SDK `os`/`device_type` fallbacks when server UA is generic and not a bot). Deferred workers persist those captured fields and never read a background worker's request IP, UA or authenticated identity.
+The batch is limited to 100 events and 256 KiB by default (signals.ingestion.batch); individual event size, shape, source and shared ingress rate limits still apply. Each valid item is committed independently before acknowledgment. HTTP 202 returns indexed receipts: pending, processed, discarded, quarantined or rejected. A repeated key returns its original receipt or already recorded event with duplicate=true, not another contribution. Correct a rejected event before resubmission; use the same key after uncertain transport failure. Do not submit a newer consent token to revive an older observation. A grant change invalidates deferred items, including quarantined payloads. No raw bearer token, write key or signature is persisted in inbox JSON. For browser batches, `HttpRequestSessionMetadata` captures server-side UA/bot classification, trusted proxy `CF-IPCountry` (`country_source = 'cloudflare'`), and client IP treated according to `signals.features.ip_tracking.mode` (`drop`, `truncate`, `keyed_hash`, or `raw`) at HTTP ingress after raw payload validation, stripping client-supplied overrides (while preserving validated mobile SDK `os`/`device_type` fallbacks when server UA is generic and not a bot). Deferred workers persist those captured fields and never read a background worker's request IP, UA or authenticated identity.
 
 Run the following commands from the Laravel scheduler or supervised workers:
 
@@ -134,7 +172,7 @@ This endpoint is intended for the browser tracker after the browser grants geolo
 
 Synchronous reverse geocoding (`reverse_geocode.async: false`) runs outside any transaction. When coordinates are captured inside an outer Laravel transaction, the synchronous job is deferred via `afterCommit` and runs only after the outermost physical commit; if the outer transaction rolls back, the deferred job is discarded and zero provider calls occur. Unmanaged raw PDO transactions are never observable by Laravel's transaction manager, so capture inside one fails closed: no asynchronous job is dispatched and no synchronous job runs. Direct `SignalLocationResolverPipeline::run()` calls inside any active transaction (Laravel or raw PDO) likewise fail closed with zero provider calls. Revocations committed before Phase 1's physical commit prevent dispatch; revocations after it prevent persistence and every subsequent provider call, but cannot recall an already-dispatched request.
 
-Device, browser, OS, bot, country, and anonymized IP fields are captured server-side on public browser endpoints (`browser-batch`, `browser-event`, and `pageview`) after raw payload validation. Client-supplied override values are stripped to prevent spoofing; trusted proxy `CF-IPCountry` headers (excluding `XX` and `T1`) record `country_source = 'cloudflare'`, and validated mobile SDK (`client_origin = 'mobile'`) `os`/`device_type` values act only as fallbacks when server UA parsing leaves them null for non-bot traffic. Programmatic trusted callers may still pass explicit sanitized device/country attributes.
+Device, browser, OS, bot, country, and IP (treated according to `signals.features.ip_tracking.mode`) fields are captured server-side on public browser endpoints (`browser-batch`, `browser-event`, and `pageview`) after raw payload validation. Client-supplied override values are stripped to prevent spoofing; trusted proxy `CF-IPCountry` headers (excluding `XX` and `T1`) record `country_source = 'cloudflare'`, and validated mobile SDK (`client_origin = 'mobile'`) `os`/`device_type` values act only as fallbacks when server UA parsing leaves them null for non-bot traffic. Programmatic trusted callers may still pass explicit sanitized device/country attributes.
 
 ### Browser Event
 
@@ -357,7 +395,7 @@ Add a tracking attribute directly to any element in your Blade templates:
 - `entity_id` — from `data-signal-entity-id`
 - `href` — on `<a>` elements (origin and pathname only)
 
-Change events may include `field_name` and `field_type`, but never input values. Rule-based interactions include `interaction_rule_id`, `interaction_rule_slug`, `interaction_rule_name`, `interaction_trigger_type`, `interaction_selector`, `element_tag`, `element_id`, `element_class`, `element_href`, `action`, `accordion_state`, `media_current_time`, and `media_duration`. These tracker-owned metadata keys are included in the default `signals.features.privacy.property_allowlist`; custom keys supplied via `data-signal-props` remain allowlist-gated and are still subject to recursive PII filtering and URL/path sanitization.
+Change events may include `field_name` and `field_type`, but never input values. Rule-based interactions include `interaction_rule_id`, `interaction_rule_slug`, `interaction_rule_name`, `interaction_trigger_type`, `interaction_selector`, `element_tag`, `element_id`, `element_class`, `element_href`, `action`, `accordion_state`, `media_current_time`, and `media_duration`. These tracker-owned metadata keys are included in the default `signals.features.privacy.properties.allowlist`; custom keys supplied via `data-signal-props` remain allowlist-gated and are still subject to recursive PII filtering, value redaction (`block_emails`, `block_secrets`, `extra_blocked_value_patterns`), `extra_blocked_keys`/`extra_blocked_patterns`, `max_depth`/`max_nodes`, and URL/path sanitization. Set `trusted_enforce_allowlist` to `true` to also enforce the top-level allowlist on trusted server events.
 
 ## Server-Side Event Recording
 
@@ -485,9 +523,16 @@ Explicit opt-in integrations now cover product creation, promotion creation, inv
 
 ## First-party browser consent preferences
 
-Enable `signals.integrations.browser.consent.enabled` alongside browser tracking when the host needs a first-party analytics preference form. Link to `route('signals.consent.show')` from the site's privacy settings. The form requires an explicit choice, uses Laravel's web middleware and CSRF protection, and grants analytics only for 90 days. Denying before a grant creates no subject. Withdrawal revokes the grant, discards pending data, and expires the consent cookie. No marketing, account linkage, precise location, or experience-recording purpose is granted automatically. Grant expiry is independent of the configured telemetry retention policy.
+Enable `signals.integrations.browser.consent.enabled` alongside browser tracking when the host needs a configurable first-party preference gate. Link to `route('signals.consent.show')` from the site's privacy settings. The route prefix defaults to `signals/privacy` and is configurable via `signals.integrations.browser.consent.route_prefix` (rebuild route caches after changing it). The form uses Laravel's `web` middleware, throttling (`throttle:30,1`), and CSRF protection, and supports a hybrid baseline notice when `analytics` is configured as `anonymous` or `exempt` alongside optional purpose toggles.
 
-Keep the property-specific `signals_consent_<property UUID without hyphens>` cookies encrypted by Laravel; do not exempt them from cookie encryption. Separate cookies preserve independent preferences when multiple tracked properties share one host. The cookie is HttpOnly and SameSite=Lax; deploy over HTTPS. Browser ingestion decrypts it only with this adapter enabled, binds it to the exact tracked property, and still requires the consent revision. Server outcome integrations require their own authorized consent binding; this preference cannot authorize another property. Hosts with their own consent-management system may leave this adapter disabled and provide the existing consent-token contract. Override `signals.integrations.browser.consent.view` to supply a localized host view containing a CSRF-protected POST form to `signals.consent.update` with an explicit `decision` of `allow` or `deny` and the supplied `allowed` status. Tenant-scoped hosts must establish the authorized owner context before using the form.
+The POST contract (`route('signals.consent.update')`) requires:
+
+- `action`: `'accept_all'`, `'reject_all'`, or `'save'`
+- `purposes[]`: optional distinct list of purposes allowed by `signals.integrations.browser.consent.purposes` (filtered against hard-disabled purposes)
+
+When `action` is `'accept_all'`, all offered purposes are granted; `'reject_all'` withdraws any existing grant and forgets the cookie; `'save'` grants the exact checked `purposes[]` (or withdraws if none are checked). Grants expire after `signals.integrations.browser.consent.expiry_days` (default `90`, capped by `max_expiry_days` default `365`, hard ceiling `730`). Denying before a grant creates no subject. Each submission flashes a sanitized `signals_consent_sync` payload containing `{writeKey, action, consentRevision, purposes}` rendered with optional `csp_nonce` so the browser broadcasts updates across tabs via `BroadcastChannel` and `localStorage` ping fallback.
+
+The five browser collect routes always apply Laravel's `EncryptCookies` middleware unconditionally. Keep the property-specific cookies (`<cookie.name_prefix><property UUID without hyphens>`, default prefix `signals_consent_`) encrypted; configure `path`, `domain`, `secure`, and `same_site` under `signals.integrations.browser.consent.cookie`. Separate cookies preserve independent preferences when multiple tracked properties share one host. Configure `policy_url`, safe same-origin `return_url`, localized `copy` overrides (`signals::consent.*` in `resources/lang/en/consent.php`), or a custom Blade view via `signals.integrations.browser.consent.view`. Tenant-scoped hosts must establish the authorized owner context before using the form.
 
 ### Explicit source property selection
 

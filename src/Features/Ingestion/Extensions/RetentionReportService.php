@@ -11,6 +11,7 @@ use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
+use AIArmada\Signals\Support\ReportingPrivacy;
 use AIArmada\Signals\Support\ReportStatementTimeout;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use Carbon\CarbonImmutable;
@@ -114,7 +115,7 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
             )
             ->when(filled($from), fn (Builder $query): Builder => $query->where('first_seen_at', '>=', CarbonImmutable::parse($from)->subHours(14)->toIso8601String()))
             ->when(filled($until), fn (Builder $query): Builder => $query->where('first_seen_at', '<', CarbonImmutable::parse($until)->addDay()->addHours(14)->toIso8601String()))
-            ->select(['id', 'tracked_property_id', 'owner_type', 'owner_id', 'first_seen_at']);
+            ->select(['id', 'tracked_property_id', 'owner_type', 'owner_id', 'consent_id', 'first_seen_at']);
         $connection = $identities->getModel()->getConnection();
         $properties = TrackedProperty::query()->select(['id', 'timezone', 'owner_type', 'owner_id'])->toBase();
 
@@ -186,7 +187,7 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
                     $join->where('activity.event_name', $context['return_event_name']);
                 }
             })
-            ->select('member.cohort_date', 'member.days', 'member.window_end', 'member.observed_until')
+            ->select('member.cohort_date', 'member.days', 'member.window_end', 'member.observed_until', 'member.consent_id')
             ->selectRaw('member.id as member_id');
 
         if ($mode === 'recurring') {
@@ -195,7 +196,7 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
             $activityJoin->selectRaw('COUNT(activity.id) AS return_count');
         }
 
-        $evaluated = $activityJoin->groupBy('member.id', 'member.cohort_date', 'member.days', 'member.window_end', 'member.observed_until', 'member.timezone');
+        $evaluated = $activityJoin->groupBy('member.id', 'member.consent_id', 'member.cohort_date', 'member.days', 'member.window_end', 'member.observed_until', 'member.timezone');
 
         $rowsQuery = $connection->query()->fromSub($evaluated, 'evaluated')
             ->select('cohort_date', 'days')
@@ -208,6 +209,14 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
             ->groupBy('cohort_date', 'days')
             ->orderByDesc('cohort_date')
             ->orderBy('days');
+
+        if (ReportingPrivacy::appliesToAllBreakdowns()) {
+            $rowsQuery->havingRaw(
+                "COUNT(DISTINCT (CASE WHEN consent_id IS NOT NULL THEN 'c:' || consent_id::text ELSE 'i:' || member_id::text END)) >= ?",
+                [ReportingPrivacy::minCohortSize()],
+            );
+        }
+
         $rows = ReportStatementTimeout::run($connection, fn () => $rowsQuery->get());
 
         $cohorts = [];

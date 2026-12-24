@@ -13,6 +13,7 @@ use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
+use AIArmada\Signals\Support\ReportingPrivacy;
 use AIArmada\Signals\Support\ReportStatementTimeout;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use AIArmada\Signals\Support\SignalReportRevenue;
@@ -149,7 +150,8 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
         $attributed = $context['attribution_model'] !== SavedSignalReportDefinition::ATTRIBUTION_MODEL_EVENT;
         $query = SignalReportRevenue::joinReportingCurrency($query);
 
-        return $query
+        $table = $query->getModel()->getTable();
+        $result = $query
             ->select('tracked_property_id')
             ->selectRaw($attributed ? 'MIN(CAST(attribution_touch_id AS text)) as id' : 'MIN(CAST(id AS text)) as id')
             ->addSelect(new IdentifierExpression("COALESCE(%s, 'direct') as acquisition_source", [$sourceExpression]))
@@ -161,7 +163,7 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             ->selectRaw($attributed ? 'SUM(attribution_credit) as events' : 'COUNT(*) as events')
             ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
             ->selectRaw($attributed ? "COALESCE(SUM(attribution_credit) FILTER (WHERE event_category = 'conversion'), 0) as conversions" : "COUNT(*) FILTER (WHERE event_category = 'conversion') as conversions")
-            ->addSelect(SignalReportRevenue::conditionalRevenueSum($query->getModel()->getTable(), $this->revenueColumn($context['attribution_model'])))
+            ->addSelect(SignalReportRevenue::conditionalRevenueSum($table, $this->revenueColumn($context['attribution_model'])))
             ->selectRaw('MAX(occurred_at) as last_seen_at')
             ->with('trackedProperty')
             ->groupBy('tracked_property_id')
@@ -171,6 +173,12 @@ final class AcquisitionReportService implements AcquisitionReportRead, ReportInt
             ->groupBy($contentExpression)
             ->groupBy($termExpression)
             ->groupBy($referrerExpression);
+
+        if (ReportingPrivacy::appliesToAllBreakdowns()) {
+            $result->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [ReportingPrivacy::minCohortSize()]);
+        }
+
+        return $result;
     }
 
     /**

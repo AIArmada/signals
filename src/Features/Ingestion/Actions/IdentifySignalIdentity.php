@@ -5,7 +5,10 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Contracts\ResolvedPrivacyPolicy;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentBasis;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalIdentity;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
@@ -83,12 +86,12 @@ final readonly class IdentifySignalIdentity
                 $context,
                 $authorizedAssociation,
             ): SignalIdentity {
-                $grant = $this->requireGrant($trackedProperty, $payload, $proof, $context);
+                ['grant' => $grant, 'basis' => $basis, 'policy' => $policy] = $this->requireGrant($trackedProperty, $payload, $proof, $context);
                 $this->lockExternalIdentifier($trackedProperty, $payload);
                 $this->lockAnonymousIdentifier($trackedProperty, $payload, $grant, $context);
                 $identity = $this->resolveIdentity($trackedProperty, $payload, $grant, $authorizedAssociation);
 
-                $this->applyObservation($identity, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant, $context);
+                $this->applyObservation($identity, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant, $basis, $policy, $context);
 
                 return $identity;
                 // Bounded top-level retries: a repeatable read transaction
@@ -120,7 +123,7 @@ final readonly class IdentifySignalIdentity
             $context,
             $authorizedAssociation,
         ): SignalIdentity {
-            $grant = $this->requireGrant($trackedProperty, $payload, $proof, $context);
+            ['grant' => $grant, 'basis' => $basis, 'policy' => $policy] = $this->requireGrant($trackedProperty, $payload, $proof, $context);
             $this->lockExternalIdentifier($trackedProperty, $payload);
             $this->lockAnonymousIdentifier($trackedProperty, $payload, $grant, $context);
             $winner = $this->resolveIdentity($trackedProperty, $payload, $grant, $authorizedAssociation);
@@ -129,7 +132,7 @@ final readonly class IdentifySignalIdentity
                 throw $duplicate;
             }
 
-            $this->applyObservation($winner, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant, $context);
+            $this->applyObservation($winner, $trackedProperty, $payload, $traits, $seenAt, $authUserType, $authUserId, $grant, $basis, $policy, $context);
 
             return $winner;
         }));
@@ -148,10 +151,14 @@ final readonly class IdentifySignalIdentity
         ?string $authUserType,
         ?string $authUserId,
         ?SignalConsent $grant,
+        ConsentBasis $basis,
+        ResolvedPrivacyPolicy $policy,
         ?LockedSignalContext $context = null,
     ): void {
         $grantId = $grant?->id;
-        $linked = $grant !== null && $grant->allows('identity_linkage', CarbonImmutable::now());
+        $now = CarbonImmutable::now();
+        $linked = $this->consent->evaluatePurpose($policy, SignalPurpose::IdentityLinkage, $grant, $now) !== null;
+        $marketing = $this->consent->evaluatePurpose($policy, SignalPurpose::Marketing, $grant, $now) !== null;
 
         if ($linked && (($identity->external_id !== null && isset($payload['external_id']) && $identity->external_id !== $payload['external_id'])
             || ($identity->auth_user_id !== null && $authUserId !== null && ($identity->auth_user_id !== $authUserId || $identity->auth_user_type !== $authUserType)))) {
@@ -180,12 +187,13 @@ final readonly class IdentifySignalIdentity
 
         $resolvedTraits = $linked ? ($traits ?? $identity->traits) : null;
 
-        if ($resolvedTraits !== null && ! $grant->allows('marketing', CarbonImmutable::now())) {
+        if ($resolvedTraits !== null && ! $marketing) {
             $resolvedTraits = PrepareSignalEvent::withoutMarketingTraits($resolvedTraits);
         }
 
         $identity->fill([
             'consent_id' => $grantId,
+            'consent_basis' => $identity->exists ? $identity->consent_basis : $basis->value,
             'email' => $linked ? ($payload['email'] ?? $identity->email) : null,
             'external_id' => $linked ? ($payload['external_id'] ?? $identity->external_id) : null,
             'anonymous_id' => $identity->anonymous_id ?? $anonymousId,
@@ -224,12 +232,16 @@ final readonly class IdentifySignalIdentity
         $query = CrossTenantQuery::whereConsent(CrossTenantQuery::identitiesForProperty($trackedProperty), $grant?->id);
 
         if (($payload['external_id'] ?? null) !== null) {
-            if ($grant === null) {
-                throw new SignalConsentDenied;
-            }
-
-            if (! $authorizedAssociation) {
+            if (! $authorizedAssociation && $grant !== null) {
                 CrossTenantQuery::assertExternalIdentityAvailable($trackedProperty, $grant->id, $payload['external_id']);
+            } elseif (! $authorizedAssociation) {
+                $claimedElsewhere = CrossTenantQuery::identityQuery($trackedProperty, $payload['external_id'])
+                    ->whereNotNull('consent_id')
+                    ->exists();
+
+                if ($claimedElsewhere) {
+                    throw new SignalConsentDenied;
+                }
             }
 
             $existing = (clone $query)->where('external_id', $payload['external_id'])->lockForUpdate()->first();
@@ -282,17 +294,28 @@ final readonly class IdentifySignalIdentity
 
     /**
      * @param  array<string, mixed>  $payload
+     * @return array{grant: SignalConsent|null, basis: ConsentBasis, policy: ResolvedPrivacyPolicy}
      */
-    private function requireGrant(TrackedProperty $property, array $payload, ?ConsentProof $proof, ?LockedSignalContext $context): ?SignalConsent
+    private function requireGrant(TrackedProperty $property, array $payload, ?ConsentProof $proof, ?LockedSignalContext $context): array
     {
-        $grant = $context === null ? $this->consent->lock($property, $payload, proof: $proof) : $this->consent->grantFromContext($context, $property, $payload, $proof);
+        $policy = $this->consent->policy((string) $property->id);
+        $now = CarbonImmutable::now();
+
+        if ($context === null) {
+            $locked = $this->consent->lockEventContext($property, $payload, SignalPurpose::Analytics, $proof);
+            $grant = $locked['grant'];
+            $basis = $locked['basis'];
+        } else {
+            $grant = $this->consent->grantFromContext($context, $property, $payload, $proof);
+            $basis = $context->consentBasis();
+        }
 
         if ((isset($payload['external_id']) || isset($payload['email']) || isset($payload['traits']))
-            && ($grant === null || ! $grant->allows('identity_linkage', CarbonImmutable::now()))) {
+            && $this->consent->evaluatePurpose($policy, SignalPurpose::IdentityLinkage, $grant, $now) === null) {
             throw new SignalConsentDenied;
         }
 
-        return $grant;
+        return ['grant' => $grant, 'basis' => $basis, 'policy' => $policy];
     }
 
     /**

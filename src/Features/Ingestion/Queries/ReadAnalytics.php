@@ -6,14 +6,19 @@ namespace AIArmada\Signals\Features\Ingestion\Queries;
 
 use AIArmada\CommerceSupport\Support\IdentifierExpression;
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Contracts\ResolvedPrivacyPolicy;
 use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
 use AIArmada\Signals\Features\Ingestion\Api\AnalyticsRead;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentBasis;
+use AIArmada\Signals\Features\Ingestion\Api\PurposePolicy;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalSession;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Reporting\Api\ProjectionHealth;
 use AIArmada\Signals\Features\Reporting\Models\SignalDailyMetric;
+use AIArmada\Signals\Support\ReportingPrivacy;
 use AIArmada\Signals\Support\ReportStatementTimeout;
 use AIArmada\Signals\Support\SignalCondition;
 use AIArmada\Signals\Support\SignalCurrency;
@@ -25,28 +30,32 @@ use InvalidArgumentException;
 
 final readonly class ReadAnalytics implements AnalyticsRead
 {
-    public function __construct(private SignalSegmentReportFilter $segments, private ProjectionHealth $projections) {}
+    public function __construct(
+        private SignalSegmentReportFilter $segments,
+        private ProjectionHealth $projections,
+        private ReadSignalConsent $consent,
+    ) {}
 
     public function query(AnalyticsQuery $specification): array
     {
-        return $this->read($specification, $specification->limit);
+        return $this->read($specification, $specification->limit, isExport: false);
     }
 
     public function queryForExport(AnalyticsQuery $specification): array
     {
         $specification->assertExportable();
 
-        return $this->read($specification, 10000, 30_000);
+        return $this->read($specification, 10000, 30_000, isExport: true);
     }
 
     /** @return array{rows: list<array{dimensions: array<string, string|null>, value: string|null}>, truncated: bool, currency: string|null} */
-    private function read(AnalyticsQuery $specification, int $limit, ?int $timeoutMs = null): array
+    private function read(AnalyticsQuery $specification, int $limit, ?int $timeoutMs = null, bool $isExport = false): array
     {
-        return ReportStatementTimeout::run((new SignalEvent)->getConnection(), fn (): array => $this->executeRead($specification, $limit), $timeoutMs);
+        return ReportStatementTimeout::run((new SignalEvent)->getConnection(), fn (): array => $this->executeRead($specification, $limit, $isExport), $timeoutMs);
     }
 
     /** @return array{rows: list<array{dimensions: array<string, string|null>, value: string|null}>, truncated: bool, currency: string|null} */
-    private function executeRead(AnalyticsQuery $specification, int $limit): array
+    private function executeRead(AnalyticsQuery $specification, int $limit, bool $isExport = false): array
     {
         OwnerContext::assertResolvedOrExplicitGlobal(OwnerContext::resolve(), 'Signals analytics requires an owner context or explicit global context.');
         if (! config('signals.features.monetary.enabled', true) && in_array($specification->field, ['revenue_minor', 'refunded_minor', 'net_revenue_minor'], true)) {
@@ -58,13 +67,14 @@ final readonly class ReadAnalytics implements AnalyticsRead
         }
 
         $property = $specification->propertyId === null ? null : TrackedProperty::query()->forOwner()->whereKey($specification->propertyId)->firstOrFail();
-        $rollup = $this->rollupRead($specification, $property, $limit);
+        $rollup = $this->rollupRead($specification, $property, $limit, $isExport);
 
         if ($rollup !== null) {
             return $rollup;
         }
 
         $heatmap = in_array('heatmap_cell', $specification->dimensions, true) || in_array('scroll_depth', $specification->dimensions, true);
+        $policy = $this->consent->policy($property?->id);
         $query = SignalEvent::query()->forOwner();
 
         if (! $heatmap) {
@@ -86,16 +96,21 @@ final readonly class ReadAnalytics implements AnalyticsRead
 
         $preciseGeography = array_intersect($specification->dimensions, AnalyticsQuery::PRECISE_GEOGRAPHY) !== [];
         $sessionDimensions = array_intersect([...$specification->dimensions, $specification->field], AnalyticsQuery::SESSION_DIMENSIONS);
+        $minCohortSize = ReportingPrivacy::minCohortSize();
+        $cohortSuppressionApplied = false;
 
         if ($sessionDimensions !== []) {
-            $this->joinSessions($base, $preciseGeography);
+            $this->joinSessions($base, $preciseGeography, $policy);
 
             if ($preciseGeography) {
                 foreach ($specification->dimensions as $dimension) {
                     $base->whereNotNull($this->dimension($dimension));
                 }
 
-                $base->havingRaw('COUNT(DISTINCT consent_id) >= 5');
+                if ($minCohortSize > 0) {
+                    $base->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [$minCohortSize]);
+                    $cohortSuppressionApplied = true;
+                }
             }
         }
 
@@ -118,16 +133,56 @@ final readonly class ReadAnalytics implements AnalyticsRead
             $event = new SignalEvent;
             $grants = SignalConsent::query()->forOwner();
             $grant = $grants->getModel();
+            $allowConsented = ! $policy->policyVersionInvalid && ! $policy->isHardDisabled(SignalPurpose::ExperienceRecording);
+            $allowExempt = ! $policy->policyVersionInvalid && $policy->policyFor(SignalPurpose::ExperienceRecording) === PurposePolicy::Exempt;
             $grants->selectRaw('1')->where('status', 'granted')->where('expires_at', '>', CarbonImmutable::now())
-                ->whereJsonContains('purposes', 'analytics')->whereJsonContains('purposes', 'experience_recording')
                 ->whereColumn($grant->qualifyColumn('id'), $event->qualifyColumn('consent_id'))
                 ->whereColumn($grant->qualifyColumn('tracked_property_id'), $event->qualifyColumn('tracked_property_id'))
                 ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_type'), $event->qualifyColumn('owner_type')]))
                 ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_id'), $event->qualifyColumn('owner_id')]));
 
-            $base->whereExists($grants->toBase())->whereNotNull('signal_identity_id')
-                ->whereRaw(in_array('heatmap_cell', $specification->dimensions, true) ? "properties->>'heatmap_cell' IS NOT NULL" : "properties->>'depth_percent' IS NOT NULL")
-                ->havingRaw('COUNT(DISTINCT consent_id) >= 5');
+            if (! $allowExempt) {
+                $grants->whereJsonContains('purposes', SignalPurpose::ExperienceRecording->value);
+            }
+
+            if ($policy->policyVersion !== null) {
+                $grants->where($grant->qualifyColumn('policy_version'), $policy->policyVersion);
+            }
+
+            $base->where(static function (Builder $branch) use ($event, $grants, $allowConsented, $allowExempt): void {
+                if (! $allowConsented && ! $allowExempt) {
+                    $branch->whereRaw('1 = 0');
+
+                    return;
+                }
+
+                if ($allowConsented) {
+                    $branch->where(static function (Builder $consented) use ($event, $grants): void {
+                        $consented->where($event->qualifyColumn('consent_basis'), ConsentBasis::Consent->value)
+                            ->whereExists($grants->toBase());
+                    });
+                }
+
+                if ($allowExempt) {
+                    $method = $allowConsented ? 'orWhere' : 'where';
+                    $branch->{$method}($event->qualifyColumn('consent_basis'), ConsentBasis::Exempt->value);
+                }
+            })
+                ->whereRaw(in_array('heatmap_cell', $specification->dimensions, true) ? "properties->>'heatmap_cell' IS NOT NULL" : "properties->>'depth_percent' IS NOT NULL");
+
+            if ($minCohortSize > 0 && ! $cohortSuppressionApplied) {
+                $base->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [$minCohortSize]);
+                $cohortSuppressionApplied = true;
+            }
+        }
+
+        if (! $cohortSuppressionApplied && $specification->dimensions !== [] && $minCohortSize > 0) {
+            $shouldSuppress = ReportingPrivacy::appliesToAllBreakdowns()
+                || ($isExport && ReportingPrivacy::appliesToExports());
+
+            if ($shouldSuppress) {
+                $base->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [$minCohortSize]);
+            }
         }
 
         if ($specification->dimensions !== []) {
@@ -162,9 +217,13 @@ final readonly class ReadAnalytics implements AnalyticsRead
     }
 
     /** @return array{rows: list<array{dimensions: array<string, string|null>, value: string|null}>, truncated: bool, currency: string|null}|null */
-    private function rollupRead(AnalyticsQuery $specification, ?TrackedProperty $property, int $limit): ?array
+    private function rollupRead(AnalyticsQuery $specification, ?TrackedProperty $property, int $limit, bool $isExport = false): ?array
     {
         if ($property === null || $specification->segmentId !== null || $specification->eventNames !== [] || $specification->conditions !== []) {
+            return null;
+        }
+
+        if ($specification->dimensions !== [] && (ReportingPrivacy::appliesToAllBreakdowns() || ($isExport && ReportingPrivacy::appliesToExports()))) {
             return null;
         }
 
@@ -269,7 +328,7 @@ final readonly class ReadAnalytics implements AnalyticsRead
         return ['rows' => $rows, 'truncated' => $results->count() > $limit, 'currency' => $property->currency];
     }
 
-    private function joinSessions(Builder $query, bool $precise): void
+    private function joinSessions(Builder $query, bool $precise, ResolvedPrivacyPolicy $policy): void
     {
         $sessions = SignalSession::query()->forOwner();
         $session = $sessions->getModel();
@@ -289,16 +348,43 @@ final readonly class ReadAnalytics implements AnalyticsRead
 
             $grants = SignalConsent::query()->forOwner();
             $grant = $grants->getModel();
+            $allowConsented = ! $policy->policyVersionInvalid && ! $policy->isHardDisabled(SignalPurpose::PreciseLocation);
+            $allowExempt = ! $policy->policyVersionInvalid && $policy->policyFor(SignalPurpose::PreciseLocation) === PurposePolicy::Exempt;
             $grants->selectRaw('1')->where('status', 'granted')->where('expires_at', '>', CarbonImmutable::now())
-                ->whereJsonContains('purposes', 'analytics')->whereJsonContains('purposes', 'precise_location')
                 ->whereColumn($grant->qualifyColumn('id'), $session->qualifyColumn('consent_id'))
                 ->whereColumn($grant->qualifyColumn('tracked_property_id'), $session->qualifyColumn('tracked_property_id'))
                 ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_type'), $session->qualifyColumn('owner_type')]))
                 ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_id'), $session->qualifyColumn('owner_id')]))
                 ->whereColumn($session->qualifyColumn('geolocation_captured_at'), '>=', $grant->qualifyColumn('decided_at'));
 
+            if (! $allowExempt) {
+                $grants->whereJsonContains('purposes', SignalPurpose::PreciseLocation->value);
+            }
+
+            if ($policy->policyVersion !== null) {
+                $grants->where($grant->qualifyColumn('policy_version'), $policy->policyVersion);
+            }
+
             $sessions->addSelect(['resolved_country_code as resolved_country', 'resolved_state as resolved_region', 'resolved_city as resolved_city'])
-                ->whereExists($grants->toBase());
+                ->where(static function ($branch) use ($session, $grants, $allowConsented, $allowExempt): void {
+                    if (! $allowConsented && ! $allowExempt) {
+                        $branch->whereRaw('1 = 0');
+
+                        return;
+                    }
+
+                    if ($allowConsented) {
+                        $branch->where(static function ($consented) use ($session, $grants): void {
+                            $consented->where($session->qualifyColumn('consent_basis'), ConsentBasis::Consent->value)
+                                ->whereExists($grants->toBase());
+                        });
+                    }
+
+                    if ($allowExempt) {
+                        $method = $allowConsented ? 'orWhere' : 'where';
+                        $branch->{$method}($session->qualifyColumn('consent_basis'), ConsentBasis::Exempt->value);
+                    }
+                });
         }
 
         $query->leftJoinSub($sessions->toBase(), 'session_dimensions', function (JoinClause $join) use ($event): void {

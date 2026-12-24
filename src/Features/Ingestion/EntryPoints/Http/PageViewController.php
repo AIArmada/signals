@@ -62,7 +62,7 @@ final readonly class PageViewController
             eventName: (string) config('signals.defaults.page_view_event_name', 'page_view'),
         );
         $trackedProperty = $this->requestValidator->resolveTrackedProperty($request, (string) $payload['write_key']);
-        $payload = $this->sessionMetadata->applyToBrowserPayload($payload, $this->sessionMetadata->capture($request));
+        $payload = $this->sessionMetadata->applyToBrowserPayload($payload, $this->sessionMetadata->capture($request, (string) $trackedProperty->id));
         $event = $this->action->handle($trackedProperty, $payload);
 
         return response()->json([

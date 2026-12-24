@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Contracts\ResolvedPrivacyPolicy;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Exceptions\SignalRetentionExpired;
+use AIArmada\Signals\Features\Ingestion\Api\ConsentBasis;
+use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalInbox;
@@ -15,7 +18,6 @@ use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Support\HttpRequestSessionMetadata;
 use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
-use AIArmada\Signals\Features\Ingestion\Support\SignalConsentMode;
 use AIArmada\Signals\Features\Ingestion\Support\SignalPropertyFilter;
 use AIArmada\Signals\Support\RecordingTransaction;
 use AIArmada\Signals\Support\SignalIdentifier;
@@ -87,7 +89,7 @@ final readonly class AcceptSignalInbox
 
         return OwnerContext::withOwner($owner, fn (): array => $property->getConnection()->transaction(function () use ($property, $payloads, $preparedPayloads, $trusted, $results): array {
             try {
-                ['property' => $lockedProperty, 'grants' => $grants] = $this->consent->lockBatchEventContexts($property, $payloads);
+                ['property' => $lockedProperty, 'grants' => $grants, 'bases' => $bases] = $this->consent->lockBatchEventContexts($property, $payloads);
             } catch (SignalConsentDenied) {
                 foreach ($payloads as $index => $payload) {
                     $results[$index] = ['status' => 'rejected', 'code' => 'consent_denied'];
@@ -98,6 +100,7 @@ final readonly class AcceptSignalInbox
                 return $results;
             }
 
+            $policy = $this->consent->policy((string) $lockedProperty->id);
             $source = $trusted ? SignalEvent::INGESTION_SOURCE_TRUSTED : SignalEvent::INGESTION_SOURCE_BROWSER;
             $keys = array_values(array_map(static fn (array $payload): string => (string) $payload['idempotency_key'], $payloads));
             CrossTenantQuery::lockEventKeys($property, $source, $keys);
@@ -114,23 +117,20 @@ final readonly class AcceptSignalInbox
                     }
 
                     $grant = $grants[$index];
+                    $basis = $bases[$index] ?? $this->consent->evaluatePurpose($policy, SignalPurpose::Analytics, $grant, $now);
 
-                    if ($grant !== null && ! $grant->allows('analytics', $now)) {
-                        throw new SignalConsentDenied;
-                    }
-
-                    if ($grant === null && ! SignalConsentMode::current()->allowsAnonymousAnalytics()) {
+                    if ($basis === null) {
                         throw new SignalConsentDenied;
                     }
 
                     $key = (string) $prepared['idempotencyKey'];
-                    $plan = $this->planReceipt($property, $lockedProperty, $grant, $prepared, $trusted, $receipts[$key] ?? null, $events[$key] ?? null, $now);
+                    $plan = $this->planReceipt($property, $lockedProperty, $grant, $basis, $policy, $prepared, $trusted, $receipts[$key] ?? null, $events[$key] ?? null, $now);
                     $results[$index] = $plan['result'];
 
                     if ($plan['row'] !== null) {
                         $rows[] = $plan['row'];
                         $receipt = new SignalInbox;
-                        $receipt->forceFill(array_intersect_key($plan['row'], array_flip(['id', 'owner_type', 'owner_id', 'consent_id', 'status'])));
+                        $receipt->forceFill(array_intersect_key($plan['row'], array_flip(['id', 'owner_type', 'owner_id', 'consent_id', 'consent_basis', 'status'])));
                         $receipts[$key] = $receipt;
                     }
                 } catch (SignalConsentDenied) {
@@ -172,9 +172,10 @@ final readonly class AcceptSignalInbox
         }
 
         return OwnerContext::withOwner($owner, fn (): array => RecordingTransaction::run(function () use ($property, $prepared, $payload, $trusted): array {
-            ['property' => $lockedProperty, 'grant' => $grant] = $this->consent->lockEventContext($property, $payload);
+            ['property' => $lockedProperty, 'grant' => $grant, 'basis' => $basis] = $this->consent->lockEventContext($property, $payload);
+            $policy = $this->consent->policy((string) $lockedProperty->id);
 
-            return $this->acceptPrepared($property, $lockedProperty, $grant, $prepared, $trusted);
+            return $this->acceptPrepared($property, $lockedProperty, $grant, $basis, $policy, $prepared, $trusted);
         }, attempts: 5, connection: $property->getConnection()));
     }
 
@@ -182,7 +183,7 @@ final readonly class AcceptSignalInbox
      * @param  array{payload: array<string,mixed>, ingestionSource: string, sourceEventId: ?string, idempotencyKey: ?string, occurredAt: CarbonImmutable, properties: array<string,mixed>|null, revenueMinor: int, refundedMinor: int, activeDuration: int, currency: string}  $prepared
      * @return array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}
      */
-    private function acceptPrepared(TrackedProperty $property, TrackedProperty $lockedProperty, ?SignalConsent $grant, array $prepared, bool $trusted): array
+    private function acceptPrepared(TrackedProperty $property, TrackedProperty $lockedProperty, ?SignalConsent $grant, ConsentBasis $basis, ResolvedPrivacyPolicy $policy, array $prepared, bool $trusted): array
     {
         $key = SignalIdentifier::normalize($prepared['idempotencyKey']);
 
@@ -195,7 +196,7 @@ final readonly class AcceptSignalInbox
         ['receipts' => $receipts, 'events' => $events] = CrossTenantQuery::inspectExistingEventKeys($property, $source, [$key]);
         $receipt = $receipts[$key] ?? null;
         $existing = $receipt === null ? ($events[$key] ?? null) : null;
-        $plan = $this->planReceipt($property, $lockedProperty, $grant, $prepared, $trusted, $receipt, $existing);
+        $plan = $this->planReceipt($property, $lockedProperty, $grant, $basis, $policy, $prepared, $trusted, $receipt, $existing);
 
         if ($plan['row'] === null || SignalInbox::query()->insertOrIgnore($plan['row']) === 1) {
             return $plan['result'];
@@ -211,7 +212,7 @@ final readonly class AcceptSignalInbox
      * @param  array{payload: array<string,mixed>, ingestionSource: string, sourceEventId: ?string, idempotencyKey: ?string, occurredAt: CarbonImmutable, properties: array<string,mixed>|null, revenueMinor: int, refundedMinor: int, activeDuration: int, currency: string}  $prepared
      * @return array{result: array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}, row: array<string, mixed>|null}
      */
-    private function planReceipt(TrackedProperty $property, TrackedProperty $lockedProperty, ?SignalConsent $grant, array $prepared, bool $trusted, ?SignalInbox $receipt, ?SignalEvent $existing, ?CarbonImmutable $now = null): array
+    private function planReceipt(TrackedProperty $property, TrackedProperty $lockedProperty, ?SignalConsent $grant, ConsentBasis $basis, ResolvedPrivacyPolicy $policy, array $prepared, bool $trusted, ?SignalInbox $receipt, ?SignalEvent $existing, ?CarbonImmutable $now = null): array
     {
         $key = SignalIdentifier::normalize($prepared['idempotencyKey']);
 
@@ -223,10 +224,6 @@ final readonly class AcceptSignalInbox
         $revision = $grant === null ? null : $grant->revision();
 
         if ($grant !== null && $revision === null) {
-            throw new SignalConsentDenied;
-        }
-
-        if ($grant === null && ! SignalConsentMode::current()->allowsAnonymousAnalytics()) {
             throw new SignalConsentDenied;
         }
 
@@ -246,7 +243,18 @@ final readonly class AcceptSignalInbox
 
         $now ??= CarbonImmutable::now();
         CrossTenantQuery::assertOpenLockedEvent($lockedProperty, $prepared['occurredAt']);
-        $safe = $this->prepare->restrict($prepared['payload'], $grant, $source, now: $now);
+        $safe = $this->prepare->restrict($prepared['payload'], $grant, $source, now: $now, policy: $policy);
+        $receiptBasis = $basis;
+
+        if (in_array($safe['event_name'] ?? null, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)) {
+            $experienceBasis = $this->consent->evaluatePurpose($policy, SignalPurpose::ExperienceRecording, $grant, $now);
+
+            if ($experienceBasis === null) {
+                throw new SignalConsentDenied;
+            }
+
+            $receiptBasis = $experienceBasis;
+        }
         $safe = array_intersect_key($safe, array_flip([
             'event_name', 'event_category', 'external_id', 'anonymous_id', 'email', 'traits',
             'session_identifier', 'session_started_at', 'occurred_at', 'path', 'url', 'referrer',
@@ -262,7 +270,7 @@ final readonly class AcceptSignalInbox
             unset($safe['country_source']);
         }
 
-        $ipAddress = $this->sessionMetadata->normalizePayloadIpAddress($safe['ip_address'] ?? null);
+        $ipAddress = $this->sessionMetadata->normalizePayloadIpAddress($safe['ip_address'] ?? null, (string) $property->id);
 
         if ($ipAddress !== null) {
             $safe['ip_address'] = $ipAddress;
@@ -291,7 +299,7 @@ final readonly class AcceptSignalInbox
         $row = [
             'id' => $id, 'tracked_property_id' => $property->id,
             'owner_type' => $property->owner_type, 'owner_id' => $property->owner_id,
-            'consent_id' => $grantId, 'consent_revision' => $revision,
+            'consent_id' => $grantId, 'consent_basis' => $receiptBasis->value, 'consent_revision' => $revision,
             'ingestion_source' => $source, 'idempotency_key' => $key,
             'payload' => json_encode($safe, JSON_THROW_ON_ERROR),
             'status' => 'pending', 'attempts' => 0, 'available_at' => $nowIso,

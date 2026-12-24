@@ -13,6 +13,7 @@ use AIArmada\Signals\Features\Ingestion\Queries\ReportActor;
 use AIArmada\Signals\Features\Ingestion\Queries\ReportDateRange;
 use AIArmada\Signals\Features\Ingestion\Queries\SignalSegmentReportFilter;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
+use AIArmada\Signals\Support\ReportingPrivacy;
 use AIArmada\Signals\Support\ReportStatementTimeout;
 use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use AIArmada\Signals\Support\SignalCurrency;
@@ -104,7 +105,8 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
 
         $query = SignalReportRevenue::joinReportingCurrency($this->baseQuery($context['tracked_property_id'], $context['from'], $context['until'], $context['signal_segment_id']));
 
-        return $query
+        $table = $query->getModel()->getTable();
+        $result = $query
             ->select('tracked_property_id')
             ->selectRaw('MIN(CAST(id AS text)) as id')
             ->selectRaw('MIN(path) as content_path')
@@ -113,7 +115,7 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             ->selectRaw($this->breakdownValueExpression($dimension) . ' as content_breakdown_value')
             ->selectRaw("SUM(CASE WHEN event_category = 'page_view' THEN 1 ELSE 0 END) as views")
             ->selectRaw("SUM(CASE WHEN event_category = 'conversion' THEN 1 ELSE 0 END) as conversions")
-            ->addSelect(SignalReportRevenue::conditionalRevenueSum($query->getModel()->getTable()))
+            ->addSelect(SignalReportRevenue::conditionalRevenueSum($table))
             ->selectRaw('COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) as visitors')
             ->selectRaw(ReportActor::CONVERTED_VISITORS . ' as converted_visitors')
             ->selectRaw('MAX(occurred_at) as last_seen_at')
@@ -121,6 +123,12 @@ final class ContentPerformanceReportService implements ContentPerformanceReportR
             ->whereNotNull('path')
             ->groupBy('tracked_property_id')
             ->groupByRaw($this->groupByExpression($dimension));
+
+        if (ReportingPrivacy::appliesToAllBreakdowns()) {
+            $result->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [ReportingPrivacy::minCohortSize()]);
+        }
+
+        return $result;
     }
 
     /**

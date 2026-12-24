@@ -15,9 +15,21 @@ final readonly class BrowserConsentCookie
     ) {}
 
     /** @return non-empty-string */
+    public static function namePrefix(): string
+    {
+        $prefix = config('signals.integrations.browser.consent.cookie.name_prefix', 'signals_consent_');
+
+        if (! is_string($prefix) || preg_match('/\A[A-Za-z0-9_-]{1,64}\z/', $prefix) !== 1) {
+            return 'signals_consent_';
+        }
+
+        return $prefix;
+    }
+
+    /** @return non-empty-string */
     public static function nameFor(string $propertyId): string
     {
-        return 'signals_consent_' . str_replace('-', '', $propertyId);
+        return self::namePrefix() . str_replace('-', '', $propertyId);
     }
 
     public static function read(Request $request, string $propertyId): ?self

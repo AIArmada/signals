@@ -8,10 +8,12 @@ use Carbon\CarbonImmutable;
 
 interface ConsentAdministration
 {
-    /** @param list<string> $purposes */
-    public function grant(string $propertyId, string $subject, array $purposes, CarbonImmutable $expiresAt): string;
+    /** @param list<SignalPurpose|string> $purposes */
+    public function grant(string $propertyId, string $subject, array $purposes, CarbonImmutable $expiresAt, ?ConsentDecisionContext $context = null): string;
 
-    public function withdraw(string $propertyId, string $subject): bool;
+    public function reject(string $propertyId, string $subject, ?ConsentDecisionContext $context = null): void;
 
-    public function withdrawSubject(string $subject): int;
+    public function withdraw(string $propertyId, string $subject, ?ConsentDecisionContext $context = null): bool;
+
+    public function withdrawSubject(string $subject, ?ConsentDecisionContext $context = null): int;
 }

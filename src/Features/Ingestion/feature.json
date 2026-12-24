@@ -9,6 +9,7 @@
         "table:signal_interaction_rules",
         "store:signals:trusted:signature",
         "table:signal_consents",
+        "table:signal_consent_events",
         "table:signal_inbox"
     ],
     "exports": [

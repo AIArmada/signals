@@ -205,3 +205,18 @@ Dashboard layouts are owner-scoped collections of one to twelve existing active 
 ### Interactive reporting timeout
 
 Interactive analytics, dashboard, funnel and retention queries enforce `signals.reporting.statement_timeout_ms` (default 15000, values at or below zero disable it) as a PostgreSQL `statement_timeout` both outside and inside caller transactions. Outside an enclosing transaction it runs in its own transaction; inside a caller transaction it applies through a PostgreSQL savepoint without weakening a stricter caller timeout or leaking after return or failure. Background report exports retain their 30-second statement timeout budget. Alert evaluations read the current window and every baseline window in one bucketed query, and ingestion-triggered alert evaluation coalesces repeated events through a trailing generation gate with the scheduled alert command as the durable backstop.
+
+### Privacy-preserving reporting predicates and k-anonymity
+
+Heatmap (`experience_recording`) and resolved precise geography (`precise_location`) queries apply a dual-branch predicate based on the resolved `PrivacyPolicyResolver` policy:
+
+- Consented branch: rows with `consent_basis = 'consent'` backed by a live grant carrying the required purpose and matching `signals.features.privacy.policy_version` (when configured).
+- Exempt branch: when the resolved policy for that purpose is explicitly `'exempt'`, rows with `consent_basis = 'exempt'` are also eligible. Hard-disabled purposes and invalid `policy_version` configurations return empty results.
+
+Actor-keyed k-anonymity suppression uses `COUNT(DISTINCT (ReportActor::COHORT_ACTOR_KEY)) >= min_cohort_size` from `signals.reporting.privacy`:
+
+- `min_cohort_size` defaults to `5`. Setting `0` disables suppression and raises a warning in `PrivacyPostureRead`, Filament Data Health, and click-distribution copy.
+- `suppression_scope` (`CohortSuppressionScope`) selects `'sensitive'` (default: click heatmaps and resolved precise geography), `'exports'` (sensitive queries plus all grouped exports), or `'all_breakdowns'` (all grouped analytics queries and exports).
+
+> **warning**
+> Disabling cohort suppression (`min_cohort_size = 0`) or marking sensitive purposes `'exempt'` are explicit operator choices. k-anonymity suppression reduces small-group disclosure risk but does not guarantee formal anonymity or automatic legal compliance.

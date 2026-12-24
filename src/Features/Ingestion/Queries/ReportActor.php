@@ -19,6 +19,28 @@ final class ReportActor
 
     public const string CONVERTED_VISITORS = 'COUNT(DISTINCT (' . self::EVENT_KEY . ")) FILTER (WHERE event_category = 'conversion')";
 
+    public const string COHORT_ACTOR_KEY = "CASE WHEN consent_id IS NOT NULL THEN 'c:' || consent_id::text WHEN signal_identity_id IS NOT NULL THEN 'i:' || signal_identity_id::text WHEN signal_session_id IS NOT NULL THEN 's:' || signal_session_id::text ELSE 'e:' || id::text END";
+
+    public const string SESSION_COHORT_ACTOR_KEY = "CASE WHEN consent_id IS NOT NULL THEN 'c:' || consent_id::text WHEN signal_identity_id IS NOT NULL THEN 'i:' || signal_identity_id::text ELSE 's:' || id::text END";
+
+    public static function eventCohortKey(?string $table = null): string
+    {
+        if ($table === null || $table === '') {
+            return self::COHORT_ACTOR_KEY;
+        }
+
+        return "CASE WHEN {$table}.consent_id IS NOT NULL THEN 'c:' || {$table}.consent_id::text WHEN {$table}.signal_identity_id IS NOT NULL THEN 'i:' || {$table}.signal_identity_id::text WHEN {$table}.signal_session_id IS NOT NULL THEN 's:' || {$table}.signal_session_id::text ELSE 'e:' || {$table}.id::text END";
+    }
+
+    public static function sessionCohortKey(?string $table = null): string
+    {
+        if ($table === null || $table === '') {
+            return self::SESSION_COHORT_ACTOR_KEY;
+        }
+
+        return "CASE WHEN {$table}.consent_id IS NOT NULL THEN 'c:' || {$table}.consent_id::text WHEN {$table}.signal_identity_id IS NOT NULL THEN 'i:' || {$table}.signal_identity_id::text ELSE 's:' || {$table}.id::text END";
+    }
+
     public static function groupedEvents(Builder $query): Builder
     {
         // An event without a linked identity or session is itself a unique actor.
