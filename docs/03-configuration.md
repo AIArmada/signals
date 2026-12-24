@@ -123,7 +123,8 @@ Telemetry integrity always applies: referenced properties, sessions, and identit
         'max_depth' => 4,
         'max_keys' => 64,
         'max_string_bytes' => 1024,
-        'rate_limit_per_minute' => 1200,
+        'actor_rate_limit_per_minute' => 240,
+        'ip_ceiling_per_minute' => 15000,
         'property_rate_limit_per_minute' => 30000,
     ],
     'trusted' => [
@@ -141,7 +142,7 @@ Telemetry integrity always applies: referenced properties, sessions, and identit
 
 The five public collect routes (`identify`, `browser-batch`, `browser-event`, `pageview`, and `geo`) use the named `signals-collect` throttle. It applies an IP limit and a write-key limit before the controller runs. The request validator adds payload caps, the browser event allowlist, forbidden financial-field checks, and a second IP/property limiter before persistence. Revenue and transaction identifiers belong on the signed trusted-outcome route.
 
-`rate_limit_per_minute` controls the shared IP limit. `property_rate_limit_per_minute` limits traffic for one tracked property even when requests come from different IP addresses. The defaults sustain shared corporate NAT traffic (browser IP 1200/min = 20/s), high-volume properties (browser property 30000/min = 500/s), and a single trusted app server (trusted IP and property 60000/min = 1000/s), covering 10M events/day with 350/s peak and 1000/s short bursts. The tracker script and signed `server-outcome` / `server-batch` routes are not in the public collect throttle. Both trusted routes enforce signature, replay, payload and trusted-ingestion limits; batch collection also enforces per-event and envelope limits.
+Browser rate limiting is per-actor: `actor_rate_limit_per_minute` (240) budgets events per property + actor (session, anonymous, or external identifier), `ip_ceiling_per_minute` (15000) is the coarse per-IP backstop that keeps shared carrier-NAT and corporate traffic from being throttled as one actor, and `property_rate_limit_per_minute` (30000/min = 500/s) limits traffic for one tracked property even when requests come from different IP addresses. A single trusted app server keeps its combined 60000/min IP and property budgets (1000/s). Spoofed actor identifiers only split their own bucket; the IP ceiling and property cap remain hard backstops. The tracker script and signed `server-outcome` / `server-batch` routes are not in the public collect throttle. Both trusted routes enforce signature, replay, payload and trusted-ingestion limits; batch collection also enforces per-event and envelope limits.
 
 Browser payloads remain lenient at the parsing boundary because they are untrusted and may be sent by older clients. Trusted server-side commerce recorders use strict required-field extraction and throw when a required upstream field is absent, preventing silent zero-value metrics after an upstream contract changes.
 
@@ -450,6 +451,25 @@ Each integration is independently toggled. `browser`, `cart`, and `filament_cart
     ],
     'engagement' => [
         'enabled' => true,
+        'heartbeat_interval_ms' => 60000, // 0 disables the heartbeat; clamped 5000..300000
+        'max_active_duration_ms' => 60000, // server/client ceiling, raised to at least the heartbeat interval
+        'scroll' => true,
+        'scroll_thresholds' => [25, 50, 75, 100],
+        'impressions' => true,
+        'max_tracked_elements' => 100,
+        'forms' => true,
+        'media' => true,
+        'outbound_and_downloads' => true,
+        'friction' => true,
+    ],
+    'transport' => [
+        'flush_interval_ms' => 5000, // 500..30000
+        'max_batch_size' => 50, // 1..100, also bounded by ingestion.batch.max_events and the 60KB keepalive cap
+    ],
+    'sampling' => [
+        // Rates keyed by exact event name or dot-namespaced prefix; bucketing is
+        // deterministic per visitor identity. Default [] = no sampling.
+        'rates' => [],
     ],
     'heatmaps' => [
         'enabled' => false,
@@ -643,6 +663,7 @@ Browser property resolution selects the configured `tracked_property.id` (when s
 - `ip`: `30` (nullable integer `1..3650`; clears stored IP addresses separately from raw events)
 - `geo`: `30` (nullable/integer `1..3650`; clears precise geolocation fields separately)
 - `anonymize_raw`: `null` (nullable integer `1..3650`; when set, must be strictly less than `min(events, sessions)` and strips identifying fields from raw rows before hard deletion)
+- `inbox_processed`: `7` (integer `1..3650`, must be less than or equal to `events`; applies only to `processed`/`discarded` inbox receipts — `quarantined` receipts keep the `events` horizon)
 - `events`: `90`
 - `identities`: `180`
 - `sessions`: `180`
@@ -653,7 +674,7 @@ Browser property resolution selects the configured `tracked_property.id` (when s
 
 Session replay storage is excluded and has no retention setting. Override an owner with `signals.retention.owners['<morph-type>:<id>']` and a property with its `settings.retention` map. Property values override owner values, which override the defaults. Values must be integer days in `1..3650` (with `null` allowed for `ip` and `anonymize_raw`).
 
-Schedule `signals:prune --batch=500` in the host's Laravel scheduler, for example `Schedule::command('signals:prune --batch=500')->hourly()->withoutOverlapping();`. The command iterates owner contexts and property batches. Each pass limits each deletion category per property to 1–1000 rows, and later passes continue the work. IP and precise location fields are cleared on their own horizons, optional `anonymize_raw` strips raw identifying columns before hard deletion, raw events are deleted before orphan sessions and identities, and `consent_audit` prunes aged `signal_consent_events` rows independently. Terminal alert deliveries are pruned before unreferenced logs. Active delivery work is preserved. Aggregate metrics have a separate retention window. No historical backfill is performed.
+Schedule `signals:prune` in the host's Laravel scheduler, for example `Schedule::command('signals:prune --max-seconds=300')->hourly()->withoutOverlapping();`. The command drains in bounded batches (batch size from `signals.retention.prune.batch_size`, default 1000, hard ceiling `signals.retention.prune.max_batch_size`, default 10000), round-robin across owner contexts and properties, until no eligible rows remain or the `--max-seconds` / `--max-batches` budget is exhausted (`has_more` in `--json` output). `--only=<stages>` restricts stages (consents, inbox, identities, geo, ip, consent_audit, anonymize, events, sessions, rollups, alerts) and `--sleep-ms` pauses between batches (default `signals.retention.prune.sleep_ms`). IP and precise location fields are cleared on their own horizons, optional `anonymize_raw` strips identifying fields from raw rows before hard deletion, raw events are deleted before orphan sessions and identities, and `consent_audit` prunes aged `signal_consent_events` rows independently. Terminal alert deliveries are pruned before unreferenced logs. Active delivery work is preserved. Aggregate metrics have a separate retention window. No historical backfill is performed.
 
 ### Marketing consent narrowing
 

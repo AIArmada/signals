@@ -11,6 +11,50 @@ export function createSignalsTransport(options) {
   var writeKeyJson = JSON.stringify(options.writeKey);
   var cachedToken = undefined;
   var cachedTokenOverhead = 0;
+  var rawFlushInterval = Number(options.flushIntervalMs);
+  var flushIntervalMs = Number.isFinite(rawFlushInterval) ? Math.max(500, Math.min(30000, Math.floor(rawFlushInterval))) : 5000;
+  var rawMaxBatchSize = Number(options.maxBatchSize);
+  var maxBatchSize = Number.isFinite(rawMaxBatchSize) ? Math.max(1, Math.min(100, Math.floor(rawMaxBatchSize))) : 50;
+  var samplingRates = (function () {
+    if (!Array.isArray(options.samplingRates)) return null;
+    var entries = [];
+    options.samplingRates.forEach(function (entry) {
+      if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0] && Number.isFinite(Number(entry[1]))) {
+        entries.push([entry[0], Math.max(0, Math.min(1, Number(entry[1])))]);
+      }
+    });
+    entries.sort(function (a, b) { return b[0].length - a[0].length; });
+    return entries.length ? entries : null;
+  }());
+  function fnv1a32(value) {
+    var hash = 0x811c9dc5;
+    for (var i = 0; i < value.length; i++) {
+      hash ^= value.charCodeAt(i);
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return hash >>> 0;
+  }
+  function matchesSamplingPrefix(eventName, prefix) {
+    return eventName === prefix || eventName.indexOf(prefix + '.') === 0;
+  }
+  function shouldSampleEvent(data) {
+    if (!samplingRates || !data || typeof data.event_name !== 'string') return true;
+    for (var i = 0; i < samplingRates.length; i++) {
+      var prefix = samplingRates[i][0];
+      var rate = samplingRates[i][1];
+      if (!matchesSamplingPrefix(data.event_name, prefix)) continue;
+      if (rate >= 1) return true;
+      if (rate <= 0) return false;
+      var identity = '';
+      try {
+        identity = typeof options.samplingIdentity === 'function' ? String(options.samplingIdentity() || '') : '';
+      } catch (error) {
+        identity = '';
+      }
+      return fnv1a32(identity + ':' + prefix) / 4294967296 < rate;
+    }
+    return true;
+  }
   var terminal = new Set(['pending', 'processed', 'discarded', 'quarantined', 'rejected']);
   function byteLength(value) {
     if (encoder) return encoder.encode(value).length;
@@ -100,7 +144,7 @@ export function createSignalsTransport(options) {
   function takeBatch(tokenBytes, base) {
     var batch = [];
     var bytes = base;
-    while (queue.length && batch.length < 20) {
+    while (queue.length && batch.length < maxBatchSize) {
       var candidate = queue[0];
       var size = measureItem(candidate);
       var addition = size + tokenBytes + (batch.length ? 1 : 0);
@@ -113,6 +157,7 @@ export function createSignalsTransport(options) {
 
   function enqueue(data) {
     if (closed || !data || typeof data.event_name !== 'string') return false;
+    if (!shouldSampleEvent(data)) return false;
     var pruned = pruneQueue();
     if (queue.length + inFlight >= 200) {
       if (pruned) notify();
@@ -143,7 +188,7 @@ export function createSignalsTransport(options) {
       queue.push(item);
       emitMutation({ type: 'add', item: snapshotItem(item) });
       notify();
-      schedule(500);
+      schedule(flushIntervalMs);
       return true;
     } catch (error) {
       if (pruned) notify();
@@ -163,7 +208,7 @@ export function createSignalsTransport(options) {
     if (removed.size) emitMutation({ type: 'remove', keys: Array.from(removed) });
     if (keep.length) queue = keep.concat(queue);
     notify();
-    schedule(500);
+    schedule(flushIntervalMs);
   }
 
   function drainUrgent() {
@@ -272,7 +317,7 @@ export function createSignalsTransport(options) {
       var dropped = queue.shift();
       if (dropped) emitMutation({ type: 'remove', keys: [itemKey(dropped)] });
       notify();
-      schedule(500);
+      schedule(flushIntervalMs);
       return Promise.resolve();
     }
     selected.forEach(function (item) { item.attempts++; });
@@ -339,7 +384,7 @@ export function createSignalsTransport(options) {
       if (removed.size) emitMutation({ type: 'remove', keys: Array.from(removed) });
       queue = retry.concat(queue);
       notify();
-      var delay = retry.length ? Math.min(30000, 1000 * Math.pow(2, retry[0].attempts - 1)) : 500;
+      var delay = retry.length ? Math.min(30000, 1000 * Math.pow(2, retry[0].attempts - 1)) : flushIntervalMs;
       schedule(delay);
     });
     return running;
@@ -358,6 +403,6 @@ export function createSignalsTransport(options) {
   }
 
   notify();
-  schedule(500);
+  schedule(flushIntervalMs);
   return Object.freeze({ enqueue: enqueue, flush: flush, clear: clear });
 }

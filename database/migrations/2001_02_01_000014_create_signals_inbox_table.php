@@ -40,7 +40,10 @@ return new class extends Migration
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_ready_idx') . ' ON ' . $quotedTable . " (tracked_property_id, available_at, id) WHERE status = 'pending'");
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_global_ready_idx') . ' ON ' . $quotedTable . " (available_at, id) WHERE status = 'pending'");
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_owner_ready_idx') . ' ON ' . $quotedTable . " (owner_type, owner_id, available_at, id) WHERE status = 'pending'");
-        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_processed_idx') . ' ON ' . $quotedTable . " (tracked_property_id, processed_at, id) WHERE status IN ('processed', 'discarded', 'quarantined')");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_processed_discarded_idx') . ' ON ' . $quotedTable . " (tracked_property_id, processed_at, id) WHERE status IN ('processed', 'discarded')");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_quarantined_idx') . ' ON ' . $quotedTable . " (tracked_property_id, processed_at, id) WHERE status = 'quarantined'");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_owner_processed_idx') . ' ON ' . $quotedTable . " (owner_type, owner_id, processed_at) WHERE status IN ('processed', 'discarded')");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_owner_quarantined_idx') . ' ON ' . $quotedTable . " (owner_type, owner_id, processed_at) WHERE status = 'quarantined'");
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_inbox_pending_occurred_idx') . ' ON ' . $quotedTable . " (tracked_property_id, occurred_at) WHERE status = 'pending'");
     }
 };

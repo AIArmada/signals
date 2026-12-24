@@ -74,6 +74,78 @@
   var enabled = !isGpcSuppressed('analytics');
   var marketing = script.dataset.enableMarketing === 'true' && !isGpcSuppressed('marketing');
   var engagementEnabled = script.dataset.enableEngagement === 'true';
+  var heartbeatIntervalMs = (function () {
+    var raw = script.dataset.engagementHeartbeatIntervalMs;
+    if (raw === undefined || raw === '') return 60000;
+    var parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return 60000;
+    parsed = Math.floor(parsed);
+    if (parsed === 0) return 0;
+    return Math.max(5000, Math.min(300000, parsed));
+  }());
+  var maxActiveDurationMs = (function () {
+    var raw = script.dataset.engagementMaxActiveDurationMs;
+    var parsed = raw === undefined || raw === '' ? 60000 : Number(raw);
+    if (!Number.isFinite(parsed)) parsed = 60000;
+    return Math.min(300000, Math.max(60000, Math.floor(parsed), heartbeatIntervalMs));
+  }());
+  var scrollEnabled = script.dataset.engagementScroll !== 'false';
+  var scrollThresholds = (function () {
+    var fallback = [25, 50, 75, 100];
+    var raw = script.dataset.engagementScrollThresholds;
+    if (!raw) return fallback;
+    try {
+      var parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return fallback;
+      var filtered = Array.from(new Set(parsed.filter(function (v) { return Number.isInteger(v) && v >= 1 && v <= 100; }))).sort(function (a, b) { return a - b; });
+      return filtered.length ? filtered : fallback;
+    } catch (error) {
+      return fallback;
+    }
+  }());
+  var maxScrollThreshold = scrollThresholds[scrollThresholds.length - 1];
+  var impressionsEnabled = script.dataset.engagementImpressions !== 'false';
+  var formsEnabled = script.dataset.engagementForms !== 'false';
+  var mediaEnabled = script.dataset.engagementMedia !== 'false';
+  var outboundAndDownloadsEnabled = script.dataset.engagementOutboundAndDownloads !== 'false';
+  var frictionEnabled = script.dataset.engagementFriction !== 'false';
+  var maxTrackedElements = (function () {
+    var raw = script.dataset.engagementMaxTrackedElements;
+    if (raw === undefined || raw === '') return 100;
+    var parsed = Number(raw);
+    return Number.isFinite(parsed) ? Math.max(1, Math.min(1000, Math.floor(parsed))) : 100;
+  }());
+  var transportFlushIntervalMs = (function () {
+    var raw = script.dataset.transportFlushIntervalMs;
+    if (raw === undefined || raw === '') return 5000;
+    var parsed = Number(raw);
+    return Number.isFinite(parsed) ? Math.max(500, Math.min(30000, Math.floor(parsed))) : 5000;
+  }());
+  var transportMaxBatchSize = (function () {
+    var raw = script.dataset.transportMaxBatchSize;
+    if (raw === undefined || raw === '') return 50;
+    var parsed = Number(raw);
+    return Number.isFinite(parsed) ? Math.max(1, Math.min(100, Math.floor(parsed))) : 50;
+  }());
+  var samplingRates = (function () {
+    var raw = script.dataset.samplingRates;
+    if (!raw) return null;
+    try {
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+      var entries = [];
+      Object.keys(parsed).forEach(function (prefix) {
+        var rate = Number(parsed[prefix]);
+        if (prefix && Number.isFinite(rate)) {
+          entries.push([prefix, Math.max(0, Math.min(1, rate))]);
+        }
+      });
+      entries.sort(function (a, b) { return b[0].length - a[0].length; });
+      return entries.length ? entries : null;
+    } catch (error) {
+      return null;
+    }
+  }());
   var heatmapsEnabled = heatmapsAvailable && script.dataset.enableHeatmaps === 'true' && !isGpcSuppressed('experience_recording');
   var heartbeatTimer = null;
   var scrollListening = false;
@@ -110,10 +182,10 @@
   }
   function startHeartbeat() {
     stopHeartbeat();
-    if (!enabled || !engagementEnabled) return;
+    if (!enabled || !engagementEnabled || heartbeatIntervalMs === 0) return;
     heartbeatTimer = window.setInterval(function () {
       if (enabled && document.visibilityState === 'visible') flushActive();
-    }, 15000);
+    }, heartbeatIntervalMs);
   }
   function teardownTracking() {
     enabled = false;
@@ -222,6 +294,10 @@
       writeKey: writeKey,
       consentRevision: consentRevision,
       endpoint: batchEndpoint,
+      flushIntervalMs: transportFlushIntervalMs,
+      maxBatchSize: transportMaxBatchSize,
+      samplingRates: samplingRates,
+      samplingIdentity: function () { return anonymousId || externalId || sessionId || ''; },
       fetch: window.fetch.bind(window),
       now: Date.now,
       schedule: window.setTimeout.bind(window),
@@ -1063,7 +1139,7 @@
   function flushActive() {
     if (!enabled || !engagementEnabled || activeSince === null || !activeContext) return;
     var now = performance.now();
-    var duration = Math.min(60000, Math.max(0, Math.floor(now - activeSince)));
+    var duration = Math.min(maxActiveDurationMs, Math.max(0, Math.floor(now - activeSince)));
     activeSince = now;
     if (duration < 1000) return;
     track(Object.assign({}, activeContext, {
@@ -1075,12 +1151,12 @@
   }
 
   function scrollTrackersComplete() {
-    return (!engagementEnabled || scrollDepth >= 100) && (!heatmapsEnabled || heatmapDepth >= 100);
+    return (!engagementEnabled || !scrollEnabled || scrollDepth >= maxScrollThreshold) && (!heatmapsEnabled || heatmapDepth >= 100);
   }
 
   function scrollTrackerActive() {
     if (!enabled) return false;
-    if (!engagementEnabled && !heatmapsEnabled) return false;
+    if ((!engagementEnabled || !scrollEnabled) && !heatmapsEnabled) return false;
     return !scrollTrackersComplete();
   }
 
@@ -1115,11 +1191,11 @@
     window.requestAnimationFrame(function () {
       scrollScheduled = false;
       if (!enabled) return;
-      if (engagementEnabled && scrollDepth < 100) {
+      if (engagementEnabled && scrollEnabled && scrollDepth < maxScrollThreshold) {
         var root = document.documentElement;
         if (root.scrollHeight > window.innerHeight) {
           var percent = Math.min(100, Math.floor((window.scrollY + window.innerHeight) * 100 / root.scrollHeight));
-          [25, 50, 75, 100].forEach(function (threshold) {
+          scrollThresholds.forEach(function (threshold) {
             if (threshold > scrollDepth && percent >= threshold) {
               scrollDepth = threshold;
               track(Object.assign(currentTrackingContext(), {
@@ -1165,6 +1241,12 @@
 
     engagement = createSignalsEngagement({
       enabled: function () { return enabled; },
+      impressions: impressionsEnabled,
+      forms: formsEnabled,
+      media: mediaEnabled,
+      outboundAndDownloads: outboundAndDownloadsEnabled,
+      friction: frictionEnabled,
+      maxTrackedElements: maxTrackedElements,
       context: currentTrackingContext,
       emit: function (name, properties, context) {
         track(Object.assign({}, context || currentTrackingContext(), { event_name: name, event_category: 'engagement', occurred_at: new Date().toISOString(), properties: properties }));
@@ -1316,9 +1398,10 @@
     search: function (resultCount) { return engagement ? engagement.search(resultCount) : false; },
     track: function (name, properties) {
       if (!enabled || typeof name !== 'string' || name.length > 255) return false;
-      return transport.enqueue(Object.assign(currentTrackingContext(), {
+      var data = Object.assign(currentTrackingContext(), {
         event_name: name, event_category: 'custom', properties: properties || {}
-      }));
+      });
+      return transport.enqueue(data);
     },
     updateConsent: function (detail) {
       return applyConsent(detail, true);

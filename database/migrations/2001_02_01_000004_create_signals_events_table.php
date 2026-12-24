@@ -56,6 +56,7 @@ return new class extends Migration
         DB::statement('ALTER TABLE ' . $table . ' ADD CONSTRAINT ' . $grammar->wrap('signal_events_consent_basis_check') . " CHECK ((consent_basis = 'consent' AND consent_id IS NOT NULL) OR (consent_basis IN ('anonymous', 'exempt', 'anonymized') AND consent_id IS NULL))");
         DB::statement('CREATE UNIQUE INDEX ' . $grammar->wrap('signal_events_idem_unique') . ' ON ' . $table . ' (idempotency_key, tracked_property_id, ingestion_source) INCLUDE (id, consent_id, owner_type, owner_id)');
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_events_heatmap_idx') . ' ON ' . $table . " (tracked_property_id, occurred_at, id) WHERE event_name IN ('custom.engagement.heatmap_click', 'custom.engagement.heatmap_scroll')");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_events_non_anonymized_idx') . ' ON ' . $table . " (tracked_property_id, occurred_at, id) WHERE consent_basis != 'anonymized'");
         DB::statement('CREATE INDEX ' . $grammar->wrap($tableName . '_signal_session_id_id_index') . ' ON ' . $table . ' (signal_session_id, id) WHERE signal_session_id IS NOT NULL');
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_events_session_touch_idx') . ' ON ' . $table . ' (tracked_property_id, signal_session_id, occurred_at, id) WHERE signal_session_id IS NOT NULL');
         DB::statement('CREATE INDEX ' . $grammar->wrap($tableName . '_signal_identity_id_occurred_at_id_index') . ' ON ' . $table . ' (signal_identity_id, occurred_at, id) WHERE signal_identity_id IS NOT NULL');

@@ -14,6 +14,7 @@ final readonly class ReadProjectionHealth implements ProjectionHealth
 {
     public function snapshot(?string $propertyId = null): array
     {
+        $now = CarbonImmutable::now();
         $work = SignalProjectionWork::query()->forOwner();
         $daily = SignalDailyMetric::query()->forOwner();
         $hourly = SignalHourlyMetric::query()->forOwner();
@@ -24,18 +25,31 @@ final readonly class ReadProjectionHealth implements ProjectionHealth
             $hourly->where('tracked_property_id', $propertyId);
         }
 
-        $pending = $work->count();
-        $oldestValue = (clone $work)->min('created_at');
+        $row = (clone $work)->toBase()->selectRaw(
+            'COUNT(*) AS pending, '
+            . 'COUNT(*) FILTER (WHERE work_kind = ?) AS event_pending, '
+            . 'COUNT(*) FILTER (WHERE work_kind = ?) AS rebuild_pending, '
+            . 'MIN(created_at) AS oldest_created_at',
+            [SignalProjectionWork::KIND_EVENT, SignalProjectionWork::KIND_REBUILD],
+        )->first();
+
+        $oldestValue = $row?->oldest_created_at;
         $oldest = $oldestValue === null ? null : CarbonImmutable::parse((string) $oldestValue);
-        $lastDaily = $daily->max('updated_at');
-        $lastHourly = $hourly->max('updated_at');
+        $lastDailyValue = $daily->max('updated_at');
+        $lastHourlyValue = $hourly->max('updated_at');
+        $lastDaily = $lastDailyValue === null ? null : CarbonImmutable::parse((string) $lastDailyValue);
+        $lastHourly = $lastHourlyValue === null ? null : CarbonImmutable::parse((string) $lastHourlyValue);
 
         return [
-            'pending' => $pending,
+            'pending' => (int) ($row->pending ?? 0),
+            'event_pending' => (int) ($row->event_pending ?? 0),
+            'rebuild_pending' => (int) ($row->rebuild_pending ?? 0),
             'oldest_pending_at' => $oldest?->toIso8601String(),
-            'oldest_pending_seconds' => $oldest === null ? null : max(0, (int) $oldest->diffInSeconds(CarbonImmutable::now())),
-            'last_daily_refresh_at' => $lastDaily === null ? null : CarbonImmutable::parse((string) $lastDaily)->toIso8601String(),
-            'last_hourly_refresh_at' => $lastHourly === null ? null : CarbonImmutable::parse((string) $lastHourly)->toIso8601String(),
+            'oldest_pending_seconds' => $oldest === null ? null : max(0, (int) $oldest->diffInSeconds($now)),
+            'last_daily_refresh_at' => $lastDaily?->toIso8601String(),
+            'last_hourly_refresh_at' => $lastHourly?->toIso8601String(),
+            'hourly_freshness_seconds' => $lastHourly === null ? null : max(0, (int) $lastHourly->diffInSeconds($now)),
+            'daily_freshness_seconds' => $lastDaily === null ? null : max(0, (int) $lastDaily->diffInSeconds($now)),
         ];
     }
 

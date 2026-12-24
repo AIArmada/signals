@@ -254,6 +254,7 @@ return [
             'ip' => 30,
             'geo' => 30,
             'anonymize_raw' => null,
+            'inbox_processed' => 7,
             'events' => 90,
             'identities' => 180,
             'sessions' => 180,
@@ -261,6 +262,12 @@ return [
             'logs' => 90,
             'deliveries' => 90,
             'consent_audit' => 1095,
+        ],
+        'prune' => [
+            'batch_size' => 1000,
+            'max_batch_size' => 10000,
+            'max_seconds' => 0,
+            'sleep_ms' => 25,
         ],
         'owners' => [],
     ],
@@ -377,8 +384,16 @@ return [
             'max_depth' => 4,
             'max_keys' => 64,
             'max_string_bytes' => 1024,
-            'rate_limit_per_minute' => 1200,
             'property_rate_limit_per_minute' => 30000,
+            // Browser rate limiting is per-actor with IP and property backstops:
+            // actor_rate_limit_per_minute is the per-(property+actor) event-weighted budget;
+            // ip_ceiling_per_minute is the coarse per-IP event ceiling (NAT-safe);
+            // spoofed actor identifiers only split their own bucket.
+            // Interaction: the `throttle:signals-collect` middleware counts HTTP requests under `signals:collect:*`
+            // keys using ip_ceiling_per_minute as request ceiling, whereas
+            // `SignalsIngestionRequestValidator` counts events under separate `signals:browser:*` keys.
+            'actor_rate_limit_per_minute' => 240,
+            'ip_ceiling_per_minute' => 15000,
         ],
         'trusted' => [
             'max_bytes' => 32768,
@@ -444,7 +459,29 @@ return [
                     'purposes' => [],
                 ],
             ],
-            'engagement' => ['enabled' => true],
+            'engagement' => [
+                'enabled' => true,
+                'heartbeat_interval_ms' => 60000,
+                'max_active_duration_ms' => 60000,
+                'scroll' => true,
+                'scroll_thresholds' => [25, 50, 75, 100],
+                'impressions' => true,
+                'max_tracked_elements' => 100,
+                'forms' => true,
+                'media' => true,
+                'outbound_and_downloads' => true,
+                'friction' => true,
+            ],
+            'transport' => [
+                'flush_interval_ms' => 5000,
+                'max_batch_size' => 50,
+            ],
+            // Deterministic per-visitor sampling: rates keys match an exact event
+            // name or a dot-namespaced prefix (e.g. 'custom.engagement.heatmap_scroll'
+            // or 'custom.engagement'); bucketing hashes the visitor identity.
+            'sampling' => [
+                'rates' => [],
+            ],
             'heatmaps' => ['enabled' => false],
             'performance' => ['enabled' => false, 'release' => null],
             'interaction_tracking' => [

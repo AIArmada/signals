@@ -28,11 +28,13 @@ return new class extends Migration
             $table->timestampsTz();
             $table->index(['tracked_property_id', 'id']);
             $table->index(['tracked_property_id', 'created_at']);
+            $table->index(['tracked_property_id', 'occurred_at'], 'signal_projection_work_prop_occurred_idx');
             $table->index(['owner_type', 'owner_id', 'created_at']);
         });
 
         $grammar = DB::connection()->getQueryGrammar();
         $table = $grammar->wrapTable($tableName);
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_projection_owner_ready_idx') . ' ON ' . $table . ' (owner_type, owner_id, id) INCLUDE (tracked_property_id, work_kind)');
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_projection_work_prop_session_idx') . ' ON ' . $table . ' (tracked_property_id, session_started_at) WHERE session_started_at IS NOT NULL');
     }
 };

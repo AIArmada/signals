@@ -6,6 +6,7 @@ namespace AIArmada\Signals\Features\Ingestion\Support;
 
 use AIArmada\Signals\Contracts\UserAgentParser;
 use AIArmada\Signals\Features\Ingestion\Api\IpTreatmentMode;
+use AIArmada\Signals\Support\Http\ClientIpResolver;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
@@ -281,15 +282,7 @@ final readonly class HttpRequestSessionMetadata
 
     public function resolveClientIp(Request $request): ?string
     {
-        if ($request->isFromTrustedProxy()) {
-            $cfIp = $request->header('CF-Connecting-IP');
-
-            if ($cfIp !== null && filter_var($cfIp, FILTER_VALIDATE_IP) !== false) {
-                return $cfIp;
-            }
-        }
-
-        return $request->ip();
+        return ClientIpResolver::fromRequest($request);
     }
 
     public function ipMode(): IpTreatmentMode

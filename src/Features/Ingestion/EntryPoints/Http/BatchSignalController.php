@@ -45,7 +45,7 @@ final readonly class BatchSignalController
         ]);
         $key = (string) $envelope['write_key'];
         $events = $envelope['events'];
-        $this->validator->assertBatchEnvelope($request, $key, count($events), $trusted);
+        $this->validator->assertBatchEnvelope($request, $key, $events, $trusted);
         $property = $trusted ? $this->validator->resolveTrustedProperty($key) : $this->validator->resolveTrackedProperty($request, $key);
         $receipts = [];
         $payloads = [];

@@ -11,6 +11,7 @@ use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
 use AIArmada\Signals\Features\Ingestion\Models\SignalConsent;
 use AIArmada\Signals\Features\Ingestion\Models\SignalEvent;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Support\EngagementTiming;
 use AIArmada\Signals\Support\SignalCurrency;
 use AIArmada\Signals\Support\SignalIdentifier;
 use Carbon\CarbonImmutable;
@@ -413,8 +414,10 @@ final readonly class PrepareSignalEvent
 
     private function normalizeActiveDuration(mixed $value, mixed $sessionIdentifier, ?string $idempotencyKey): int
     {
-        if (! is_int($value) || $value < 0 || $value > 60000) {
-            throw new InvalidArgumentException('Active duration must be an integer between 0 and 60000 milliseconds.');
+        $maxActiveDurationMs = EngagementTiming::maxActiveDurationMs();
+
+        if (! is_int($value) || $value < 0 || $value > $maxActiveDurationMs) {
+            throw new InvalidArgumentException("Active duration must be an integer between 0 and {$maxActiveDurationMs} milliseconds.");
         }
 
         if ($value > 0 && (SignalIdentifier::normalize($sessionIdentifier) === null || SignalIdentifier::normalize($idempotencyKey) === null)) {
