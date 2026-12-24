@@ -36,7 +36,7 @@ return [
         ],
         'experience_recording' => [
             'label' => 'Experience recording',
-            'description' => 'Record aggregated scroll and click heatmaps to improve page layouts.',
+            'description' => 'Record aggregated click heatmaps to improve page layouts.',
         ],
     ],
 ];

@@ -73,18 +73,16 @@ final readonly class PrepareSignalEvent
             $this->catalog->assertPayload($name, $ingestionSource, $properties ?? []);
         }
 
-        if (in_array($name, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)) {
-            $scroll = $name === 'custom.engagement.heatmap_scroll';
-            $field = $scroll ? 'depth_percent' : 'heatmap_cell';
-            $cell = $properties[$field] ?? null;
+        if ($name === 'custom.engagement.heatmap_click') {
+            $cell = $properties['heatmap_cell'] ?? null;
             $viewport = $properties['viewport_class'] ?? null;
             $version = $properties['page_version'] ?? null;
 
-            if (! is_int($cell) || ($scroll ? ! in_array($cell, [25, 50, 75, 100], true) : ($cell < 0 || $cell > 99)) || ! in_array($viewport, ['mobile', 'desktop'], true) || ! is_string($version) || preg_match('/\\A[A-Za-z0-9._-]{1,64}\\z/', $version) !== 1) {
+            if (! is_int($cell) || $cell < 0 || $cell > 99 || ! in_array($viewport, ['mobile', 'desktop'], true) || ! is_string($version) || preg_match('/\\A[A-Za-z0-9._-]{1,64}\\z/', $version) !== 1) {
                 throw new InvalidArgumentException('Invalid aggregate heatmap cell.');
             }
 
-            $properties = [$field => $cell, 'viewport_class' => $viewport, 'page_version' => $version];
+            $properties = ['heatmap_cell' => $cell, 'viewport_class' => $viewport, 'page_version' => $version];
         }
 
         $normalized = $this->performanceProperties($name, $this->mobileProperties($name, $this->engagementProperties($name, $properties), $trusted));
@@ -268,6 +266,27 @@ final readonly class PrepareSignalEvent
     {
         if (in_array($name, ['custom.engagement.outbound', 'custom.engagement.download'], true)) {
             return null;
+        }
+
+        if ($name === 'custom.engagement.scroll') {
+            $percent = $properties['depth_percent'] ?? null;
+
+            if (! is_int($percent) || $percent < 1 || $percent > 100) {
+                throw new InvalidArgumentException('Invalid engagement scroll milestone.');
+            }
+
+            $viewport = $properties['viewport_class'] ?? null;
+            $version = $properties['page_version'] ?? null;
+
+            if ($viewport === null && $version === null) {
+                return ['depth_percent' => $percent];
+            }
+
+            if (! in_array($viewport, ['mobile', 'desktop'], true) || ! is_string($version) || preg_match('/\\A[A-Za-z0-9._-]{1,64}\\z/', $version) !== 1) {
+                throw new InvalidArgumentException('Invalid engagement scroll context.');
+            }
+
+            return ['depth_percent' => $percent, 'viewport_class' => $viewport, 'page_version' => $version];
         }
 
         if (in_array($name, ['custom.engagement.search', 'custom.engagement.search_empty'], true)) {

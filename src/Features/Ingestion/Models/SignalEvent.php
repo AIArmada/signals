@@ -62,7 +62,7 @@ final class SignalEvent extends Model
 
     public const string INGESTION_SOURCE_TRUSTED = 'trusted';
 
-    public const array EXPERIENCE_RECORDING_EVENTS = ['custom.engagement.heatmap_click', 'custom.engagement.heatmap_scroll'];
+    public const array EXPERIENCE_RECORDING_EVENTS = ['custom.engagement.heatmap_click'];
 
     protected $table = 'signal_events';
 

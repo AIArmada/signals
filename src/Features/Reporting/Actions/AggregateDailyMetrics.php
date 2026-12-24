@@ -937,7 +937,7 @@ final readonly class AggregateDailyMetrics
             . 'FROM (VALUES ' . implode(', ', $placeholders) . ') AS b(property_id, day, range_start, range_end, owner_type, owner_id) '
             . "JOIN {$eventsTable} e ON e.tracked_property_id = b.property_id AND e.owner_type IS NOT DISTINCT FROM b.owner_type AND e.owner_id IS NOT DISTINCT FROM b.owner_id "
             . 'AND e.occurred_at >= b.range_start AND e.occurred_at < b.range_end '
-            . "AND e.event_name NOT IN ('custom.engagement.heatmap_click', 'custom.engagement.heatmap_scroll') "
+            . "AND e.event_name <> 'custom.engagement.heatmap_click' "
             . 'AND (e.signal_identity_id IS NOT NULL OR e.signal_session_id IS NOT NULL) '
             . "GROUP BY b.property_id, b.day, e.owner_type, e.owner_id, CASE WHEN e.signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END, COALESCE(e.signal_identity_id, e.signal_session_id) "
             . "ON CONFLICT (tracked_property_id, date, actor_kind, actor_id) DO UPDATE SET converted = {$table}.converted OR EXCLUDED.converted, updated_at = EXCLUDED.updated_at",
@@ -979,7 +979,7 @@ final readonly class AggregateDailyMetrics
             . 'FROM (VALUES ' . implode(', ', $placeholders) . ') AS b(property_id, hour_start, range_end, owner_type, owner_id) '
             . "JOIN {$eventsTable} e ON e.tracked_property_id = b.property_id AND e.owner_type IS NOT DISTINCT FROM b.owner_type AND e.owner_id IS NOT DISTINCT FROM b.owner_id "
             . 'AND e.occurred_at >= b.hour_start AND e.occurred_at < b.range_end '
-            . "AND e.event_name NOT IN ('custom.engagement.heatmap_click', 'custom.engagement.heatmap_scroll') "
+            . "AND e.event_name <> 'custom.engagement.heatmap_click' "
             . 'AND (e.signal_identity_id IS NOT NULL OR e.signal_session_id IS NOT NULL) '
             . "GROUP BY b.property_id, b.hour_start, e.owner_type, e.owner_id, CASE WHEN e.signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END, COALESCE(e.signal_identity_id, e.signal_session_id) "
             . "ON CONFLICT (tracked_property_id, hour_start, actor_kind, actor_id) DO UPDATE SET converted = {$table}.converted OR EXCLUDED.converted, updated_at = EXCLUDED.updated_at",

@@ -73,11 +73,12 @@ final readonly class ReadAnalytics implements AnalyticsRead
             return $rollup;
         }
 
-        $heatmap = in_array('heatmap_cell', $specification->dimensions, true) || in_array('scroll_depth', $specification->dimensions, true);
+        $clickHeatmap = in_array('heatmap_cell', $specification->dimensions, true);
+        $scrollDepth = in_array('scroll_depth', $specification->dimensions, true);
         $policy = $this->consent->policy($property?->id);
         $query = SignalEvent::query()->forOwner();
 
-        if (! $heatmap) {
+        if (! $clickHeatmap && ! $scrollDepth) {
             $query = $this->segments->applyToEventQuery($query, $specification->segmentId);
         }
 
@@ -129,7 +130,7 @@ final readonly class ReadAnalytics implements AnalyticsRead
         [$expression, $bindings] = $this->metric($specification, $property?->timezone);
         $base->selectRaw($expression . ' AS metric_value', $bindings);
 
-        if ($heatmap) {
+        if ($clickHeatmap) {
             $event = new SignalEvent;
             $grants = SignalConsent::query()->forOwner();
             $grant = $grants->getModel();
@@ -167,8 +168,16 @@ final readonly class ReadAnalytics implements AnalyticsRead
                     $method = $allowConsented ? 'orWhere' : 'where';
                     $branch->{$method}($event->qualifyColumn('consent_basis'), ConsentBasis::Exempt->value);
                 }
-            })
-                ->whereRaw(in_array('heatmap_cell', $specification->dimensions, true) ? "properties->>'heatmap_cell' IS NOT NULL" : "properties->>'depth_percent' IS NOT NULL");
+            })->whereRaw("properties->>'heatmap_cell' IS NOT NULL");
+
+            if ($minCohortSize > 0 && ! $cohortSuppressionApplied) {
+                $base->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [$minCohortSize]);
+                $cohortSuppressionApplied = true;
+            }
+        }
+
+        if ($scrollDepth) {
+            $base->whereRaw("properties->>'depth_percent' IS NOT NULL");
 
             if ($minCohortSize > 0 && ! $cohortSuppressionApplied) {
                 $base->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [$minCohortSize]);
@@ -409,7 +418,7 @@ final readonly class ReadAnalytics implements AnalyticsRead
             'campaign' => 'campaign',
             'currency' => 'currency',
             'heatmap_cell' => "CASE WHEN event_name = 'custom.engagement.heatmap_click' THEN properties->>'heatmap_cell' END",
-            'scroll_depth' => "CASE WHEN event_name = 'custom.engagement.heatmap_scroll' THEN properties->>'depth_percent' END",
+            'scroll_depth' => "CASE WHEN event_name = 'custom.engagement.scroll' THEN properties->>'depth_percent' END",
             'viewport_class' => "properties->>'viewport_class'",
             'page_version' => "properties->>'page_version'",
             'metric_name' => "properties->>'metric_name'",

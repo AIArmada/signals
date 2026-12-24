@@ -200,7 +200,7 @@ Funnel and retention reports use a default date window, and interactive report r
 ],
 ```
 
-`reporting.projections` configures the sharded incremental projection worker (`signals:process-projections`). Projection work rows are hashed across 16 fixed shards (`SignalProjectionWork::PROJECTION_SHARDS`) by `(tracked_property_id, session_started_at)` when a session timestamp is present (or `event_id` otherwise). Zero-delta heatmap events (`custom.engagement.heatmap_click`, `custom.engagement.heatmap_scroll`) skip projection-work enqueuing when `session_delta === 0` and `bounced_delta === 0`.
+`reporting.projections` configures the sharded incremental projection worker (`signals:process-projections`). Projection work rows are hashed across 16 fixed shards (`SignalProjectionWork::PROJECTION_SHARDS`) by `(tracked_property_id, session_started_at)` when a session timestamp is present (or `event_id` otherwise). Zero-delta experience-recording events (`custom.engagement.heatmap_click`) skip projection-work enqueuing when `session_delta === 0` and `bounced_delta === 0`.
 
 - `--limit=` — maximum work rows to claim across pairs per pass (defaults to `reporting.projections.batch_limit`, clamped `1..max_limit`).
 - `--shard=` — optional shard index `0..15` to restrict incremental `event` processing to a single shard (invalid values fail with exit code `1`). Rebuilds remain property-exclusive on Tier-1 `FOR UPDATE` and run when `--shard` is omitted.
@@ -214,7 +214,7 @@ Actors are canonically sorted by `(bucket, actor_kind, actor_id)` before chunked
 
 - `min_cohort_size` (default `5`, integer `>= 0`): minimum distinct actors required to publish a grouped row. Setting `0` disables cohort suppression and emits a warning in `PrivacyPostureRead` and the Filament Data Health page.
 - `suppression_scope` (default `'sensitive'`, enum `CohortSuppressionScope`):
-  - `'sensitive'` — suppresses small groups on click heatmaps and resolved precise geography queries.
+  - `'sensitive'` — suppresses small groups on click heatmaps, scroll-depth queries and resolved precise geography queries.
   - `'exports'` — suppresses sensitive queries plus all grouped export breakdowns.
   - `'all_breakdowns'` — suppresses all grouped analytics queries and exports.
 

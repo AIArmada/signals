@@ -29,7 +29,7 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
 
     private const string BUCKET_GROUPS = 'GROUPING SETS ((local_day), (utc_hour))';
 
-    private const string NON_HEATMAP_FILTER = "event_name NOT IN ('custom.engagement.heatmap_click', 'custom.engagement.heatmap_scroll')";
+    private const string NON_HEATMAP_FILTER = "event_name <> 'custom.engagement.heatmap_click'";
 
     public function forProperty(CarbonImmutable $date, string $propertyId): DailyTelemetry
     {

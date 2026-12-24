@@ -208,15 +208,17 @@ Interactive analytics, dashboard, funnel and retention queries enforce `signals.
 
 ### Privacy-preserving reporting predicates and k-anonymity
 
-Heatmap (`experience_recording`) and resolved precise geography (`precise_location`) queries apply a dual-branch predicate based on the resolved `PrivacyPolicyResolver` policy:
+Click heatmap (`experience_recording`) and resolved precise geography (`precise_location`) queries apply a dual-branch predicate based on the resolved `PrivacyPolicyResolver` policy:
 
 - Consented branch: rows with `consent_basis = 'consent'` backed by a live grant carrying the required purpose and matching `signals.features.privacy.policy_version` (when configured).
 - Exempt branch: when the resolved policy for that purpose is explicitly `'exempt'`, rows with `consent_basis = 'exempt'` are also eligible. Hard-disabled purposes and invalid `policy_version` configurations return empty results.
 
+Scroll-depth queries aggregate ordinary `custom.engagement.scroll` analytics events and apply small-group suppression without an `experience_recording` grant check.
+
 Actor-keyed k-anonymity suppression uses `COUNT(DISTINCT (ReportActor::COHORT_ACTOR_KEY)) >= min_cohort_size` from `signals.reporting.privacy`:
 
 - `min_cohort_size` defaults to `5`. Setting `0` disables suppression and raises a warning in `PrivacyPostureRead`, Filament Data Health, and click-distribution copy.
-- `suppression_scope` (`CohortSuppressionScope`) selects `'sensitive'` (default: click heatmaps and resolved precise geography), `'exports'` (sensitive queries plus all grouped exports), or `'all_breakdowns'` (all grouped analytics queries and exports).
+- `suppression_scope` (`CohortSuppressionScope`) selects `'sensitive'` (default: click heatmaps, scroll-depth queries and resolved precise geography), `'exports'` (sensitive queries plus all grouped exports), or `'all_breakdowns'` (all grouped analytics queries and exports).
 
 > **warning**
 > Disabling cohort suppression (`min_cohort_size = 0`) or marking sensitive purposes `'exempt'` are explicit operator choices. k-anonymity suppression reduces small-group disclosure risk but does not guarantee formal anonymity or automatic legal compliance.

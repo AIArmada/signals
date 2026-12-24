@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\EntryPoints\Http;
 
 use AIArmada\Signals\Data\TrustedSignalOutcomeData;
+use AIArmada\Signals\Support\EngagementTiming;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -28,7 +29,7 @@ final class SignalEventInput
             'traits' => ['nullable', 'array'],
             'session_identifier' => ['nullable', 'string', 'max:255'],
             'session_started_at' => ['nullable', 'date'],
-            'active_duration_milliseconds' => ['sometimes', 'integer', 'min:0', 'max:60000'],
+            'active_duration_milliseconds' => ['sometimes', 'integer', 'min:0', 'max:' . EngagementTiming::maxActiveDurationMs()],
             'occurred_at' => ['nullable', 'date'],
             'path' => ['nullable', 'string', 'max:255'],
             'url' => ['nullable', 'string'],

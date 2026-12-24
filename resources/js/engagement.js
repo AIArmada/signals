@@ -138,7 +138,7 @@ export function createSignalsEngagement(options) {
           var target = new URL(anchor.href, location.href);
           if (target.protocol === 'https:' || target.protocol === 'http:') {
             if (anchor.hasAttribute('download') || /\.(pdf|zip|csv|xlsx?|docx?|pptx?|mp[34]|wav)$/i.test(target.pathname)) emit('download', {});
-            else if (target.origin !== location.origin) emit('outbound', {});
+            else if (target.origin !== location.origin && !(anchor.closest && anchor.closest('[data-signal-ignore-outbound]')) && !(typeof options.shouldSuppressOutbound === 'function' && options.shouldSuppressOutbound(event.target, anchor))) emit('outbound', {});
           }
         } catch (error) {}
       }

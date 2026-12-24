@@ -339,7 +339,6 @@ return [
             'custom.mobile.screen' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => []],
             'custom.mobile.foreground' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => []],
             'custom.mobile.background' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => []],
-            'custom.engagement.heatmap_scroll' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['depth_percent' => ['type' => 'integer', 'sensitivity' => 'analytics', 'required' => true], 'viewport_class' => ['type' => 'string', 'sensitivity' => 'analytics', 'required' => true], 'page_version' => ['type' => 'string', 'sensitivity' => 'analytics', 'required' => true]]],
             'custom.engagement.heatmap_click' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['heatmap_cell' => ['type' => 'integer', 'sensitivity' => 'analytics', 'required' => true], 'viewport_class' => ['type' => 'string', 'sensitivity' => 'analytics', 'required' => true], 'page_version' => ['type' => 'string', 'sensitivity' => 'analytics', 'required' => true]]],
             'custom.engagement.impression' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['interaction_key' => ['type' => 'string', 'sensitivity' => 'analytics', 'required' => true]]],
             'custom.engagement.form_start' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['interaction_key' => ['type' => 'string', 'sensitivity' => 'analytics', 'required' => true]]],
@@ -354,7 +353,7 @@ return [
             'custom.engagement.search' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['result_count' => ['type' => 'integer', 'sensitivity' => 'analytics', 'required' => true]]],
             'custom.engagement.search_empty' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['result_count' => ['type' => 'integer', 'sensitivity' => 'analytics', 'required' => true]]],
             'custom.engagement.active' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => []],
-            'custom.engagement.scroll' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['depth_percent' => ['type' => 'integer', 'sensitivity' => 'analytics', 'required' => true]]],
+            'custom.engagement.scroll' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['depth_percent' => ['type' => 'integer', 'sensitivity' => 'analytics', 'required' => true], 'viewport_class' => ['type' => 'string', 'sensitivity' => 'analytics'], 'page_version' => ['type' => 'string', 'sensitivity' => 'analytics']]],
             'custom.performance.metric' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['metric_name' => ['type' => 'string', 'sensitivity' => 'analytics', 'required' => true], 'metric_value' => ['type' => 'integer', 'sensitivity' => 'analytics', 'required' => true], 'metric_unit' => ['type' => 'string', 'sensitivity' => 'analytics', 'required' => true], 'release_version' => ['type' => 'string', 'sensitivity' => 'analytics']]],
             'custom.performance.error' => ['producer' => 'signals', 'sources' => ['browser'], 'properties' => ['error_kind' => ['type' => 'string', 'sensitivity' => 'analytics', 'required' => true], 'release_version' => ['type' => 'string', 'sensitivity' => 'analytics']]],
             'cart.item.added' => ['producer' => 'cart', 'sources' => ['browser', 'trusted'], 'properties' => []],
@@ -491,7 +490,7 @@ return [
                 'max_batch_size' => 50,
             ],
             // Deterministic per-visitor sampling: rates keys match an exact event
-            // name or a dot-namespaced prefix (e.g. 'custom.engagement.heatmap_scroll'
+            // name or a dot-namespaced prefix (e.g. 'custom.engagement.scroll'
             // or 'custom.engagement'); bucketing hashes the visitor identity.
             'sampling' => [
                 'rates' => [],

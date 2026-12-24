@@ -61,7 +61,6 @@
   var activeContext = null;
   var activeSince = null;
   var scrollDepth = 0;
-  var heatmapDepth = 0;
   var finalizePerformance = function () {};
   var engagement = null;
   var heatmapsAvailable = script.dataset.heatmapsAvailable === 'true';
@@ -150,9 +149,10 @@
   var heartbeatTimer = null;
   var scrollListening = false;
   var scrollScheduled = false;
-  var cachedHeatmapPage = null;
+  var cachedHeatmapPage;
   var heatmapClickHandler = null;
   var clickHandlers = [];
+  var activeClickRules = [];
   var pageRegexes = new WeakMap();
   var withdrawing = false;
   var tabId = (function () {
@@ -903,6 +903,7 @@
     var clickRules = interactionRules.filter(function (rule) {
       return rule.trigger_type === 'click' && !!rule.selector;
     });
+    activeClickRules = clickRules;
     var accordionRules = interactionRules.filter(function (rule) {
       return rule.trigger_type === 'accordion' && !!rule.selector;
     });
@@ -1136,6 +1137,25 @@
     }, true);
   }
 
+  function shouldSuppressOutbound(target) {
+    if (!enabled) return false;
+    if (inlineTrackingEnabled && batchEndpoint) {
+      var trigger = target instanceof Element ? target.closest('[data-signal-event]') : null;
+      if (trigger && !trigger.matches('[disabled], [aria-disabled="true"]') && !trigger.closest('[data-signal-private],[contenteditable],input[type="password"]')) {
+        return true;
+      }
+    }
+    for (var i = 0; i < activeClickRules.length; i++) {
+      var rule = activeClickRules[i];
+      if (!shouldTrackRule(rule)) continue;
+      var matched = safeClosest(target, rule.selector || '');
+      if (matched && !(matched.closest && matched.closest('[data-signal-private],[contenteditable],input[type="password"]'))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function flushActive() {
     if (!enabled || !engagementEnabled || activeSince === null || !activeContext) return;
     var now = performance.now();
@@ -1151,12 +1171,12 @@
   }
 
   function scrollTrackersComplete() {
-    return (!engagementEnabled || !scrollEnabled || scrollDepth >= maxScrollThreshold) && (!heatmapsEnabled || heatmapDepth >= 100);
+    return !engagementEnabled || !scrollEnabled || scrollDepth >= maxScrollThreshold;
   }
 
   function scrollTrackerActive() {
     if (!enabled) return false;
-    if ((!engagementEnabled || !scrollEnabled) && !heatmapsEnabled) return false;
+    if (!engagementEnabled || !scrollEnabled) return false;
     return !scrollTrackersComplete();
   }
 
@@ -1173,15 +1193,15 @@
   }
 
   function heatmapPageElement() {
-    if (cachedHeatmapPage && cachedHeatmapPage.isConnected) return cachedHeatmapPage;
-    cachedHeatmapPage = document.querySelector('[data-signals-heatmap-version]');
+    if (cachedHeatmapPage === undefined || (cachedHeatmapPage !== null && !cachedHeatmapPage.isConnected)) {
+      cachedHeatmapPage = document.querySelector('[data-signals-heatmap-version]') || null;
+    }
     return cachedHeatmapPage;
   }
 
   function resetScrollTracking() {
     scrollDepth = 0;
-    heatmapDepth = 0;
-    cachedHeatmapPage = null;
+    cachedHeatmapPage = undefined;
     attachScroll();
   }
 
@@ -1193,38 +1213,32 @@
       if (!enabled) return;
       if (engagementEnabled && scrollEnabled && scrollDepth < maxScrollThreshold) {
         var root = document.documentElement;
-        if (root.scrollHeight > window.innerHeight) {
-          var percent = Math.min(100, Math.floor((window.scrollY + window.innerHeight) * 100 / root.scrollHeight));
-          scrollThresholds.forEach(function (threshold) {
-            if (threshold > scrollDepth && percent >= threshold) {
-              scrollDepth = threshold;
-              track(Object.assign(currentTrackingContext(), {
-                event_name: 'custom.engagement.scroll', event_category: 'engagement',
-                properties: { depth_percent: threshold }
-              }));
-            }
-          });
-        }
-      }
-      if (heatmapsEnabled && heatmapDepth < 100) {
+        var percent = null;
+        var scrollContext = null;
         var page = heatmapPageElement();
         if (page && !page.closest('[data-signal-private]')) {
           var version = page.dataset.signalsHeatmapVersion;
           if (/^[A-Za-z0-9._-]{1,64}$/.test(version || '')) {
             var bounds = page.getBoundingClientRect();
             if (bounds.height > window.innerHeight) {
-              var depth = Math.max(0, Math.min(100, Math.floor((window.innerHeight - bounds.top) / bounds.height * 100)));
-              [25, 50, 75, 100].forEach(function (threshold) {
-                if (threshold > heatmapDepth && depth >= threshold) {
-                  heatmapDepth = threshold;
-                  track(Object.assign(currentTrackingContext(), {
-                    event_name: 'custom.engagement.heatmap_scroll', event_category: 'engagement',
-                    properties: { depth_percent: threshold, viewport_class: window.innerWidth < 768 ? 'mobile' : 'desktop', page_version: version }
-                  }));
-                }
-              });
+              percent = Math.max(0, Math.min(100, Math.floor((window.innerHeight - bounds.top) / bounds.height * 100)));
+              scrollContext = { viewport_class: window.innerWidth < 768 ? 'mobile' : 'desktop', page_version: version };
             }
           }
+        }
+        if (percent === null && root.scrollHeight > window.innerHeight) {
+          percent = Math.min(100, Math.floor((window.scrollY + window.innerHeight) * 100 / root.scrollHeight));
+        }
+        if (percent !== null) {
+          scrollThresholds.forEach(function (threshold) {
+            if (threshold > scrollDepth && percent >= threshold) {
+              scrollDepth = threshold;
+              track(Object.assign(currentTrackingContext(), {
+                event_name: 'custom.engagement.scroll', event_category: 'engagement',
+                properties: Object.assign({ depth_percent: threshold }, scrollContext)
+              }));
+            }
+          });
         }
       }
       if (scrollTrackersComplete()) detachScroll();
@@ -1247,6 +1261,7 @@
       outboundAndDownloads: outboundAndDownloadsEnabled,
       friction: frictionEnabled,
       maxTrackedElements: maxTrackedElements,
+      shouldSuppressOutbound: shouldSuppressOutbound,
       context: currentTrackingContext,
       emit: function (name, properties, context) {
         track(Object.assign({}, context || currentTrackingContext(), { event_name: name, event_category: 'engagement', occurred_at: new Date().toISOString(), properties: properties }));
@@ -1266,7 +1281,6 @@
   function installHeatmaps() {
     uninstallHeatmaps();
     if (!enabled || !heatmapsEnabled) return;
-    attachScroll();
     heatmapClickHandler = function (event) {
       if (!enabled || !(event.target instanceof Element) || !event.isTrusted || event.button !== 0) return;
       if (event.target.closest('form,input,textarea,select,option,[contenteditable],[data-signal-private]')) return;
