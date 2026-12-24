@@ -6,6 +6,7 @@ namespace AIArmada\Signals\Features\Ingestion\Actions;
 
 use AIArmada\CommerceSupport\Support\IdentifierExpression;
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Contracts\ResolvedPrivacyPolicy;
 use AIArmada\Signals\Exceptions\CommerceSignalRecordingFailed;
 use AIArmada\Signals\Exceptions\SignalConsentDenied;
 use AIArmada\Signals\Exceptions\SignalRetentionExpired;
@@ -40,8 +41,6 @@ use Throwable;
 
 final readonly class ProcessSignalInbox
 {
-    private const int CHUNK_SIZE = 64;
-
     public function __construct(
         private PrepareSignalEvent $prepare,
         private SignalEventPropertyTypeInferrer $propertyTypeInferrer,
@@ -53,9 +52,11 @@ final readonly class ProcessSignalInbox
     ) {}
 
     /** @return array{processed: int, discarded: int, retried: int, quarantined: int, skipped: int} */
-    public function run(int $limit = 100): array
+    public function run(int $limit = 1000, ?int $chunkSize = null, ?int $deadlineNs = null): array
     {
-        $limit = max(1, min(1000, $limit));
+        $maxWorkerLimit = max(1, (int) config('signals.ingestion.batch.max_worker_limit', 10000));
+        $limit = max(1, min($maxWorkerLimit, $limit));
+        $effectiveChunkSize = max(16, min(256, $chunkSize ?? (int) config('signals.ingestion.batch.chunk_size', 128)));
         $counts = ['processed' => 0, 'discarded' => 0, 'retried' => 0, 'quarantined' => 0, 'skipped' => 0];
         /** @var array<string, list<string>> $excludedByProperty */
         $excludedByProperty = [];
@@ -75,7 +76,7 @@ final readonly class ProcessSignalInbox
 
         $remaining = $limit;
 
-        while ($remaining > 0) {
+        while ($remaining > 0 && ($deadlineNs === null || hrtime(true) < $deadlineNs)) {
             $activeIds = array_keys(array_filter($doneByProperty, static fn (bool $done): bool => ! $done));
 
             if ($activeIds === []) {
@@ -85,11 +86,11 @@ final readonly class ProcessSignalInbox
             $progress = false;
 
             foreach ($activeIds as $propertyId) {
-                if ($remaining <= 0) {
+                if ($remaining <= 0 || ($deadlineNs !== null && hrtime(true) >= $deadlineNs)) {
                     break;
                 }
 
-                $slice = min(self::CHUNK_SIZE, max(1, (int) floor($remaining / count($activeIds))));
+                $slice = min($effectiveChunkSize, max(1, (int) floor($remaining / count($activeIds))));
                 ['results' => $results, 'contended_actors' => $contendedActors, 'exhausted' => $exhausted] = $this->processChunk(
                     $propertyId,
                     $slice,
@@ -830,8 +831,9 @@ final readonly class ProcessSignalInbox
 
         $consentIds = array_keys($neededConsentIds);
         $externalIds = array_map('strval', array_keys($neededExternalIds));
+        $anonymousIds = array_map('strval', array_keys($neededAnonymousIds));
         $externalClaims = CrossTenantQuery::externalIdentityClaims($property, $externalIds);
-        $identityPool = $this->prefetchIdentities($property, $consentIds, $includeNullConsent, $externalIds, array_keys($neededAnonymousIds));
+        $identityPool = $this->prefetchIdentities($property, $consentIds, $includeNullConsent, $externalIds, $anonymousIds, $policy);
         $sessionClaims = [];
 
         foreach ($staged as $item) {
@@ -841,11 +843,26 @@ final readonly class ProcessSignalInbox
         }
 
         CrossTenantQuery::lockSessionIdentities($property, $sessionClaims);
-        $sessionPool = $this->prefetchSessions($property, $consentIds, $includeNullConsent, array_keys($neededSessionIds));
+        $sessionPool = $this->prefetchSessions($property, $consentIds, $includeNullConsent, array_map('strval', array_keys($neededSessionIds)));
+        $sessionsWithStagedNonHeartbeat = [];
+
+        foreach ($staged as $item) {
+            if ($item['sessionIdentifier'] === null || ($item['payload']['event_name'] ?? null) === 'custom.engagement.active') {
+                continue;
+            }
+
+            $consentKey = $item['grant'] === null ? '' : $item['grant']->id;
+            $sessionId = $sessionPool['by_key'][$consentKey . "\0" . $item['sessionIdentifier']] ?? null;
+
+            if ($sessionId !== null) {
+                $sessionsWithStagedNonHeartbeat[$sessionId] = true;
+            }
+        }
+
         $bouncedSessionIds = [];
 
         foreach ($sessionPool['by_id'] as $sessionId => $sessionState) {
-            if ($sessionState['bounced_at'] !== null) {
+            if ($sessionState['bounced_at'] !== null && isset($sessionsWithStagedNonHeartbeat[$sessionId])) {
                 $bouncedSessionIds[] = $sessionId;
             }
         }
@@ -868,6 +885,8 @@ final readonly class ProcessSignalInbox
         $sessionIdByRow = [];
         $eventRows = [];
         $projectionItems = [];
+        /** @var array<string, true> $heatmapEventIds */
+        $heatmapEventIds = [];
 
         foreach ($staged as $item) {
             $row = $item['row'];
@@ -1009,6 +1028,10 @@ final readonly class ProcessSignalInbox
                     'updated_at' => $nowIso,
                 ];
 
+                if (in_array($eventName, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)) {
+                    $heatmapEventIds[$eventId] = true;
+                }
+
                 $projectionItems[] = [
                     'eventId' => $eventId,
                     'propertyId' => $property->id,
@@ -1046,6 +1069,15 @@ final readonly class ProcessSignalInbox
             (new SignalEvent)->getConnection()->table((new SignalEvent)->getTable())->insert($eventRows);
         }
 
+        if ($heatmapEventIds !== []) {
+            $projectionItems = array_values(array_filter(
+                $projectionItems,
+                static fn (array $item): bool => ! isset($heatmapEventIds[$item['eventId']])
+                    || $item['sessionDelta'] !== 0
+                    || $item['bouncedDelta'] !== 0,
+            ));
+        }
+
         if ($projectionItems !== []) {
             $this->projectionWork->appendBatch($projectionItems);
         }
@@ -1057,13 +1089,28 @@ final readonly class ProcessSignalInbox
      * @param  list<string>  $anonymousIds
      * @return array{by_id: array<string, array<string, mixed>>, by_external: array<string, array<string, string>>, by_anonymous: array<string, string>}
      */
-    private function prefetchIdentities(TrackedProperty $property, array $consentIds, bool $includeNullConsent, array $externalIds, array $anonymousIds): array
-    {
+    private function prefetchIdentities(
+        TrackedProperty $property,
+        array $consentIds,
+        bool $includeNullConsent,
+        array $externalIds,
+        array $anonymousIds,
+        ResolvedPrivacyPolicy $policy,
+    ): array {
         $pool = ['by_id' => [], 'by_external' => [], 'by_anonymous' => []];
 
         if (($consentIds === [] && ! $includeNullConsent) || ($externalIds === [] && $anonymousIds === [])) {
             return $pool;
         }
+
+        $skipAliasProbe = $policy->isHardDisabled(SignalPurpose::IdentityLinkage);
+        $aliasValues = $skipAliasProbe
+            ? []
+            : array_values(array_unique(array_filter(
+                $anonymousIds,
+                static fn (string $id): bool => $id !== '',
+            )));
+        $aliasArrayLiteral = $aliasValues === [] ? null : $this->postgresTextArrayLiteral($aliasValues);
 
         $rows = CrossTenantQuery::identitiesForProperty($property)
             ->where(static function ($consentMatch) use ($consentIds, $includeNullConsent): void {
@@ -1077,7 +1124,7 @@ final readonly class ProcessSignalInbox
                     $consentMatch->whereNull('consent_id');
                 }
             })
-            ->where(static function ($match) use ($externalIds, $anonymousIds): void {
+            ->where(static function ($match) use ($externalIds, $anonymousIds, $aliasArrayLiteral): void {
                 if ($externalIds !== []) {
                     $match->whereIn('external_id', $externalIds);
                 }
@@ -1089,8 +1136,8 @@ final readonly class ProcessSignalInbox
                         $match->whereIn('anonymous_id', $anonymousIds);
                     }
 
-                    foreach ($anonymousIds as $identifier) {
-                        $match->orWhereRaw('(anonymous_aliases IS NOT NULL AND anonymous_aliases @> CAST(? AS jsonb))', [json_encode([$identifier], JSON_THROW_ON_ERROR)]);
+                    if ($aliasArrayLiteral !== null) {
+                        $match->orWhereRaw('(anonymous_aliases IS NOT NULL AND anonymous_aliases ??| CAST(? AS text[]))', [$aliasArrayLiteral]);
                     }
                 }
             })
@@ -1107,6 +1154,17 @@ final readonly class ProcessSignalInbox
         }
 
         return $pool;
+    }
+
+    /** @param list<string> $values */
+    private function postgresTextArrayLiteral(array $values): string
+    {
+        $escaped = array_map(
+            static fn (string $value): string => '"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $value) . '"',
+            $values,
+        );
+
+        return '{' . implode(',', $escaped) . '}';
     }
 
     /** @return array<string, mixed> */

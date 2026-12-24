@@ -219,16 +219,22 @@ final readonly class IngestSignalEvent
                             }
                         }
 
-                        app(RecordProjectionWork::class)->append(
-                            $event->id,
-                            $trackedProperty->id,
-                            $trackedProperty->owner_type,
-                            $trackedProperty->owner_id === null ? null : (string) $trackedProperty->owner_id,
-                            $occurredAt,
-                            $session?->started_at,
-                            $sessionDelta,
-                            $bouncedDelta,
-                        );
+                        $skipProjection = in_array($event->event_name, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)
+                            && $sessionDelta === 0
+                            && $bouncedDelta === 0;
+
+                        if (! $skipProjection) {
+                            app(RecordProjectionWork::class)->append(
+                                $event->id,
+                                $trackedProperty->id,
+                                $trackedProperty->owner_type,
+                                $trackedProperty->owner_id === null ? null : (string) $trackedProperty->owner_id,
+                                $occurredAt,
+                                $session?->started_at,
+                                $sessionDelta,
+                                $bouncedDelta,
+                            );
+                        }
 
                         return $event;
                     });

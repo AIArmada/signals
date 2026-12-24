@@ -5,14 +5,15 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\EntryPoints\Console;
 
 use AIArmada\CommerceSupport\Support\OwnerBatchRunner;
-use AIArmada\CommerceSupport\Support\OwnerContext;
-use AIArmada\CommerceSupport\Support\OwnerScopeConfigFactory;
 use AIArmada\Signals\Features\Ingestion\Actions\PruneSignalTelemetry;
 use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Support\ResolvesOwnerCount;
 use Illuminate\Console\Command;
 
 final class PruneSignalsCommand extends Command
 {
+    use ResolvesOwnerCount;
+
     protected $signature = 'signals:prune
         {--batch= : Rows per batch (default: signals.retention.prune.batch_size)}
         {--max-seconds= : Wall-clock budget in seconds across owners (default: signals.retention.prune.max_seconds; 0 = unlimited)}
@@ -71,16 +72,8 @@ final class PruneSignalsCommand extends Command
         $runner = new OwnerBatchRunner(TrackedProperty::class, 'signals.owner');
 
         $results = $runner->forEach(
-            static function () use ($pruner, $batchSize, $deadlineNs, &$remainingBatches, &$ownersRemaining, $maxBatches, $sleepMs, $onlyStages): array {
-                $sliceDeadlineNs = null;
-
-                if ($deadlineNs !== null) {
-                    $nowNs = (int) hrtime(true);
-                    $remainingNs = $deadlineNs - $nowNs;
-                    $sliceDeadlineNs = $remainingNs <= 0
-                        ? $deadlineNs
-                        : $nowNs + intdiv($remainingNs, max(1, $ownersRemaining));
-                }
+            function () use ($pruner, $batchSize, $deadlineNs, &$remainingBatches, &$ownersRemaining, $maxBatches, $sleepMs, $onlyStages): array {
+                $sliceDeadlineNs = $this->ownerSliceDeadlineNs($deadlineNs, $ownersRemaining);
 
                 $sliceBatches = 0;
 
@@ -145,27 +138,5 @@ final class PruneSignalsCommand extends Command
         }
 
         return self::SUCCESS;
-    }
-
-    private function resolveOwnerCount(): int
-    {
-        if (OwnerContext::isExplicitGlobal() || OwnerContext::resolve() !== null) {
-            return 1;
-        }
-
-        if (! OwnerScopeConfigFactory::forModelClass(TrackedProperty::class)->enabled) {
-            return 1;
-        }
-
-        $model = new TrackedProperty;
-        $connection = $model->getConnection();
-
-        $distinctOwners = $connection->table($model->getTable())
-            ->select(['owner_type', 'owner_id'])
-            ->distinct();
-
-        return max(1, (int) $connection->query()
-            ->fromSub($distinctOwners, 'signal_prune_owners')
-            ->count());
     }
 }

@@ -295,6 +295,12 @@ return [
         'retention' => [
             'default_window_days' => 90,
         ],
+        'projections' => [
+            'batch_limit' => 5000,
+            'max_limit' => 20000,
+            'actor_batch_size' => 1000,
+            'max_seconds' => 0,
+        ],
     ],
 
     'ingestion' => [
@@ -371,7 +377,15 @@ return [
             'order.paid' => ['producer' => 'orders', 'sources' => ['trusted'], 'properties' => []],
             'order.refunded' => ['producer' => 'orders', 'sources' => ['trusted'], 'properties' => []],
         ],
-        'batch' => ['max_events' => 100, 'max_bytes' => 262144, 'worker_limit' => 100, 'max_attempts' => 8],
+        'batch' => [
+            'max_events' => 100,
+            'max_bytes' => 262144,
+            'chunk_size' => 128,
+            'worker_limit' => 1000,
+            'max_worker_limit' => 10000,
+            'max_seconds' => 0,
+            'max_attempts' => 8,
+        ],
         'browser' => [
             'event_allowlist' => [
                 'page_view',

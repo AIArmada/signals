@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Support;
 
+use Throwable;
+
 /**
  * Privacy filter shared by event properties and identity traits.
  *
@@ -75,6 +77,11 @@ final class SignalPropertyFilter
         'csrftoken' => true,
     ];
 
+    private ?string $configHash = null;
+
+    /** @var array{keyPatterns: list<string>|null, valuePatterns: list<string>|null, allowedKeyMap: array<string, int>, allowAllConfig: bool, trustedEnforceAllowlist: bool, blockedKeys: array<string, true>, maxDepth: int, maxNodes: int, blockEmails: bool, blockSecrets: bool}|null */
+    private ?array $compiledConfig = null;
+
     /**
      * @param  array<string, mixed>|null  $properties
      * @return array<string, mixed>|null
@@ -85,37 +92,27 @@ final class SignalPropertyFilter
             return null;
         }
 
-        $keyPatterns = $this->compilePatterns('signals.features.privacy.properties.extra_blocked_patterns');
-        $valuePatterns = $this->compilePatterns('signals.features.privacy.properties.value_redaction.extra_blocked_value_patterns');
+        $config = $this->resolvedConfig();
 
-        if ($keyPatterns === null || $valuePatterns === null) {
+        if ($config['keyPatterns'] === null || $config['valuePatterns'] === null) {
             return null;
         }
 
-        $allowlist = config('signals.features.privacy.properties.allowlist', []);
-        $allowedKeys = is_array($allowlist) ? array_values(array_filter($allowlist, 'is_string')) : [];
-        $trustedEnforceAllowlist = (bool) config('signals.features.privacy.properties.trusted_enforce_allowlist', false);
-        $allowAll = ($trusted && ! $trustedEnforceAllowlist) || in_array('*', $allowedKeys, true);
-        $allowedKeyMap = array_flip($allowedKeys);
-        $blockedKeys = $this->resolveBlockedKeys();
-        $maxDepth = $this->boundedInt('signals.features.privacy.properties.max_depth', 10, 1, 32);
-        $maxNodes = $this->boundedInt('signals.features.privacy.properties.max_nodes', 1000, 1, 10000);
-        $blockEmails = (bool) config('signals.features.privacy.properties.value_redaction.block_emails', true);
-        $blockSecrets = (bool) config('signals.features.privacy.properties.value_redaction.block_secrets', true);
+        $allowAll = ($trusted && ! $config['trustedEnforceAllowlist']) || $config['allowAllConfig'];
         $nodes = 0;
 
         $filtered = $this->filterMap(
             $properties,
             1,
             $allowAll,
-            $allowedKeyMap,
-            $blockedKeys,
-            $keyPatterns,
-            $valuePatterns,
-            $blockEmails,
-            $blockSecrets,
-            $maxDepth,
-            $maxNodes,
+            $config['allowedKeyMap'],
+            $config['blockedKeys'],
+            $config['keyPatterns'],
+            $config['valuePatterns'],
+            $config['blockEmails'],
+            $config['blockSecrets'],
+            $config['maxDepth'],
+            $config['maxNodes'],
             $nodes,
         );
 
@@ -203,16 +200,13 @@ final class SignalPropertyFilter
 
     public function safeText(mixed $value): ?string
     {
-        $valuePatterns = $this->compilePatterns('signals.features.privacy.properties.value_redaction.extra_blocked_value_patterns');
+        $config = $this->resolvedConfig();
 
-        if ($valuePatterns === null) {
+        if ($config['valuePatterns'] === null) {
             return null;
         }
 
-        $blockEmails = (bool) config('signals.features.privacy.properties.value_redaction.block_emails', true);
-        $blockSecrets = (bool) config('signals.features.privacy.properties.value_redaction.block_secrets', true);
-
-        return $this->sanitizeString($value, $blockEmails, $blockSecrets, $valuePatterns);
+        return $this->sanitizeString($value, $config['blockEmails'], $config['blockSecrets'], $config['valuePatterns']);
     }
 
     public function safeUrl(mixed $value): ?string
@@ -331,11 +325,63 @@ final class SignalPropertyFilter
         return mb_substr($value, 0, 1024);
     }
 
+    /**
+     * @return array{keyPatterns: list<string>|null, valuePatterns: list<string>|null, allowedKeyMap: array<string, int>, allowAllConfig: bool, trustedEnforceAllowlist: bool, blockedKeys: array<string, true>, maxDepth: int, maxNodes: int, blockEmails: bool, blockSecrets: bool}
+     */
+    private function resolvedConfig(): array
+    {
+        $inputs = [
+            config('signals.features.privacy.properties.extra_blocked_patterns', []),
+            config('signals.features.privacy.properties.value_redaction.extra_blocked_value_patterns', []),
+            config('signals.features.privacy.properties.allowlist', []),
+            config('signals.features.privacy.properties.trusted_enforce_allowlist', false),
+            config('signals.features.privacy.properties.extra_blocked_keys', []),
+            config('signals.features.privacy.properties.max_depth', 10),
+            config('signals.features.privacy.properties.max_nodes', 1000),
+            config('signals.features.privacy.properties.value_redaction.block_emails', true),
+            config('signals.features.privacy.properties.value_redaction.block_secrets', true),
+        ];
+
+        $hash = null;
+
+        try {
+            $hash = hash('xxh128', serialize($inputs));
+        } catch (Throwable) {
+            $hash = null;
+        }
+
+        if ($hash !== null && $this->configHash === $hash && $this->compiledConfig !== null) {
+            return $this->compiledConfig;
+        }
+
+        $allowlist = $inputs[2];
+        $allowedKeys = is_array($allowlist) ? array_values(array_filter($allowlist, 'is_string')) : [];
+
+        $compiled = [
+            'keyPatterns' => $this->compilePatterns($inputs[0]),
+            'valuePatterns' => $this->compilePatterns($inputs[1]),
+            'allowedKeyMap' => array_flip($allowedKeys),
+            'allowAllConfig' => in_array('*', $allowedKeys, true),
+            'trustedEnforceAllowlist' => (bool) $inputs[3],
+            'blockedKeys' => $this->resolveBlockedKeys($inputs[4]),
+            'maxDepth' => $this->boundedInt($inputs[5], 10, 1, 32),
+            'maxNodes' => $this->boundedInt($inputs[6], 1000, 1, 10000),
+            'blockEmails' => (bool) $inputs[7],
+            'blockSecrets' => (bool) $inputs[8],
+        ];
+
+        if ($hash !== null) {
+            $this->configHash = $hash;
+            $this->compiledConfig = $compiled;
+        }
+
+        return $compiled;
+    }
+
     /** @return array<string, true> */
-    private function resolveBlockedKeys(): array
+    private function resolveBlockedKeys(mixed $extra): array
     {
         $blocked = self::CORE_BLOCKED_KEYS;
-        $extra = config('signals.features.privacy.properties.extra_blocked_keys', []);
 
         if (is_array($extra)) {
             foreach ($extra as $key) {
@@ -349,9 +395,8 @@ final class SignalPropertyFilter
     }
 
     /** @return list<string>|null */
-    private function compilePatterns(string $configKey): ?array
+    private function compilePatterns(mixed $raw): ?array
     {
-        $raw = config($configKey, []);
 
         if (! is_array($raw) || count($raw) > self::MAX_CUSTOM_PATTERNS) {
             return null;
@@ -389,9 +434,8 @@ final class SignalPropertyFilter
         return mb_strtolower(preg_replace('/[^a-z0-9]+/i', '', $key) ?? $key);
     }
 
-    private function boundedInt(string $configKey, int $default, int $min, int $max): int
+    private function boundedInt(mixed $raw, int $default, int $min, int $max): int
     {
-        $raw = config($configKey, $default);
 
         if (! is_int($raw)) {
             return $default;

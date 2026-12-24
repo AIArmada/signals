@@ -49,14 +49,17 @@ final readonly class AppendProjectionWork implements RecordProjectionWork
                 && $item['sessionStartedAt'] !== null
                 && ($item['sessionDelta'] !== 0 || $item['bouncedDelta'] !== 0);
 
+            $sessionStartedAt = $item['sessionStartedAt']?->utc();
+
             $rows[] = [
                 'id' => $item['eventId'],
                 'tracked_property_id' => $item['propertyId'],
                 'owner_type' => $item['ownerType'],
                 'owner_id' => $item['ownerId'],
                 'occurred_at' => $item['occurredAt']->utc(),
-                'session_started_at' => $item['sessionStartedAt']?->utc(),
+                'session_started_at' => $sessionStartedAt,
                 'work_kind' => $workKind,
+                'shard_id' => SignalProjectionWork::shardIdFor($item['propertyId'], $sessionStartedAt, $item['eventId']),
                 'session_delta' => $item['sessionDelta'],
                 'bounced_delta' => $item['bouncedDelta'],
                 'daily_pending' => true,

@@ -111,6 +111,15 @@ Telemetry integrity always applies: referenced properties, sessions, and identit
 
 ```php
 'ingestion' => [
+    'batch' => [
+        'max_events' => 100,
+        'max_bytes' => 262144,
+        'chunk_size' => 128,        // clamped 16..256
+        'worker_limit' => 1000,     // default for signals:process-inbox --limit
+        'max_worker_limit' => 10000,
+        'max_seconds' => 0,         // 0 = unlimited for a single run
+        'max_attempts' => 8,
+    ],
     'browser' => [
         'event_allowlist' => [
             'page_view',
@@ -148,6 +157,15 @@ Browser payloads remain lenient at the parsing boundary because they are untrust
 
 The `write_key` must travel in the JSON request body. Keys sent through the query string are rejected on every collect route. Trusted routes reject all query parameters: signature authentication covers the exact JSON body, not URL input. Clients must never put credentials in URLs, including rejected requests that a host may log.
 
+`signals:process-inbox` drains pending receipts in bounded atomic chunk transactions using `ingestion.batch`:
+
+- `--limit=` — maximum receipts to process (defaults to `ingestion.batch.worker_limit`, clamped `1..max_worker_limit`).
+- `--chunk=` — receipts per chunk transaction (defaults to `ingestion.batch.chunk_size`, clamped `16..256`).
+- `--max-seconds=` — wall-clock budget in seconds (defaults to `ingestion.batch.max_seconds`; `0` = no deadline). Checked between chunk iterations so in-flight chunks still commit atomically.
+- `--retry=<receipt-id>` — requeues an explicitly selected quarantined receipt after consent re-verification.
+
+Identity alias prefetch probes `anonymous_aliases` with a single bound `text[]` parameter using the partial `jsonb_ops` GIN index (`signal_identity_aliases_gin`) and skips the alias probe whenever the property's resolved privacy policy hard-disables `identity_linkage`. Prior non-heartbeat session probes are skipped on heartbeat-only chunks.
+
 ## Reporting
 
 Funnel and retention reports use a default date window, and interactive report reads can enforce a PostgreSQL statement timeout:
@@ -173,8 +191,24 @@ Funnel and retention reports use a default date window, and interactive report r
     'retention' => [
         'default_window_days' => 90,
     ],
+    'projections' => [
+        'batch_limit' => 5000,      // default for signals:process-projections --limit
+        'max_limit' => 20000,
+        'actor_batch_size' => 1000, // clamped 100..2000
+        'max_seconds' => 0,         // 0 = single pass
+    ],
 ],
 ```
+
+`reporting.projections` configures the sharded incremental projection worker (`signals:process-projections`). Projection work rows are hashed across 16 fixed shards (`SignalProjectionWork::PROJECTION_SHARDS`) by `(tracked_property_id, session_started_at)` when a session timestamp is present (or `event_id` otherwise). Zero-delta heatmap events (`custom.engagement.heatmap_click`, `custom.engagement.heatmap_scroll`) skip projection-work enqueuing when `session_delta === 0` and `bounced_delta === 0`.
+
+- `--limit=` — maximum work rows to claim across pairs per pass (defaults to `reporting.projections.batch_limit`, clamped `1..max_limit`).
+- `--shard=` — optional shard index `0..15` to restrict incremental `event` processing to a single shard (invalid values fail with exit code `1`). Rebuilds remain property-exclusive on Tier-1 `FOR UPDATE` and run when `--shard` is omitted.
+- `--max-seconds=` — wall-clock budget in seconds (defaults to `reporting.projections.max_seconds`; `0` = single pass). Repeats passes until the deadline expires or a pass processes `0` rows.
+
+> **Rebuild warning:** `KIND_REBUILD` work only drains on unsharded passes. Keep an unsharded `signals:process-projections` worker scheduled alongside any `--shard=0..15` workers, or rebuild rows (e.g. subject erasure) will starve silently.
+
+Actors are canonically sorted by `(bucket, actor_kind, actor_id)` before chunked upserts (`actor_batch_size`, clamped `100..2000`) to prevent cross-shard deadlocks.
 
 `reporting.privacy` controls actor-keyed k-anonymity suppression across analytics queries and exports:
 
