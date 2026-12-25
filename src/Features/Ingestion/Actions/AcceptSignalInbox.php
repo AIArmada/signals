@@ -37,22 +37,27 @@ final readonly class AcceptSignalInbox
 
     /**
      * @param  array<int, array<string, mixed>>  $payloads
+     * @param  (callable(int, string): void)|null  $onReject
      * @return array<int, array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|array{status: 'rejected', code: string}>
      */
-    public function acceptBatch(TrackedProperty $property, array $payloads, bool $trusted): array
+    public function acceptBatch(TrackedProperty $property, array $payloads, bool $trusted, ?callable $onReject = null): array
     {
         $results = [];
+        $rejections = [];
 
         foreach ($payloads as $index => $payload) {
             $key = $payload['idempotency_key'] ?? null;
 
             if (! is_string($key) || SignalIdentifier::normalize($key) !== $key) {
                 $results[$index] = ['status' => 'rejected', 'code' => 'invalid_event'];
+                $rejections[$index] = 'Deferred ingestion requires a valid idempotency key.';
                 unset($payloads[$index]);
             }
         }
 
         if ($payloads === []) {
+            $this->flushRejections($onReject, $rejections);
+
             return $results;
         }
 
@@ -61,11 +66,15 @@ final readonly class AcceptSignalInbox
         $owner = OwnerContext::fromTypeAndId($property->owner_type, $property->owner_id);
 
         if ($property->hasOwner() && $owner === null) {
+            $reason = (new SignalConsentDenied)->getMessage();
+
             foreach ($payloads as $index => $payload) {
                 $results[$index] = ['status' => 'rejected', 'code' => 'consent_denied'];
+                $rejections[$index] = $reason;
             }
 
             ksort($results);
+            $this->flushRejections($onReject, $rejections);
 
             return $results;
         }
@@ -75,29 +84,35 @@ final readonly class AcceptSignalInbox
         foreach ($payloads as $index => $payload) {
             try {
                 $preparedPayloads[$index] = $this->prepare->prepare($property, $payload, $trusted);
-            } catch (InvalidArgumentException) {
+            } catch (InvalidArgumentException $exception) {
                 $results[$index] = ['status' => 'rejected', 'code' => 'invalid_event'];
+                $rejections[$index] = $exception->getMessage();
                 unset($payloads[$index]);
             }
         }
 
         if ($payloads === []) {
             ksort($results);
+            $this->flushRejections($onReject, $rejections);
 
             return $results;
         }
 
-        return OwnerContext::withOwner($owner, fn (): array => $property->getConnection()->transaction(function () use ($property, $payloads, $preparedPayloads, $trusted, $results): array {
+        /** @var array{results: array<int, array{receipt_id: string|null, event_id: string|null, status: string, duplicate: bool}|array{status: 'rejected', code: string}>, rejections: array<int, string>} $committed */
+        $committed = OwnerContext::withOwner($owner, fn (): array => $property->getConnection()->transaction(function () use ($property, $payloads, $preparedPayloads, $trusted, $results): array {
+            $txRejections = [];
+
             try {
                 ['property' => $lockedProperty, 'grants' => $grants, 'bases' => $bases] = $this->consent->lockBatchEventContexts($property, $payloads);
-            } catch (SignalConsentDenied) {
+            } catch (SignalConsentDenied $exception) {
                 foreach ($payloads as $index => $payload) {
                     $results[$index] = ['status' => 'rejected', 'code' => 'consent_denied'];
+                    $txRejections[$index] = $exception->getMessage();
                 }
 
                 ksort($results);
 
-                return $results;
+                return ['results' => $results, 'rejections' => $txRejections];
             }
 
             $policy = $this->consent->policy((string) $lockedProperty->id);
@@ -133,12 +148,15 @@ final readonly class AcceptSignalInbox
                         $receipt->forceFill(array_intersect_key($plan['row'], array_flip(['id', 'owner_type', 'owner_id', 'consent_id', 'consent_basis', 'status'])));
                         $receipts[$key] = $receipt;
                     }
-                } catch (SignalConsentDenied) {
+                } catch (SignalConsentDenied $exception) {
                     $results[$index] = ['status' => 'rejected', 'code' => 'consent_denied'];
-                } catch (SignalRetentionExpired) {
+                    $txRejections[$index] = $exception->getMessage();
+                } catch (SignalRetentionExpired $exception) {
                     $results[$index] = ['status' => 'rejected', 'code' => 'retention_expired'];
-                } catch (InvalidArgumentException) {
+                    $txRejections[$index] = $exception->getMessage();
+                } catch (InvalidArgumentException $exception) {
                     $results[$index] = ['status' => 'rejected', 'code' => 'invalid_event'];
+                    $txRejections[$index] = $exception->getMessage();
                 }
             }
 
@@ -148,8 +166,29 @@ final readonly class AcceptSignalInbox
 
             ksort($results);
 
-            return $results;
+            return ['results' => $results, 'rejections' => $txRejections];
         }, 3));
+
+        $this->flushRejections($onReject, $rejections + $committed['rejections']);
+
+        return $committed['results'];
+    }
+
+    /**
+     * @param  (callable(int, string): void)|null  $onReject
+     * @param  array<int, string>  $rejections
+     */
+    private function flushRejections(?callable $onReject, array $rejections): void
+    {
+        if ($onReject === null || $rejections === []) {
+            return;
+        }
+
+        ksort($rejections);
+
+        foreach ($rejections as $index => $reason) {
+            $onReject($index, $reason);
+        }
     }
 
     /**
