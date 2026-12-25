@@ -5,9 +5,10 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Ingestion\Queries;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
+use AIArmada\Signals\Contracts\PrivacyEvaluationContext;
+use AIArmada\Signals\Contracts\PrivacyPolicyResolver;
 use AIArmada\Signals\Contracts\ResolvedPrivacyPolicy;
 use AIArmada\Signals\Features\Ingestion\Api\ConsentBasis;
-use AIArmada\Signals\Features\Ingestion\Api\ConsentRead;
 use AIArmada\Signals\Features\Ingestion\Api\HeatmapBin;
 use AIArmada\Signals\Features\Ingestion\Api\HeatmapElement;
 use AIArmada\Signals\Features\Ingestion\Api\HeatmapPageOption;
@@ -53,7 +54,7 @@ final readonly class ReadHeatmaps implements HeatmapRead
         private PageSnapshotRead $snapshots,
         private SignalSegmentReportFilter $segments,
         private ReportConfiguration $configuration,
-        private ConsentRead $consent,
+        private PrivacyPolicyResolver $privacyPolicies,
     ) {}
 
     public function query(HeatmapQuery $query): HeatmapResult
@@ -68,7 +69,7 @@ final readonly class ReadHeatmaps implements HeatmapRead
 
         $minimum = $this->cohortMinimum();
         $sampling = $this->policy->samplingPercent();
-        $privacyPolicy = $this->consent->policy((string) $property->id);
+        $privacyPolicy = $this->reportingPolicy($property);
         $matchingEntries = $this->policy->approvedEntriesForQuery($property, $query->path);
 
         if ($matchingEntries === []) {
@@ -120,12 +121,12 @@ final readonly class ReadHeatmaps implements HeatmapRead
             ? $this->baseQuery($property, $eventName, $query, $approvedPaths, $effectiveStart, $end, $segment, $privacyPolicy, true)
             : null;
 
-        $cohortKey = ReportActor::eventCohortKey('e');
+        $cohortKey = $this->actorKey('e');
 
         if ($query->type === HeatmapType::Scroll) {
             $complementBlocked = $complementBase instanceof QueryBuilder && $this->complementSuppressed($complementBase, $cohortKey, $minimum);
 
-            return $this->scrollResult($query, $base, $complementBase, $minimum, $sampling, $snapshot, $backgroundStatus, $imageWidth, $imageHeight, $partialCoverage, $complementBlocked);
+            return $this->scrollResult($query, $base, $complementBase, $minimum, $sampling, $snapshot, $backgroundStatus, $imageWidth, $imageHeight, $partialCoverage, $complementBlocked, $cohortKey);
         }
 
         $mapBase = clone $base;
@@ -188,7 +189,7 @@ final readonly class ReadHeatmaps implements HeatmapRead
         }
 
         $minimum = $this->cohortMinimum();
-        $privacyPolicy = $this->consent->policy((string) $property->id);
+        $privacyPolicy = $this->reportingPolicy($property);
         $observed = array_flip($this->observedPages($property, $minimum, $privacyPolicy));
         $options = [];
         $entries = $this->policy->entriesForProperty($property);
@@ -291,6 +292,7 @@ final readonly class ReadHeatmaps implements HeatmapRead
         }
 
         $this->applyConsentAccess($builder, 'e', $privacyPolicy);
+        $this->applyStableActorFilter($builder, 'e');
 
         if ($segment !== null) {
             $membership = function (QueryBuilder $sub) use ($segment, $property): void {
@@ -306,8 +308,8 @@ final readonly class ReadHeatmaps implements HeatmapRead
                         })->orWhere(function (QueryBuilder $consentless): void {
                             $consentless->whereNull('segment_member.consent_id')
                                 ->whereNull('e.consent_id')
-                                ->whereRaw(self::raw("segment_member.actor_kind = CASE WHEN e.signal_identity_id IS NOT NULL THEN 'identity' WHEN e.signal_session_id IS NOT NULL THEN 'session' ELSE 'event' END"))
-                                ->whereRaw(self::raw('segment_member.actor_id = COALESCE(e.signal_identity_id, e.signal_session_id, e.id)'));
+                                ->whereRaw(self::raw("segment_member.actor_kind = CASE WHEN e.signal_identity_id IS NOT NULL THEN 'identity' ELSE 'session' END"))
+                                ->whereRaw(self::raw('segment_member.actor_id = COALESCE(e.signal_identity_id, e.signal_session_id)'));
                         });
                     });
             };
@@ -643,14 +645,17 @@ final readonly class ReadHeatmaps implements HeatmapRead
         int $imageHeight,
         bool $partialCoverage,
         bool $complementBlocked,
+        string $actorKey,
     ): HeatmapResult {
         $connection = (new SignalEvent)->getConnection();
-        $viewsFor = static fn (QueryBuilder $source): QueryBuilder => (clone $source)
-            ->selectRaw('e.consent_id::text AS actor_id')
-            ->selectRaw("e.properties->>'view_id' AS view_id")
-            ->selectRaw('e.path AS path')
-            ->selectRaw("MAX((e.properties->>'reach_bp')::int) AS max_reach")
-            ->groupByRaw("e.consent_id, e.properties->>'view_id', e.path");
+        $viewsFor = function (QueryBuilder $source) use ($actorKey): QueryBuilder {
+            return (clone $source)
+                ->addSelect(self::raw($actorKey . ' AS actor_id'))
+                ->selectRaw("e.properties->>'view_id' AS view_id")
+                ->selectRaw('e.path AS path')
+                ->selectRaw("MAX((e.properties->>'reach_bp')::int) AS max_reach")
+                ->groupByRaw('1, 2, 3');
+        };
         $views = $viewsFor($base);
         $observed = $connection->query()->fromSub($views, 'observed_views');
         $summaryAggregate = (clone $observed)
@@ -878,10 +883,11 @@ final readonly class ReadHeatmaps implements HeatmapRead
         }
 
         $this->applyConsentAccess($builder, 'e', $privacyPolicy);
+        $this->applyStableActorFilter($builder, 'e');
         $aggregate = $builder
             ->selectRaw('e.path AS path')
             ->selectRaw("e.properties->>'page_version' AS page_version")
-            ->addSelect(self::raw('COUNT(DISTINCT ' . ReportActor::eventCohortKey('e') . ') AS actors'))
+            ->addSelect(self::raw('COUNT(DISTINCT ' . $this->actorKey('e') . ') AS actors'))
             ->groupByRaw("e.path, e.properties->>'page_version'");
         $rows = $aggregate->newQuery()->fromSub($aggregate, 'observed_pages')
             ->where('actors', '>=', $minimum)
@@ -906,5 +912,24 @@ final readonly class ReadHeatmaps implements HeatmapRead
         $value = is_int($configured) ? $configured : (is_numeric($configured) ? (int) $configured : 5);
 
         return max(5, $value);
+    }
+
+    private function reportingPolicy(TrackedProperty $property): ResolvedPrivacyPolicy
+    {
+        return $this->privacyPolicies->resolve(new PrivacyEvaluationContext(propertyId: (string) $property->id));
+    }
+
+    private function actorKey(string $alias = 'e'): string
+    {
+        return "CASE WHEN {$alias}.consent_id IS NOT NULL THEN 'c:' || {$alias}.consent_id::text WHEN {$alias}.signal_identity_id IS NOT NULL THEN 'i:' || {$alias}.signal_identity_id::text WHEN {$alias}.signal_session_id IS NOT NULL THEN 's:' || {$alias}.signal_session_id::text ELSE NULL END";
+    }
+
+    private function applyStableActorFilter(QueryBuilder $query, string $alias = 'e'): void
+    {
+        $query->where(function (QueryBuilder $actor) use ($alias): void {
+            $actor->whereNotNull($alias . '.consent_id')
+                ->orWhereNotNull($alias . '.signal_identity_id')
+                ->orWhereNotNull($alias . '.signal_session_id');
+        });
     }
 }

@@ -175,44 +175,57 @@ final readonly class CleanUpPageSnapshots
             $observedDisk = is_string($failedRow->disk) && $failedRow->disk !== '' ? $failedRow->disk : $this->policy->snapshotDisk();
 
             try {
-                $outcome = $connection->transaction(function () use ($failedRow, $observedPath, $observedDisk): ?bool {
+                $stillFailed = $connection->transaction(function () use ($failedRow, $observedPath, $observedDisk): bool {
                     $locked = SignalPageSnapshot::query()->forOwner()->whereKey($failedRow->getKey())
                         ->where('status', PageSnapshotStatus::Failed)->lockForUpdate()->first();
 
                     if (! $locked instanceof SignalPageSnapshot || $locked->storage_path !== $observedPath) {
-                        return null;
+                        return false;
+                    }
+
+                    $artifact = $locked->storedImageArtifact($this->policy->snapshotDisk());
+
+                    return $artifact !== null && $artifact['disk'] === $observedDisk && $artifact['path'] === $observedPath;
+                });
+
+                if (! $stillFailed || ! is_string($observedPath) || $observedPath === '') {
+                    continue;
+                }
+
+                try {
+                    $removedFile = ! $this->storage->exists($observedDisk, $observedPath)
+                        || $this->storage->delete($observedDisk, $observedPath);
+                } catch (Throwable) {
+                    $removedFile = false;
+                }
+
+                if (! $removedFile) {
+                    $retry++;
+
+                    continue;
+                }
+
+                $connection->transaction(function () use ($failedRow, $observedPath, $observedDisk): void {
+                    $locked = SignalPageSnapshot::query()->forOwner()->whereKey($failedRow->getKey())
+                        ->where('status', PageSnapshotStatus::Failed)->lockForUpdate()->first();
+
+                    if (! $locked instanceof SignalPageSnapshot || $locked->storage_path !== $observedPath) {
+                        return;
                     }
 
                     $artifact = $locked->storedImageArtifact($this->policy->snapshotDisk());
 
                     if ($artifact === null || $artifact['disk'] !== $observedDisk) {
-                        return null;
-                    }
-
-                    try {
-                        $removed = ! $this->storage->exists($artifact['disk'], $artifact['path'])
-                            || $this->storage->delete($artifact['disk'], $artifact['path']);
-                    } catch (Throwable) {
-                        $removed = false;
-                    }
-
-                    if (! $removed) {
-                        return false;
+                        return;
                     }
 
                     $locked->clearStoredImageMetadata();
                     $locked->save();
-
-                    return true;
                 });
             } catch (Throwable) {
                 $retry++;
 
                 continue;
-            }
-
-            if ($outcome === false) {
-                $retry++;
             }
         }
 
@@ -226,57 +239,56 @@ final readonly class CleanUpPageSnapshots
             $observedPath = $snapshot->storage_path;
             $observedDisk = is_string($snapshot->disk) && $snapshot->disk !== '' ? $snapshot->disk : $this->policy->snapshotDisk();
 
+            if (! is_string($observedPath) || $observedPath === '') {
+                continue;
+            }
+
             try {
-                $deletedOrphans = $connection->transaction(function () use ($snapshot, $observedPath, $observedDisk): int {
-                    $locked = SignalPageSnapshot::query()->forOwner()->whereKey($snapshot->getKey())->lockForUpdate()->first();
-
-                    if (! $locked instanceof SignalPageSnapshot || $locked->status !== PageSnapshotStatus::Ready
-                        || $locked->storage_path !== $observedPath) {
-                        return 0;
-                    }
-
-                    $artifact = $locked->storedImageArtifact($this->policy->snapshotDisk());
-
-                    if ($artifact === null || $artifact['disk'] !== $observedDisk) {
-                        return 0;
-                    }
-
-                    try {
-                        $ownerReference = OwnerReference::fromTypeAndId($locked->owner_type, $locked->owner_id);
-                        $directory = OwnerFilesystem::path($ownerReference, 'signals/page-snapshots/' . $locked->getKey());
-                    } catch (Throwable) {
-                        return 0;
-                    }
-
-                    $deletedCount = 0;
-
-                    foreach ($this->storage->files($observedDisk, $directory) as $path) {
-                        if ($path === $observedPath) {
-                            continue;
-                        }
-
-                        $current = SignalPageSnapshot::query()->forOwner()->whereKey($locked->getKey())->lockForUpdate()->first();
-
-                        if (! $current instanceof SignalPageSnapshot || $current->status !== PageSnapshotStatus::Ready
-                            || $current->storage_path !== $observedPath) {
-                            break;
-                        }
-
-                        try {
-                            if ($this->storage->exists($observedDisk, $path) && $this->storage->delete($observedDisk, $path)) {
-                                $deletedCount++;
-                            }
-                        } catch (Throwable) {
-                        }
-                    }
-
-                    return $deletedCount;
-                });
+                $ownerReference = OwnerReference::fromTypeAndId($snapshot->owner_type, $snapshot->owner_id);
+                $directory = OwnerFilesystem::path($ownerReference, 'signals/page-snapshots/' . $snapshot->getKey());
             } catch (Throwable) {
                 continue;
             }
 
-            $orphans += $deletedOrphans;
+            try {
+                $orphanPaths = $this->storage->files($observedDisk, $directory);
+            } catch (Throwable) {
+                continue;
+            }
+
+            foreach (array_values(array_unique($orphanPaths)) as $path) {
+                if ($path === $observedPath) {
+                    continue;
+                }
+
+                try {
+                    $stillReady = $connection->transaction(function () use ($snapshot, $observedPath, $observedDisk): bool {
+                        $locked = SignalPageSnapshot::query()->forOwner()->whereKey($snapshot->getKey())->lockForUpdate()->first();
+
+                        if (! $locked instanceof SignalPageSnapshot || $locked->status !== PageSnapshotStatus::Ready
+                            || $locked->storage_path !== $observedPath) {
+                            return false;
+                        }
+
+                        $artifact = $locked->storedImageArtifact($this->policy->snapshotDisk());
+
+                        return $artifact !== null && $artifact['disk'] === $observedDisk && $artifact['path'] === $observedPath;
+                    });
+                } catch (Throwable) {
+                    break;
+                }
+
+                if (! $stillReady) {
+                    break;
+                }
+
+                try {
+                    if ($this->storage->exists($observedDisk, $path) && $this->storage->delete($observedDisk, $path)) {
+                        $orphans++;
+                    }
+                } catch (Throwable) {
+                }
+            }
         }
 
         return ['expired' => $expired, 'deleted' => $deleted, 'retry' => $retry, 'orphans' => $orphans];
@@ -289,8 +301,10 @@ final readonly class CleanUpPageSnapshots
             ->where('tracked_property_id', $property->id)
             ->whereIn('status', [PageSnapshotStatus::Pending, PageSnapshotStatus::Ready, PageSnapshotStatus::Failed])
             ->where(function ($query) use ($cutoff): void {
-                $query->where(fn ($captured) => $captured->whereNotNull('captured_at')->where('captured_at', '<', $cutoff))
-                    ->orWhere(fn ($pending) => $pending->whereNull('captured_at')->where('requested_at', '<', $cutoff));
+                $query->where(fn ($ready) => $ready->where('status', PageSnapshotStatus::Ready)
+                    ->where(fn ($captured) => $captured->where(fn ($capturedAt) => $capturedAt->whereNotNull('captured_at')->where('captured_at', '<', $cutoff))
+                        ->orWhere(fn ($requested) => $requested->whereNull('captured_at')->where('requested_at', '<', $cutoff))))
+                    ->orWhere(fn ($pending) => $pending->whereIn('status', [PageSnapshotStatus::Pending, PageSnapshotStatus::Failed])->where('requested_at', '<', $cutoff));
             })
             ->orderBy('requested_at')->orderBy('id')->limit(max(1, $limit))
             ->lock('FOR UPDATE SKIP LOCKED')->get();

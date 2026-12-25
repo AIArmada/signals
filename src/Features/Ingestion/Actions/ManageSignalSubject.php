@@ -66,7 +66,9 @@ final readonly class ManageSignalSubject implements SubjectAdministration
             }
 
             if ($model === SignalInbox::class) {
-                $query->whereRaw("COALESCE(payload->>'event_name', '') NOT IN (?, ?)", SignalEvent::EXPERIENCE_RECORDING_EVENTS);
+                $placeholders = implode(', ', array_fill(0, count(SignalEvent::EXPERIENCE_RECORDING_EVENTS), '?'));
+
+                $query->whereRaw("COALESCE(payload->>'event_name', '') NOT IN ({$placeholders})", SignalEvent::EXPERIENCE_RECORDING_EVENTS);
             }
             if ($after !== null) {
                 $query->where('id', '>', $after);

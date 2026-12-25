@@ -93,7 +93,9 @@ final class SignalsTrackerRenderer implements TrackerMarkup
         $ingestionMaxEvents = $this->resolveClampedInt('signals.ingestion.batch.max_events', 100, 1, 1000);
         $maxBatchSize = min($this->resolveClampedInt('signals.integrations.browser.transport.max_batch_size', 50, 1, 100), $ingestionMaxEvents);
         $samplingRates = $this->resolveSamplingRates();
+        $heatmapAllowed = $this->consent->allows($trackedProperty->id, SignalPurpose::ExperienceRecording);
         $heatmapConfig = $this->heatmapConfig($trackedProperty, $policy);
+        $heatmapBaseline = $policy->allowsWithoutCredential(SignalPurpose::ExperienceRecording);
         $attributes = [
             'defer' => true,
             'src' => $this->trackerScriptUrl(),
@@ -123,8 +125,9 @@ final class SignalsTrackerRenderer implements TrackerMarkup
             'data-transport-flush-interval-ms' => (string) $flushIntervalMs,
             'data-transport-max-batch-size' => (string) $maxBatchSize,
             'data-sampling-rates' => $samplingRates === [] ? null : $this->jsonEncode($samplingRates),
-            'data-enable-heatmaps' => $heatmapConfig === null ? 'false' : 'true',
+            'data-enable-heatmaps' => $heatmapConfig !== null && $heatmapAllowed ? 'true' : 'false',
             'data-heatmap-config' => $heatmapConfig === null ? null : $this->jsonEncode($heatmapConfig),
+            'data-heatmap-baseline' => $heatmapBaseline ? 'true' : 'false',
             'data-enable-performance' => config('signals.integrations.browser.performance.enabled', false) ? 'true' : 'false',
             'data-performance-release' => is_string($release) && preg_match('/\A[A-Za-z0-9._-]{1,64}\z/', $release) === 1 ? $release : null,
             'data-identify-endpoint' => $this->signalUrl('collect/identify'),
@@ -154,11 +157,9 @@ final class SignalsTrackerRenderer implements TrackerMarkup
      */
     private function heatmapConfig(BrowserProperty $property, ResolvedPrivacyPolicy $policy): ?array
     {
-        if (! (bool) config('signals.integrations.browser.heatmaps.enabled', false) || $policy->isHardDisabled(SignalPurpose::ExperienceRecording)) {
-            return null;
-        }
-
-        if (! $this->consent->allows($property->id, SignalPurpose::ExperienceRecording)) {
+        if (! (bool) config('signals.integrations.browser.heatmaps.enabled', false)
+            || $policy->policyVersionInvalid
+            || $policy->isHardDisabled(SignalPurpose::ExperienceRecording)) {
             return null;
         }
 

@@ -75,6 +75,7 @@
   var geolocationAvailable = script.dataset.geolocationAvailable === 'true';
   var identifyAvailable = script.dataset.identifyAvailable === 'true';
   var analyticsBaseline = script.dataset.analyticsBaseline === 'true';
+  var heatmapBaseline = script.dataset.heatmapBaseline === 'true';
   var identifyEndpoint = script.dataset.identifyEndpoint || null;
   var geoEndpoint = script.dataset.geoEndpoint || null;
   var externalId = !identifyAvailable || isGpcSuppressed('identity_linkage') ? null : (script.dataset.externalId || null);
@@ -153,7 +154,7 @@
       return null;
     }
   }());
-  var heatmapsEnabled = heatmapsAvailable && script.dataset.enableHeatmaps === 'true' && !isGpcSuppressed('experience_recording');
+  var heatmapsEnabled = heatmapsAvailable && (script.dataset.enableHeatmaps === 'true' || heatmapBaseline) && !isGpcSuppressed('experience_recording');
   var heartbeatTimer = null;
   var scrollListening = false;
   var scrollScheduled = false;
@@ -356,14 +357,14 @@
     var nextGeolocation = enableGeolocation;
     if (Array.isArray(detail.purposes)) {
       nextMarketing = typeof detail.enableMarketing === 'boolean' ? detail.enableMarketing : nextPurposes.indexOf('marketing') !== -1;
-      nextHeatmaps = typeof detail.enableHeatmaps === 'boolean' ? detail.enableHeatmaps : nextPurposes.indexOf('experience_recording') !== -1;
+      nextHeatmaps = typeof detail.enableHeatmaps === 'boolean' ? detail.enableHeatmaps : (heatmapBaseline || nextPurposes.indexOf('experience_recording') !== -1);
       nextGeolocation = typeof detail.enableGeolocation === 'boolean' ? detail.enableGeolocation : nextPurposes.indexOf('precise_location') !== -1;
       if (nextPurposes.indexOf('identity_linkage') === -1) {
         nextExternalId = null;
       }
     } else if (nextRevision === null) {
       nextMarketing = typeof detail.enableMarketing === 'boolean' ? detail.enableMarketing : false;
-      nextHeatmaps = typeof detail.enableHeatmaps === 'boolean' ? detail.enableHeatmaps : false;
+      nextHeatmaps = typeof detail.enableHeatmaps === 'boolean' ? detail.enableHeatmaps : heatmapBaseline;
       nextGeolocation = typeof detail.enableGeolocation === 'boolean' ? detail.enableGeolocation : false;
       nextExternalId = null;
     } else {
@@ -1287,13 +1288,20 @@
       enabled: function () { return enabled && heatmapsEnabled; },
       track: function (name, properties, path) {
         if (!enabled) return;
-        track({
+        var data = {
           event_name: name,
           event_category: 'engagement',
           path: typeof path === 'string' && path.length > 0 ? path : window.location.pathname,
           occurred_at: new Date().toISOString(),
           properties: properties
-        });
+        };
+        if (anonymousId !== null) {
+          data.anonymous_id = anonymousId;
+        }
+        if (sessionId) {
+          data.session_identifier = sessionId;
+        }
+        track(data);
       },
       now: function () { return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now(); }
     });

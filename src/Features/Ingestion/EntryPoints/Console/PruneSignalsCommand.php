@@ -19,7 +19,7 @@ final class PruneSignalsCommand extends Command
         {--max-seconds= : Wall-clock budget in seconds across owners (default: signals.retention.prune.max_seconds; 0 = unlimited)}
         {--max-batches=0 : Maximum batches in total across owners (0 = unlimited)}
         {--sleep-ms= : Pause between batches in milliseconds (default: signals.retention.prune.sleep_ms)}
-        {--only= : Comma-separated stages: consents,inbox,identities,geo,ip,consent_audit,anonymize,events,sessions,rollups,alerts}
+        {--only= : Comma-separated stages: consents,inbox,identities,geo,ip,consent_audit,anonymize,events,sessions,rollups,alerts,page_snapshots}
         {--json : Emit structured JSON summary}';
 
     protected $description = 'Drain expired Signals telemetry and history in bounded batches';

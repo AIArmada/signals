@@ -39,6 +39,7 @@ final readonly class PruneSignalTelemetry
         'sessions',
         'rollups',
         'alerts',
+        'page_snapshots',
     ];
 
     private const int ANONYMIZE_VALUES_CHUNK_SIZE = 500;
@@ -306,7 +307,8 @@ final readonly class PruneSignalTelemetry
             || isset($hasStage['identities'])
             || isset($hasStage['geo'])
             || (isset($hasStage['ip']) && $ipDays !== null)
-            || isset($hasStage['consent_audit']);
+            || isset($hasStage['consent_audit'])
+            || isset($hasStage['page_snapshots']);
 
         if ($runMetadataTxn) {
             $metaCounts = $this->runMetadataBatch($property, $cutoff, $inboxProcessedCutoff, $ipDays, $limit, $now, $hasStage);
@@ -561,7 +563,9 @@ final readonly class PruneSignalTelemetry
                     : 0;
             }
 
-            $counts['page_snapshots'] = $this->pageSnapshots->expireProperty($locked, $cutoff('page_snapshots'), $limit);
+            if (isset($hasStage['page_snapshots'])) {
+                $counts['page_snapshots'] = $this->pageSnapshots->expireProperty($locked, $cutoff('page_snapshots'), $limit);
+            }
 
             return $counts;
         });

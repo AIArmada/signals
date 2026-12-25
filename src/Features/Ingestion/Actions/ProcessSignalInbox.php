@@ -1516,21 +1516,22 @@ final readonly class ProcessSignalInbox
             return [];
         }
 
-        $eventModel = new SignalEvent;
-        $connection = $eventModel->getConnection();
-        $eventTable = $connection->getQueryGrammar()->wrapTable($eventModel->getTable());
-        $placeholders = implode(', ', array_fill(0, count($sessionIds), 'CAST(? AS uuid)'));
-
-        $rows = $connection->select(
-            "SELECT sid FROM unnest(ARRAY[{$placeholders}]::uuid[]) AS sid "
-            . "WHERE EXISTS (SELECT 1 FROM {$eventTable} e WHERE e.signal_session_id = sid AND e.event_name <> 'custom.engagement.active')",
-            $sessionIds,
-        );
+        $ids = SignalEvent::query()
+            ->withoutOwnerScope()
+            ->where('tracked_property_id', $property->id)
+            ->where('owner_type', $property->owner_type)
+            ->where('owner_id', $property->owner_id)
+            ->whereIn('signal_session_id', $sessionIds)
+            ->whereNotIn('event_name', ['custom.engagement.active', ...SignalEvent::EXPERIENCE_RECORDING_EVENTS])
+            ->distinct()
+            ->pluck('signal_session_id');
 
         $found = [];
 
-        foreach ($rows as $row) {
-            $found[(string) $row->sid] = true;
+        foreach ($ids as $id) {
+            if (is_string($id) && $id !== '') {
+                $found[$id] = true;
+            }
         }
 
         return $found;

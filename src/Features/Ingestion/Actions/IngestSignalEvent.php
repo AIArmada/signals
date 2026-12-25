@@ -215,7 +215,7 @@ final readonly class IngestSignalEvent
                             $engaged = $session->bounced_at === null
                                 || $session->active_duration_milliseconds >= 10000
                                 || $event->event_category === 'conversion'
-                                || (! $session->wasRecentlyCreated && $event->event_name !== 'custom.engagement.active' && $session->events()->whereKeyNot($event->id)->where('event_name', '!=', 'custom.engagement.active')->sharedLock()->value('id') !== null);
+                                || (! $session->wasRecentlyCreated && $event->event_name !== 'custom.engagement.active' && $session->events()->whereKeyNot($event->id)->whereNotIn('event_name', ['custom.engagement.active', ...SignalEvent::EXPERIENCE_RECORDING_EVENTS])->sharedLock()->value('id') !== null);
                             $session->bounced_at = $engaged ? null : $session->bounced_at ?? CarbonImmutable::now();
 
                             if ($session->isDirty()) {
