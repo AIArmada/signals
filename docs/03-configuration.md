@@ -534,8 +534,8 @@ Each integration is independently toggled. `browser`, `cart`, and `filament_cart
     ],
     'tracked_property' => [
         'auto_create' => true,
-        'slug' => 'commerce-browser',
-        'name' => 'Commerce Browser',
+        'slug' => 'website',
+        'name' => 'Website',
     ],
     'identify' => [
         'enabled' => false,

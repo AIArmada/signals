@@ -79,7 +79,7 @@ final readonly class ResolveBrowserProperty implements BrowserPropertyResolver
             'slug' => config('signals.integrations.browser.tracked_property.slug'),
             'auto_create' => (bool) config('signals.integrations.browser.tracked_property.auto_create', false),
             'enabled' => (bool) config('signals.integrations.browser.enabled', false),
-            'name' => config('signals.integrations.browser.tracked_property.name', 'Commerce Browser'),
+            'name' => config('signals.integrations.browser.tracked_property.name', 'Website'),
             'property_type' => config('signals.defaults.property_type', 'website'),
             'timezone' => config('signals.defaults.timezone', 'UTC'),
             'currency' => config('signals.defaults.currency', 'MYR'),

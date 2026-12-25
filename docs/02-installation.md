@@ -48,7 +48,7 @@ With the default settings, Signals will:
 
 - register the `signals.browser` middleware alias
 - auto-append that middleware to the `web` group
-- resolve or auto-create a `commerce-browser` tracked property when configured
+- resolve or auto-create the configured tracked property (default slug `website`, name `Website`) when configured
 - only after an explicit live property-scoped analytics grant, queue `sig_vid` and `sig_sid` cookies and inject the tracker into eligible successful `GET` HTML responses
 - suppress tracking and clear expired or withdrawn browser identifiers
 

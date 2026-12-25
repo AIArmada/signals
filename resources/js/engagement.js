@@ -20,6 +20,8 @@ export function createSignalsEngagement(options) {
   var mediaEnabled = options.media !== false;
   var outboundAndDownloadsEnabled = options.outboundAndDownloads !== false;
   var frictionEnabled = options.friction !== false;
+  var NON_FIELD_INPUT_TYPES = ['button', 'hidden', 'image', 'reset', 'submit'];
+  var FORM_FIELD_ROLES = ['checkbox', 'combobox', 'listbox', 'option', 'radio', 'searchbox', 'slider', 'spinbutton', 'switch', 'textbox'];
 
   function active() { return !stopped && options.enabled(); }
   function privateElement(element) {
@@ -202,9 +204,47 @@ export function createSignalsEngagement(options) {
       document.removeEventListener('ended', progress, true);
     }
   }
+  function disabledElement(element) {
+    return !!(
+      element.disabled === true ||
+      (element.hasAttribute && element.hasAttribute('disabled')) ||
+      (element.getAttribute && element.getAttribute('aria-disabled') === 'true') ||
+      (element.closest && element.closest('[aria-disabled="true"]')) ||
+      (element.matches && element.matches(':disabled'))
+    );
+  }
+  function formField(element) {
+    if (!element || element.nodeType !== 1 || !element.tagName || disabledElement(element)) return null;
+    var tag = String(element.tagName).toLowerCase();
+    if (tag === 'input') {
+      var type = String((element.getAttribute ? element.getAttribute('type') : '') || 'text').trim().toLowerCase();
+      return NON_FIELD_INPUT_TYPES.indexOf(type) === -1 ? element : null;
+    }
+    if (tag === 'select' || tag === 'textarea') return element;
+    if (tag === 'option') {
+      var select = element.closest && element.closest('select');
+      return select && !disabledElement(select) ? select : null;
+    }
+    var role = String((element.getAttribute ? element.getAttribute('role') : '') || '').trim().toLowerCase();
+    if (!role) return null;
+    var roles = role.split(/\s+/);
+    for (var i = 0; i < roles.length; i++) {
+      if (FORM_FIELD_ROLES.indexOf(roles[i]) !== -1) return element;
+    }
+    return null;
+  }
+  function formForField(field) {
+    if (typeof HTMLFormElement === 'function' && field.form instanceof HTMLFormElement) {
+      return marker(field.form, 'data-signal-form') ? field.form : null;
+    }
+    if (field.hasAttribute && field.hasAttribute('form')) return null;
+    return field.closest ? field.closest('form[data-signal-form]') : null;
+  }
   function focus(event) {
     if (!formsEnabled || !active() || privateElement(event.target)) return;
-    var form = event.target.closest('form[data-signal-form]');
+    var field = formField(event.target);
+    if (!field) return;
+    var form = formForField(field);
     if (form) start(form);
   }
   if (impressionsEnabled && typeof IntersectionObserver === 'function') {

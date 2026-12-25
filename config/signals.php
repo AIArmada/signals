@@ -519,8 +519,8 @@ return [
             ],
             'tracked_property' => [
                 'auto_create' => true,
-                'slug' => 'commerce-browser',
-                'name' => 'Commerce Browser',
+                'slug' => 'website',
+                'name' => 'Website',
             ],
             'identify' => [
                 'enabled' => false,
