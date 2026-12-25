@@ -34,7 +34,7 @@ final class LaravelPageSnapshotStorage implements PageSnapshotStorage
     /** @return list<string> */
     public function files(string $disk, string $directory): array
     {
-        return array_values(array_map('strval', Storage::disk($disk)->allFiles($directory)));
+        return array_map('strval', Storage::disk($disk)->allFiles($directory));
     }
 
     public function deleteDirectory(string $disk, string $directory): bool

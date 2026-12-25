@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Data;
 
+use AIArmada\Signals\Support\SignalCurrency;
+use AIArmada\Signals\Support\SignalRevenue;
+
 final readonly class TrustedSignalOutcomeData
 {
     /** @param array<string, mixed>|null $properties */
@@ -14,10 +17,10 @@ final readonly class TrustedSignalOutcomeData
         public string $eventName,
         public string $eventCategory,
         public string $idempotencyKey,
-        public string $transactionId,
+        public ?string $transactionId,
         public int $revenueMinor,
         public int $refundedMinor,
-        public string $currency,
+        public ?string $currency,
         public ?string $externalId,
         public ?string $anonymousId,
         public ?string $occurredAt,
@@ -35,10 +38,10 @@ final readonly class TrustedSignalOutcomeData
             eventName: (string) $payload['event_name'],
             eventCategory: (string) $payload['event_category'],
             idempotencyKey: (string) $payload['idempotency_key'],
-            transactionId: (string) $payload['transaction_id'],
-            revenueMinor: (int) $payload['revenue_minor'],
-            refundedMinor: (int) ($payload['refunded_minor'] ?? 0),
-            currency: mb_strtoupper((string) $payload['currency']),
+            transactionId: self::nullableString($payload['transaction_id'] ?? null),
+            revenueMinor: SignalRevenue::normalizeMinor($payload['revenue_minor'] ?? null),
+            refundedMinor: SignalRevenue::normalizeMinor($payload['refunded_minor'] ?? null),
+            currency: SignalCurrency::normalize($payload['currency'] ?? null),
             externalId: self::nullableString($payload['external_id'] ?? null),
             anonymousId: self::nullableString($payload['anonymous_id'] ?? null),
             occurredAt: self::nullableString($payload['occurred_at'] ?? null),
@@ -50,7 +53,10 @@ final readonly class TrustedSignalOutcomeData
     public function toEventPayload(): array
     {
         $properties = $this->properties ?? [];
-        $properties['transaction_id'] = $this->transactionId;
+
+        if ($this->transactionId !== null) {
+            $properties['transaction_id'] = $this->transactionId;
+        }
 
         return [
             'consent_token' => $this->consentToken,

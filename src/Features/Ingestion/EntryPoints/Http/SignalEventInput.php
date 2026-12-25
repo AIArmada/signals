@@ -6,8 +6,10 @@ namespace AIArmada\Signals\Features\Ingestion\EntryPoints\Http;
 
 use AIArmada\Signals\Data\TrustedSignalOutcomeData;
 use AIArmada\Signals\Support\EngagementTiming;
+use AIArmada\Signals\Support\SignalRevenue;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
 
 final class SignalEventInput
 {
@@ -87,17 +89,25 @@ final class SignalEventInput
             'event_name' => ['required', 'string', 'max:255'],
             'event_category' => ['required', 'string', 'max:100'],
             'idempotency_key' => ['required', 'string', 'max:255'],
-            'transaction_id' => ['required', 'string', 'max:255'],
-            'revenue_minor' => ['required', 'integer', 'min:0'],
-            'refunded_minor' => ['sometimes', 'integer', 'min:0'],
-            'currency' => ['required', 'string', 'size:3'],
+            'transaction_id' => ['nullable', 'string', 'max:255'],
+            'revenue_minor' => ['nullable'],
+            'refunded_minor' => ['nullable'],
+            'currency' => ['nullable', 'string', 'size:3'],
             'external_id' => ['nullable', 'string', 'max:255'],
             'anonymous_id' => ['nullable', 'string', 'max:255'],
             'occurred_at' => ['nullable', 'date'],
             'properties' => ['nullable', 'array'],
         ])->validate();
 
-        if ((int) ($payload['refunded_minor'] ?? 0) > 0 && ($payload['event_category'] !== 'refund' || (int) $payload['revenue_minor'] !== 0)) {
+        foreach (['revenue_minor', 'refunded_minor'] as $field) {
+            try {
+                $payload[$field] = SignalRevenue::normalizeMinor($payload[$field] ?? null);
+            } catch (InvalidArgumentException $exception) {
+                throw ValidationException::withMessages([$field => $exception->getMessage()]);
+            }
+        }
+
+        if ($payload['refunded_minor'] > 0 && ($payload['event_category'] !== 'refund' || $payload['revenue_minor'] !== 0)) {
             throw ValidationException::withMessages(['refunded_minor' => 'Refund amounts require a refund event with zero gross revenue.']);
         }
 

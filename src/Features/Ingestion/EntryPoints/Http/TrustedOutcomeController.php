@@ -7,6 +7,8 @@ namespace AIArmada\Signals\Features\Ingestion\EntryPoints\Http;
 use AIArmada\Signals\Features\Ingestion\Actions\IngestSignalEvent;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
 
 final readonly class TrustedOutcomeController
 {
@@ -20,7 +22,12 @@ final readonly class TrustedOutcomeController
         $data = SignalEventInput::trusted($request->all());
         $this->requestValidator->assertTrustedPayloadWithinLimits($request, $data->writeKey);
         $trackedProperty = $this->requestValidator->resolveTrustedProperty($data->writeKey);
-        $event = $this->ingestSignalEvent->handle($trackedProperty, $data->toEventPayload(), trusted: true);
+
+        try {
+            $event = $this->ingestSignalEvent->handle($trackedProperty, $data->toEventPayload(), trusted: true);
+        } catch (InvalidArgumentException $exception) {
+            throw ValidationException::withMessages(['payload' => $exception->getMessage()]);
+        }
 
         return response()->json([
             'status' => 'ok',
