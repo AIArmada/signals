@@ -60,6 +60,14 @@ final readonly class ManageSignalSubject implements SubjectAdministration
                 ->where('subject_hash', $this->consents->subjectHash($property->id, $subject))->sharedLock()->firstOrFail();
             $query = $model::query()->forOwner()->where('tracked_property_id', $property->id)
                 ->where('consent_id', $consent->id)->orderBy('id');
+
+            if ($model === SignalEvent::class) {
+                $query->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS);
+            }
+
+            if ($model === SignalInbox::class) {
+                $query->whereRaw("COALESCE(payload->>'event_name', '') NOT IN (?, ?)", SignalEvent::EXPERIENCE_RECORDING_EVENTS);
+            }
             if ($after !== null) {
                 $query->where('id', '>', $after);
             }

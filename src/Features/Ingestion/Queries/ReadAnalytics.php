@@ -73,14 +73,10 @@ final readonly class ReadAnalytics implements AnalyticsRead
             return $rollup;
         }
 
-        $clickHeatmap = in_array('heatmap_cell', $specification->dimensions, true);
-        $scrollDepth = in_array('scroll_depth', $specification->dimensions, true);
         $policy = $this->consent->policy($property?->id);
         $query = SignalEvent::query()->forOwner();
 
-        if (! $clickHeatmap && ! $scrollDepth) {
-            $query = $this->segments->applyToEventQuery($query, $specification->segmentId);
-        }
+        $query = $this->segments->applyToEventQuery($query, $specification->segmentId);
 
         if ($property !== null) {
             $query->where('tracked_property_id', $property->id);
@@ -129,61 +125,6 @@ final readonly class ReadAnalytics implements AnalyticsRead
 
         [$expression, $bindings] = $this->metric($specification, $property?->timezone);
         $base->selectRaw($expression . ' AS metric_value', $bindings);
-
-        if ($clickHeatmap) {
-            $event = new SignalEvent;
-            $grants = SignalConsent::query()->forOwner();
-            $grant = $grants->getModel();
-            $allowConsented = ! $policy->policyVersionInvalid && ! $policy->isHardDisabled(SignalPurpose::ExperienceRecording);
-            $allowExempt = ! $policy->policyVersionInvalid && $policy->policyFor(SignalPurpose::ExperienceRecording) === PurposePolicy::Exempt;
-            $grants->selectRaw('1')->where('status', 'granted')->where('expires_at', '>', CarbonImmutable::now())
-                ->whereColumn($grant->qualifyColumn('id'), $event->qualifyColumn('consent_id'))
-                ->whereColumn($grant->qualifyColumn('tracked_property_id'), $event->qualifyColumn('tracked_property_id'))
-                ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_type'), $event->qualifyColumn('owner_type')]))
-                ->whereRaw(new IdentifierExpression('%s IS NOT DISTINCT FROM %s', [$grant->qualifyColumn('owner_id'), $event->qualifyColumn('owner_id')]));
-
-            if (! $allowExempt) {
-                $grants->whereJsonContains('purposes', SignalPurpose::ExperienceRecording->value);
-            }
-
-            if ($policy->policyVersion !== null) {
-                $grants->where($grant->qualifyColumn('policy_version'), $policy->policyVersion);
-            }
-
-            $base->where(static function (Builder $branch) use ($event, $grants, $allowConsented, $allowExempt): void {
-                if (! $allowConsented && ! $allowExempt) {
-                    $branch->whereRaw('1 = 0');
-
-                    return;
-                }
-
-                if ($allowConsented) {
-                    $branch->where(static function (Builder $consented) use ($event, $grants): void {
-                        $consented->where($event->qualifyColumn('consent_basis'), ConsentBasis::Consent->value)
-                            ->whereExists($grants->toBase());
-                    });
-                }
-
-                if ($allowExempt) {
-                    $method = $allowConsented ? 'orWhere' : 'where';
-                    $branch->{$method}($event->qualifyColumn('consent_basis'), ConsentBasis::Exempt->value);
-                }
-            })->whereRaw("properties->>'heatmap_cell' IS NOT NULL");
-
-            if ($minCohortSize > 0 && ! $cohortSuppressionApplied) {
-                $base->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [$minCohortSize]);
-                $cohortSuppressionApplied = true;
-            }
-        }
-
-        if ($scrollDepth) {
-            $base->whereRaw("properties->>'depth_percent' IS NOT NULL");
-
-            if ($minCohortSize > 0 && ! $cohortSuppressionApplied) {
-                $base->havingRaw('COUNT(DISTINCT (' . ReportActor::COHORT_ACTOR_KEY . ')) >= ?', [$minCohortSize]);
-                $cohortSuppressionApplied = true;
-            }
-        }
 
         if (! $cohortSuppressionApplied && $specification->dimensions !== [] && $minCohortSize > 0) {
             $shouldSuppress = ReportingPrivacy::appliesToAllBreakdowns()
@@ -286,18 +227,6 @@ final readonly class ReadAnalytics implements AnalyticsRead
         }
 
         if ($this->projections->hasPendingDailyWorkInRange($property->id, $fromUtc, $untilUtc)) {
-            return null;
-        }
-
-        $experience = SignalEvent::query()->forOwner()
-            ->where('tracked_property_id', $property->id)
-            ->where('owner_type', $property->owner_type)->where('owner_id', $property->owner_id)
-            ->whereIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)
-            ->where('occurred_at', '>=', $fromUtc->toIso8601String())
-            ->where('occurred_at', '<', $untilUtc->toIso8601String())
-            ->exists();
-
-        if ($experience) {
             return null;
         }
 
@@ -417,10 +346,6 @@ final readonly class ReadAnalytics implements AnalyticsRead
             'medium' => 'medium',
             'campaign' => 'campaign',
             'currency' => 'currency',
-            'heatmap_cell' => "CASE WHEN event_name = 'custom.engagement.heatmap_click' THEN properties->>'heatmap_cell' END",
-            'scroll_depth' => "CASE WHEN event_name = 'custom.engagement.scroll' THEN properties->>'depth_percent' END",
-            'viewport_class' => "properties->>'viewport_class'",
-            'page_version' => "properties->>'page_version'",
             'metric_name' => "properties->>'metric_name'",
             'metric_unit' => "properties->>'metric_unit'",
             'release_version' => "properties->>'release_version'",

@@ -17,10 +17,12 @@ use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
+use AIArmada\Signals\Features\Ingestion\Support\HeatmapObservation;
 use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
 use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
 use AIArmada\Signals\Features\Ingestion\Support\SignalEventPropertyTypeInferrer;
 use AIArmada\Signals\Features\Ingestion\Support\SignalOwnershipGuard;
+use AIArmada\Signals\Features\Ingestion\Support\SpatialActorReference;
 use AIArmada\Signals\Features\Reporting\Api\RecordProjectionWork;
 use AIArmada\Signals\Support\DuplicateKeyViolation;
 use AIArmada\Signals\Support\RecordingTransaction;
@@ -109,8 +111,9 @@ final readonly class IngestSignalEvent
                     $acceptedKeys = $proof !== null && is_array($payload['marketing_property_keys'] ?? null)
                         ? array_values(array_filter($payload['marketing_property_keys'], 'is_string'))
                         : [];
-                    $payload = $this->prepare->restrict($payload, $grant, $ingestionSource, $acceptedKeys, $now, $policy);
-                    $eventBasis = in_array($payload['event_name'] ?? null, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)
+                    $payload = $this->prepare->restrict($payload, $grant, $ingestionSource, $acceptedKeys, $now, $policy, $lockedProperty);
+                    $spatial = HeatmapObservation::isExperienceEvent((string) ($payload['event_name'] ?? ''));
+                    $eventBasis = $spatial
                         ? $this->consent->evaluatePurpose($policy, SignalPurpose::ExperienceRecording, $grant, $now)
                         : $context->consentBasis();
 
@@ -121,8 +124,8 @@ final readonly class IngestSignalEvent
                     $properties = is_array($payload['properties'] ?? null) ? $payload['properties'] : null;
                     $properties = $properties === [] ? null : $properties;
                     $propertyTypes = $this->propertyTypeInferrer->infer($properties);
-                    $marketingKeys = $this->prepare->marketingKeys((string) $payload['event_name'], $properties ?? [], $acceptedKeys);
-                    $marketing = $this->consent->evaluatePurpose($policy, SignalPurpose::Marketing, $grant, $now) !== null;
+                    $marketingKeys = $spatial ? [] : $this->prepare->marketingKeys((string) $payload['event_name'], $properties ?? [], $acceptedKeys);
+                    $marketing = $spatial ? false : $this->consent->evaluatePurpose($policy, SignalPurpose::Marketing, $grant, $now) !== null;
 
                     return SignalOwnershipGuard::withVerifiedContext($context, function () use (
                         $context,
@@ -137,23 +140,31 @@ final readonly class IngestSignalEvent
                         $activeDuration,
                         $currency,
                         $proof,
+                        $grant,
                         $grantId,
+                        $spatial,
                         $eventBasis,
                         $properties,
                         $propertyTypes,
                         $marketingKeys,
                         $marketing,
                     ): SignalEvent {
-                        $identity = $this->resolveIdentity($trackedProperty, $payload, $occurredAt, $proof, $context);
+                        if ($spatial) {
+                            $reference = SpatialActorReference::resolve($trackedProperty, $grant, $payload);
+                            $identity = $reference['identity'];
+                            $session = $reference['session'];
+                        } else {
+                            $identity = $this->resolveIdentity($trackedProperty, $payload, $occurredAt, $proof, $context);
 
-                        if ($identity instanceof SignalIdentity) {
-                            $context->markVerifiedIdentity($identity->id);
-                        }
+                            if ($identity instanceof SignalIdentity) {
+                                $context->markVerifiedIdentity($identity->id);
+                            }
 
-                        $session = $this->resolveSession->handle($trackedProperty, $identity, $payload, $proof, $context);
+                            $session = $this->resolveSession->handle($trackedProperty, $identity, $payload, $proof, $context);
 
-                        if ($session instanceof SignalSession) {
-                            $context->markVerifiedSession($session->id);
+                            if ($session instanceof SignalSession) {
+                                $context->markVerifiedSession($session->id);
+                            }
                         }
 
                         $event = new SignalEvent([
@@ -178,7 +189,7 @@ final readonly class IngestSignalEvent
                             'term' => $marketing ? ($payload['term'] ?? ($payload['utm_term'] ?? $session?->utm_term)) : null,
                             'revenue_minor' => $revenueMinor,
                             'refunded_minor' => $refundedMinor,
-                            'active_duration_milliseconds' => $activeDuration,
+                            'active_duration_milliseconds' => $spatial ? 0 : $activeDuration,
                             'currency' => $currency,
                             'properties' => $properties,
                             'property_types' => $propertyTypes,
@@ -191,7 +202,7 @@ final readonly class IngestSignalEvent
                         $sessionDelta = 0;
                         $bouncedDelta = 0;
 
-                        if ($session instanceof SignalSession) {
+                        if (! $spatial && $session instanceof SignalSession) {
                             $wasBounced = ! $session->wasRecentlyCreated && $session->bounced_at !== null;
 
                             if ($session->ended_at === null || $occurredAt->greaterThanOrEqualTo($session->ended_at)) {
@@ -219,11 +230,7 @@ final readonly class IngestSignalEvent
                             }
                         }
 
-                        $skipProjection = in_array($event->event_name, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)
-                            && $sessionDelta === 0
-                            && $bouncedDelta === 0;
-
-                        if (! $skipProjection) {
+                        if (! $spatial) {
                             app(RecordProjectionWork::class)->append(
                                 $event->id,
                                 $trackedProperty->id,
@@ -265,7 +272,7 @@ final readonly class IngestSignalEvent
             }));
         }
 
-        if (! $event->wasRecentlyCreated || ! (bool) config('signals.features.alerts.evaluate_on_ingest.enabled', false)) {
+        if (! $event->wasRecentlyCreated || HeatmapObservation::isExperienceEvent((string) $event->event_name) || ! (bool) config('signals.features.alerts.evaluate_on_ingest.enabled', false)) {
             return $event;
         }
 

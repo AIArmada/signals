@@ -5,6 +5,13 @@
     return;
   }
 
+  if (
+    window.__SIGNALS_SNAPSHOT__ ||
+    (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.signalsSnapshot === '1')
+  ) {
+    return;
+  }
+
   var writeKey = script.dataset.writeKey;
   var identifierStrategy = script.dataset.identifierStrategy || 'cookie';
   var isStateless = identifierStrategy === 'stateless';
@@ -63,6 +70,7 @@
   var scrollDepth = 0;
   var finalizePerformance = function () {};
   var engagement = null;
+  var heatmaps = null;
   var heatmapsAvailable = script.dataset.heatmapsAvailable === 'true';
   var geolocationAvailable = script.dataset.geolocationAvailable === 'true';
   var identifyAvailable = script.dataset.identifyAvailable === 'true';
@@ -149,8 +157,6 @@
   var heartbeatTimer = null;
   var scrollListening = false;
   var scrollScheduled = false;
-  var cachedHeatmapPage;
-  var heatmapClickHandler = null;
   var clickHandlers = [];
   var activeClickRules = [];
   var pageRegexes = new WeakMap();
@@ -194,7 +200,7 @@
     enableGeolocation = false;
     stopHeartbeat();
     detachScroll();
-    uninstallHeatmaps();
+    stopHeatmaps();
     if (transport) transport.clear();
     if (engagement) {
       engagement.stop();
@@ -288,6 +294,7 @@
   __SIGNALS_TRANSPORT__
   __SIGNALS_PERFORMANCE__
   __SIGNALS_ENGAGEMENT__
+  __SIGNALS_HEATMAPS__
 
   function createTransport() {
     return createSignalsTransport({
@@ -382,7 +389,7 @@
       engagement.stop();
       engagement = null;
     }
-    uninstallHeatmaps();
+    stopHeatmaps();
     stopHeartbeat();
     detachScroll();
     lastUrl = null;
@@ -563,6 +570,7 @@
 
     flushActive();
     if (engagement) engagement.pageChanged();
+    if (heatmaps) heatmaps.pageChanged();
     lastUrl = window.location.origin + window.location.pathname;
     resetScrollTracking();
     var event = payload();
@@ -1171,13 +1179,13 @@
   }
 
   function scrollTrackersComplete() {
-    return !engagementEnabled || !scrollEnabled || scrollDepth >= maxScrollThreshold;
+    return (!engagementEnabled || !scrollEnabled || scrollDepth >= maxScrollThreshold) && (!heatmaps || !heatmaps.isActive());
   }
 
   function scrollTrackerActive() {
     if (!enabled) return false;
-    if (!engagementEnabled || !scrollEnabled) return false;
-    return !scrollTrackersComplete();
+    if (engagementEnabled && scrollEnabled && scrollDepth < maxScrollThreshold) return true;
+    return !!(heatmaps && heatmaps.isActive());
   }
 
   function attachScroll() {
@@ -1192,16 +1200,8 @@
     window.removeEventListener('scroll', onScroll, { passive: true });
   }
 
-  function heatmapPageElement() {
-    if (cachedHeatmapPage === undefined || (cachedHeatmapPage !== null && !cachedHeatmapPage.isConnected)) {
-      cachedHeatmapPage = document.querySelector('[data-signals-heatmap-version]') || null;
-    }
-    return cachedHeatmapPage;
-  }
-
   function resetScrollTracking() {
     scrollDepth = 0;
-    cachedHeatmapPage = undefined;
     attachScroll();
   }
 
@@ -1213,34 +1213,20 @@
       if (!enabled) return;
       if (engagementEnabled && scrollEnabled && scrollDepth < maxScrollThreshold) {
         var root = document.documentElement;
-        var percent = null;
-        var scrollContext = null;
-        var page = heatmapPageElement();
-        if (page && !page.closest('[data-signal-private]')) {
-          var version = page.dataset.signalsHeatmapVersion;
-          if (/^[A-Za-z0-9._-]{1,64}$/.test(version || '')) {
-            var bounds = page.getBoundingClientRect();
-            if (bounds.height > window.innerHeight) {
-              percent = Math.max(0, Math.min(100, Math.floor((window.innerHeight - bounds.top) / bounds.height * 100)));
-              scrollContext = { viewport_class: window.innerWidth < 768 ? 'mobile' : 'desktop', page_version: version };
-            }
-          }
-        }
-        if (percent === null && root.scrollHeight > window.innerHeight) {
-          percent = Math.min(100, Math.floor((window.scrollY + window.innerHeight) * 100 / root.scrollHeight));
-        }
-        if (percent !== null) {
+        if (root.scrollHeight > window.innerHeight) {
+          var percent = Math.min(100, Math.floor((window.scrollY + window.innerHeight) * 100 / root.scrollHeight));
           scrollThresholds.forEach(function (threshold) {
             if (threshold > scrollDepth && percent >= threshold) {
               scrollDepth = threshold;
               track(Object.assign(currentTrackingContext(), {
                 event_name: 'custom.engagement.scroll', event_category: 'engagement',
-                properties: Object.assign({ depth_percent: threshold }, scrollContext)
+                properties: { depth_percent: threshold }
               }));
             }
           });
         }
       }
+      if (heatmaps) heatmaps.onScroll();
       if (scrollTrackersComplete()) detachScroll();
     });
   }
@@ -1271,31 +1257,47 @@
     attachScroll();
   }
 
-  function uninstallHeatmaps() {
-    if (heatmapClickHandler) {
-      removeClickHandler(heatmapClickHandler);
-      heatmapClickHandler = null;
+  function stopHeatmaps() {
+    if (heatmaps) {
+      heatmaps.stop();
+      heatmaps = null;
+    }
+  }
+
+  function parseHeatmapConfig() {
+    if (!script.dataset.heatmapConfig) return null;
+
+    try {
+      var parsed = JSON.parse(script.dataset.heatmapConfig);
+
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch (error) {
+      return null;
     }
   }
 
   function installHeatmaps() {
-    uninstallHeatmaps();
-    if (!enabled || !heatmapsEnabled) return;
-    heatmapClickHandler = function (event) {
-      if (!enabled || !(event.target instanceof Element) || !event.isTrusted || event.button !== 0) return;
-      if (event.target.closest('form,input,textarea,select,option,[contenteditable],[data-signal-private]')) return;
-      var page = heatmapPageElement();
-      if (!page || !page.contains(event.target)) return;
-      var version = page.dataset.signalsHeatmapVersion;
-      if (!/^[A-Za-z0-9._-]{1,64}$/.test(version || '') || window.innerWidth <= 0 || window.innerHeight <= 0) return;
-      var x = Math.max(0, Math.min(9, Math.floor(event.clientX * 10 / window.innerWidth)));
-      var y = Math.max(0, Math.min(9, Math.floor(event.clientY * 10 / window.innerHeight)));
-      track(Object.assign(currentTrackingContext(), {
-        event_name: 'custom.engagement.heatmap_click', event_category: 'engagement',
-        properties: { heatmap_cell: y * 10 + x, viewport_class: window.innerWidth < 768 ? 'mobile' : 'desktop', page_version: version }
-      }));
-    };
-    addClickHandler(heatmapClickHandler);
+    stopHeatmaps();
+    if (!heatmapsEnabled || !enabled) return;
+    var config = parseHeatmapConfig();
+    if (!config) return;
+    heatmaps = createSignalsHeatmaps({
+      config: config,
+      samplingKey: writeKey,
+      enabled: function () { return enabled && heatmapsEnabled; },
+      track: function (name, properties, path) {
+        if (!enabled) return;
+        track({
+          event_name: name,
+          event_category: 'engagement',
+          path: typeof path === 'string' && path.length > 0 ? path : window.location.pathname,
+          occurred_at: new Date().toISOString(),
+          properties: properties
+        });
+      },
+      now: function () { return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now(); }
+    });
+    if (heatmaps && heatmaps.isActive()) attachScroll();
   }
 
   function installPerformance() {
@@ -1380,6 +1382,7 @@
   document.addEventListener('visibilitychange', function () {
     if (document.visibilityState !== 'visible') {
       finalizePerformance();
+      if (heatmaps) heatmaps.onHidden();
       flushActive();
       activeSince = null;
       if (enabled && transport) transport.flush(true);
@@ -1390,6 +1393,7 @@
 
   window.addEventListener('pagehide', function () {
     if (engagement) engagement.abandon();
+    if (heatmaps) heatmaps.onPageHide();
     finalizePerformance();
     flushActive();
     activeSince = null;
@@ -1402,8 +1406,12 @@
     attachScroll();
     if (lastUrl !== window.location.origin + window.location.pathname) {
       sendPageView();
-    } else if (activeContext) {
-      activeContext = currentTrackingContext();
+    } else {
+      if (activeContext) {
+        activeContext = currentTrackingContext();
+      }
+      if (heatmaps) heatmaps.pageChanged();
+      attachScroll();
     }
   });
 
@@ -1435,6 +1443,9 @@
   }
   installInteractionTracking();
   installInlineAttributeTracking();
+  addClickHandler(function (event) {
+    if (heatmaps) heatmaps.handleClick(event);
+  });
   document.addEventListener('click', dispatchClick, true);
   if (enabled) {
     setTimeout(captureGeolocation, 500);

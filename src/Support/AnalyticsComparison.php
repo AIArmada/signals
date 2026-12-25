@@ -18,7 +18,7 @@ final class AnalyticsComparison
         if (isset($current['error']) || isset($previous['error']) || $current['truncated'] || $previous['truncated']
             || $current['currency'] !== $previous['currency']
             || ! in_array($query->metric, ['count', 'conversions', 'sum'], true)
-            || array_intersect($query->dimensions, [...AnalyticsQuery::PRECISE_GEOGRAPHY, 'heatmap_cell', 'scroll_depth']) !== []
+            || array_intersect($query->dimensions, AnalyticsQuery::PRECISE_GEOGRAPHY) !== []
             || ($query->metric === 'sum' && ! in_array($query->field, AnalyticsQuery::NUMERIC_FIELDS, true))
             || (in_array($query->field, ['revenue_minor', 'refunded_minor', 'net_revenue_minor'], true) && $current['currency'] === null)) {
             return null;

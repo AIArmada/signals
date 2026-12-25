@@ -73,6 +73,24 @@ You can also pass overrides:
 
 Signals only renders tracker markup when browser integration is enabled, it resolves a tracked property for the current owner / explicit global context, and the subject has a live analytics grant. Enabling an integration does not grant consent.
 
+## 5a. Visual heatmap snapshots (optional)
+
+Visual heatmaps are disabled by default. Enable `signals.integrations.browser.heatmaps.enabled` and register exact approved public pages in `signals.integrations.browser.heatmaps.pages`. Collection follows the resolved privacy policy: `signals.features.privacy.purposes.experience_recording = 'exempt'` (with `analytics` `'anonymous'` or `'exempt'`) enables consent-free heatmaps; a `'required'` purpose instead needs a live `experience_recording` grant, and `browser_signals` GPC/DNT modes apply through the policy engine (see [Visual Heatmaps](09-visual-heatmaps.md)). Baseline screenshots are optional per page; observations without a ready snapshot still surface as background-pending/missing/failed states.
+
+Snapshot rendering is isolated from PHP and from the tracker bundle:
+
+- Install Playwright and a Chromium binary on the snapshot worker hosts (the Signals package does not require Browsershot or a Playwright PHP dependency). Provide fonts used by approved pages; rendering uses locale `en-US`, timezone `UTC`, reduced motion, DPR 1 and canonical viewports mobile 390×844, tablet 820×1180, desktop 1440×900, wide 1920×1080.
+- Configure a private filesystem disk in `signals.integrations.browser.heatmaps.snapshots.disk`, plus `node_binary` and optional `renderer_path`. The default renderer is `packages/signals/resources/js/render-page-snapshot.mjs`. The renderer process environment retains only `signals.integrations.browser.heatmaps.snapshots.node_env` — `PATH` (`SIGNALS_SNAPSHOT_PATH`, default `/usr/local/bin:/usr/bin:/bin`), `HOME` (`SIGNALS_SNAPSHOT_HOME`, default `env('HOME')`), `NODE_PATH` (`SIGNALS_SNAPSHOT_NODE_PATH`), and `PLAYWRIGHT_BROWSERS_PATH` (`SIGNALS_SNAPSHOT_BROWSERS_PATH`, default `env('PLAYWRIGHT_BROWSERS_PATH')`), plus `LANG=C.UTF-8`; the driver scrubs inherited worker variables and never exposes their values. See [Configuration](03-configuration.md).
+- PHP validates approved HTTPS origins through `PublicHttpUrlGuard`, pins a single validated public IP through a host resolver (`MAP * ~NOTFOUND`, bracketed IPv6), enables the Chromium sandbox, routes Chromium and response-fetching route handlers through a localhost-only validated egress proxy that tunnels only the approved host/standard port to that pinned public IP, rejects every 3xx redirect on every response via `route.fetch({ maxRedirects: 0 })`, shares one preflight/subprocess deadline that reserves job budget for validation and publication, and verifies the rendered marker/version. The renderer allows only `GET`/`HEAD` (same-origin `fetch`/XHR `GET`/`HEAD` except blocked first-party Signals/analytics/collect/tracker paths; `data:` URLs only for image/font/stylesheet), blocks cross-origin assets, service workers, downloads, popups, websockets and sensitive media, uses a fresh ephemeral context without cookies or credentials, exits immediately when the snapshot flag is present (and the server renderer suppresses `data-enable-heatmaps` under GPC/DNT), masks `img`/`picture`/`svg`/`object`/`embed`, private nodes and media while preserving dimensions, clears `background-image` and form values/placeholders, removes transient dialogs before collecting element bounds, works to bounded 5s load / 3s font deadlines, and stores only a PNG-MIME-validated screenshot and numeric approved-element rectangles.
+- Run a dedicated queue worker for the `signals-snapshots` queue (`snapshots.timeout_seconds` valid range 5–60 seconds; Horizon supervisor concurrency 1, timeout 85 seconds; job timeout 75 seconds, Redis `retry_after >= 100` seconds, three attempts with backoff 30/120/600 seconds). Do not run Chromium from web requests or ingestion.
+- Run `php artisan signals:capture-page-snapshots --limit=50` during deployment to prewarm approved pages and refresh snapshots near expiry; it counts actual capture dispatches and skips rows pending deletion. Run `php artisan signals:cleanup-page-snapshots --limit=100` every five minutes for expired snapshots, deleted-property rows, terminal failed artifacts and superseded attempt files; cleanup revalidates locked ready rows before orphan deletion.
+- Snapshot files remain private; the Filament adapter serves them through short-lived signed same-origin URLs inside the authenticated Filament panel and tenant middleware boundary after authentication, `signal-report.view`, owner/property and live property/policy checks, and the route fails closed when the Heatmaps UI or the Signals heatmaps integration is disabled. Capture/retry requires `signal-report.heatmap.capture`; a Filament retry clears cached page state.
+
+```php
+// signals.retention.days
+'page_snapshots' => 90,
+```
+
 ## 6. Schedule commands
 
 ```php
@@ -84,12 +102,13 @@ protected function schedule(Schedule $schedule): void
     $schedule->command('signals:process-projections')->everyMinute();
     $schedule->command('signals:process-report-exports')->everyMinute();
     $schedule->command('signals:cleanup-report-export-artifacts')->everyFiveMinutes()->withoutOverlapping();
+    $schedule->command('signals:cleanup-page-snapshots --limit=100')->everyFiveMinutes()->withoutOverlapping();
     $schedule->command('signals:prune')->daily();
     $schedule->command('signals:process-alerts')->everyFifteenMinutes();
 }
 ```
 
-If you enable reverse geocoding with `signals.features.geolocation.reverse_geocode.async = true` or on-ingest alert evaluation with queuing enabled, make sure your queue worker is also running.
+If you enable reverse geocoding with `signals.features.geolocation.reverse_geocode.async = true`, on-ingest alert evaluation with queuing enabled, or page snapshot capture, make sure the matching queue worker is also running.
 
 ## 7. Native SDK distribution
 

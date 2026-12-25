@@ -6,6 +6,7 @@ namespace AIArmada\Signals\Features\Ingestion\Support;
 
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
 
 final readonly class BrowserPayloadPolicy
 {
@@ -31,6 +32,12 @@ final readonly class BrowserPayloadPolicy
     /** @param array<array-key, mixed> $payload */
     public function assertEvent(string $eventName, array $payload): void
     {
+        try {
+            HeatmapObservation::assertEventName($eventName);
+        } catch (InvalidArgumentException $exception) {
+            throw ValidationException::withMessages(['event_name' => $exception->getMessage()]);
+        }
+
         $this->assertBrowserEventAllowed($eventName);
         $this->assertNoTrustedFields($payload);
     }

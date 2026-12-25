@@ -12,7 +12,7 @@ final readonly class AnalyticsQuery
 {
     public const array METRICS = ['count', 'visitors', 'sessions', 'conversions', 'conversion_rate', 'event_ratio', 'frequency', 'dau_wau', 'dau_mau', 'distinct', 'sum', 'avg', 'min', 'max', 'median', 'percentile'];
 
-    public const array DIMENSIONS = ['day', 'event_name', 'event_category', 'tracked_property_id', 'path', 'source', 'medium', 'campaign', 'currency', 'heatmap_cell', 'scroll_depth', 'viewport_class', 'page_version', 'metric_name', 'metric_unit', 'release_version', 'client_origin', 'client_platform', 'client_family', 'client_transport', 'app_version', 'app_build', 'screen', 'network_type', 'interaction_key', 'error_kind', 'approximate_country', 'country_source', 'resolved_country', 'region', 'city', 'device_type', 'browser', 'os'];
+    public const array DIMENSIONS = ['day', 'event_name', 'event_category', 'tracked_property_id', 'path', 'source', 'medium', 'campaign', 'currency', 'metric_name', 'metric_unit', 'release_version', 'client_origin', 'client_platform', 'client_family', 'client_transport', 'app_version', 'app_build', 'screen', 'network_type', 'interaction_key', 'error_kind', 'approximate_country', 'country_source', 'resolved_country', 'region', 'city', 'device_type', 'browser', 'os'];
 
     public const array PRECISE_GEOGRAPHY = ['resolved_country', 'region', 'city'];
 
@@ -93,8 +93,6 @@ final readonly class AnalyticsQuery
         $this->dimensions = $dimensions;
         $this->conditions = $conditions;
 
-        self::validateHeatmap($propertyId, $segmentId, $metric, $eventNames, $dimensions, $conditions);
-
         if (array_intersect($dimensions, self::PRECISE_GEOGRAPHY) !== [] && ($propertyId === null || $segmentId !== null || $conditions !== [] || $eventNames !== [] || array_diff($dimensions, self::PRECISE_GEOGRAPHY) !== [] || ! in_array($metric, ['count', 'sessions', 'visitors'], true))) {
             throw new InvalidArgumentException('Resolved geography requires one property, only geographic dimensions, and count, sessions or visitors without additional filters.');
         }
@@ -114,7 +112,7 @@ final readonly class AnalyticsQuery
         }
 
         if ($metric === 'distinct') {
-            if ($field === null || in_array($field, ['day', 'heatmap_cell', 'scroll_depth', ...self::PRECISE_GEOGRAPHY], true) || in_array($field, self::DIMENSIONS, true) === false) {
+            if ($field === null || in_array($field, ['day', ...self::PRECISE_GEOGRAPHY], true) || in_array($field, self::DIMENSIONS, true) === false) {
                 throw new InvalidArgumentException('Distinct requires an allowed event dimension.');
             }
         } elseif (in_array($metric, ['sum', 'avg', 'min', 'max', 'median', 'percentile'], true)) {
@@ -131,33 +129,10 @@ final readonly class AnalyticsQuery
         }
     }
 
-    /**
-     * @param  list<string>  $eventNames
-     * @param  list<string>  $dimensions
-     * @param  list<array{field: string, operator: string, value: string}>  $conditions
-     */
-    private static function validateHeatmap(?string $propertyId, ?string $segmentId, string $metric, array $eventNames, array $dimensions, array $conditions): void
-    {
-        if (in_array('heatmap_cell', $dimensions, true) || in_array('scroll_depth', $dimensions, true)) {
-            $scroll = in_array('scroll_depth', $dimensions, true);
-            $required = ['path', 'properties.viewport_class', 'properties.page_version'];
-
-            foreach ($conditions as $condition) {
-                if ($condition['operator'] === 'equals') {
-                    $required = array_values(array_diff($required, [$condition['field']]));
-                }
-            }
-
-            if ($propertyId === null || $segmentId !== null || $metric !== ($scroll ? 'sessions' : 'count') || $eventNames !== [$scroll ? 'custom.engagement.scroll' : 'custom.engagement.heatmap_click'] || $dimensions !== [$scroll ? 'scroll_depth' : 'heatmap_cell'] || count($conditions) !== 3 || $required !== []) {
-                throw new InvalidArgumentException('Heatmaps require one property, the corresponding event and metric, exact path, viewport and page-version filters, and no segment.');
-            }
-        }
-    }
-
     public function assertExportable(): void
     {
-        if ($this->propertyId === null || array_intersect($this->dimensions, [...self::PRECISE_GEOGRAPHY, 'heatmap_cell', 'scroll_depth']) !== []) {
-            throw new InvalidArgumentException('Asynchronous exports require one property and exclude experience recording and resolved geography.');
+        if ($this->propertyId === null || array_intersect($this->dimensions, self::PRECISE_GEOGRAPHY) !== []) {
+            throw new InvalidArgumentException('Asynchronous exports require one property and exclude resolved geography.');
         }
     }
 

@@ -18,6 +18,7 @@ final readonly class CleanUpTrackedProperty
     public function __construct(
         private DetachPropertyReports $reports,
         private DetachPropertyAlerts $alerts,
+        private CleanUpPageSnapshots $pageSnapshots,
     ) {}
 
     public function handle(TrackedProperty $property): void
@@ -63,6 +64,7 @@ final readonly class CleanUpTrackedProperty
 
             $this->reports->detach($id);
             $this->alerts->detach($id);
+            $this->pageSnapshots->scheduleForProperty($id);
             SignalInbox::query()->forOwner()->where('tracked_property_id', $id)->delete();
             $property->identities()->delete();
             $property->sessions()->delete();

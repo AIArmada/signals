@@ -115,6 +115,22 @@ final class SignalSegmentReportFilter
         ];
     }
 
+    public function cohortMembershipQuery(?string $signalSegmentId, ?string $trackedPropertyId = null): ?QueryBuilder
+    {
+        $segment = $this->configuration->segment($signalSegmentId);
+
+        if ($segment === null || $segment->membershipType !== 'cohort') {
+            return null;
+        }
+
+        $matching = $this->matchingQuery($segment, $trackedPropertyId);
+
+        return $matching->newQuery()
+            ->fromSub($matching, 'cohort_member')
+            ->select(['cohort_member.tracked_property_id', 'cohort_member.owner_type', 'cohort_member.owner_id', 'cohort_member.consent_id', 'cohort_member.actor_kind', 'cohort_member.actor_id'])
+            ->distinct();
+    }
+
     private function matchingQuery(SegmentDefinition $segment, ?string $trackedPropertyId = null): QueryBuilder
     {
         $now = CarbonImmutable::now()->utc();

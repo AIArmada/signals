@@ -22,6 +22,7 @@ use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
 use AIArmada\Signals\Features\Ingestion\Queries\CrossTenantQuery;
 use AIArmada\Signals\Features\Ingestion\Queries\ReadSignalConsent;
 use AIArmada\Signals\Features\Ingestion\Support\ConsentProof;
+use AIArmada\Signals\Features\Ingestion\Support\HeatmapObservation;
 use AIArmada\Signals\Features\Ingestion\Support\HttpRequestSessionMetadata;
 use AIArmada\Signals\Features\Ingestion\Support\LockedSignalContext;
 use AIArmada\Signals\Features\Ingestion\Support\PrepareSignalEvent;
@@ -672,7 +673,7 @@ final readonly class ProcessSignalInbox
         $now = CarbonImmutable::now();
         $nowIso = $now->toIso8601String();
         $policy = $this->consent->policy((string) $property->id);
-        /** @var list<array{row: SignalInbox, grant: SignalConsent|null, consentBasis: ConsentBasis, eventBasis: ConsentBasis, payload: array<string, mixed>, ingestionSource: string, sourceEventId: ?string, idempotencyKey: ?string, occurredAt: CarbonImmutable, properties: array<string, mixed>|null, propertyTypes: array<string, mixed>|null, marketingKeys: list<string>, marketing: bool, linked: bool, revenueMinor: int, refundedMinor: int, activeDuration: int, currency: string, seenAt: CarbonImmutable, traits: array<string, mixed>|null, sessionIdentifier: ?string}> $staged */
+        /** @var list<array{row: SignalInbox, spatial: bool, grant: SignalConsent|null, consentBasis: ConsentBasis, eventBasis: ConsentBasis, payload: array<string, mixed>, ingestionSource: string, sourceEventId: ?string, idempotencyKey: ?string, occurredAt: CarbonImmutable, properties: array<string, mixed>|null, propertyTypes: array<string, mixed>|null, marketingKeys: list<string>, marketing: bool, linked: bool, revenueMinor: int, refundedMinor: int, activeDuration: int, currency: string, seenAt: CarbonImmutable, traits: array<string, mixed>|null, sessionIdentifier: ?string}> $staged */
         $staged = [];
         $neededConsentIds = [];
         $includeNullConsent = false;
@@ -730,8 +731,9 @@ final readonly class ProcessSignalInbox
                 $acceptedKeys = is_array($prepared['payload']['marketing_property_keys'] ?? null)
                     ? array_values(array_filter($prepared['payload']['marketing_property_keys'], 'is_string'))
                     : [];
-                $restricted = $this->prepare->restrict($prepared['payload'], $grant, $ingestionSource, $acceptedKeys, $now, $policy);
-                $eventBasis = in_array($restricted['event_name'] ?? null, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)
+                $restricted = $this->prepare->restrict($prepared['payload'], $grant, $ingestionSource, $acceptedKeys, $now, $policy, $lockedProperty);
+                $spatial = HeatmapObservation::isExperienceEvent((string) ($restricted['event_name'] ?? ''));
+                $eventBasis = $spatial
                     ? $this->consent->evaluatePurpose($policy, SignalPurpose::ExperienceRecording, $grant, $now)
                     : $consentBasis;
 
@@ -742,9 +744,9 @@ final readonly class ProcessSignalInbox
                 $properties = is_array($restricted['properties'] ?? null) ? $restricted['properties'] : null;
                 $properties = $properties === [] ? null : $properties;
                 $propertyTypes = $this->propertyTypeInferrer->infer($properties);
-                $marketingKeys = $this->prepare->marketingKeys((string) $restricted['event_name'], $properties ?? [], $acceptedKeys);
-                $marketing = $this->consent->evaluatePurpose($policy, SignalPurpose::Marketing, $grant, $now) !== null;
-                $linked = $this->consent->evaluatePurpose($policy, SignalPurpose::IdentityLinkage, $grant, $now) !== null;
+                $marketingKeys = $spatial ? [] : $this->prepare->marketingKeys((string) $restricted['event_name'], $properties ?? [], $acceptedKeys);
+                $marketing = $spatial ? false : $this->consent->evaluatePurpose($policy, SignalPurpose::Marketing, $grant, $now) !== null;
+                $linked = $spatial ? false : $this->consent->evaluatePurpose($policy, SignalPurpose::IdentityLinkage, $grant, $now) !== null;
 
                 $eventCategory = (string) ($restricted['event_category'] ?? 'custom');
                 $currency = SignalOwnershipGuard::normalizeEventCurrency(
@@ -795,6 +797,7 @@ final readonly class ProcessSignalInbox
 
                 $staged[] = [
                     'row' => $row,
+                    'spatial' => $spatial,
                     'grant' => $grant,
                     'consentBasis' => $consentBasis,
                     'eventBasis' => $eventBasis,
@@ -847,7 +850,7 @@ final readonly class ProcessSignalInbox
         $sessionsWithStagedNonHeartbeat = [];
 
         foreach ($staged as $item) {
-            if ($item['sessionIdentifier'] === null || ($item['payload']['event_name'] ?? null) === 'custom.engagement.active') {
+            if ($item['spatial'] || $item['sessionIdentifier'] === null || ($item['payload']['event_name'] ?? null) === 'custom.engagement.active') {
                 continue;
             }
 
@@ -885,35 +888,19 @@ final readonly class ProcessSignalInbox
         $sessionIdByRow = [];
         $eventRows = [];
         $projectionItems = [];
-        /** @var array<string, true> $heatmapEventIds */
-        $heatmapEventIds = [];
+        $orderedStaged = [
+            ...array_values(array_filter($staged, static fn (array $item): bool => ! $item['spatial'])),
+            ...array_values(array_filter($staged, static fn (array $item): bool => $item['spatial'])),
+        ];
 
-        foreach ($staged as $item) {
+        foreach ($orderedStaged as $item) {
             $row = $item['row'];
             $grant = $item['grant'];
             $payload = $item['payload'];
+            $spatial = $item['spatial'];
 
             try {
                 $consentKey = $grant === null ? '' : $grant->id;
-                $existingSession = $item['sessionIdentifier'] === null ? null : ($sessionPool['by_key'][$consentKey . "\0" . $item['sessionIdentifier']] ?? null);
-                $requiredIdentity = $existingSession === null ? null : ($sessionPool['by_id'][$existingSession]['signal_identity_id'] ?? null);
-                $identityId = $this->resolveStagedIdentity(
-                    $property,
-                    $grant,
-                    $item['consentBasis'],
-                    $payload,
-                    $item['traits'],
-                    $item['seenAt'],
-                    $item['linked'],
-                    $item['marketing'],
-                    $now,
-                    $identityPool,
-                    $externalClaims,
-                    $coldIdentities,
-                    $dirtyIdentities,
-                    is_string($requiredIdentity) ? $requiredIdentity : null,
-                );
-                $identityIdByRow[$row->id] = $identityId;
                 $eventId = (string) Str::uuid7();
                 $eventName = (string) $payload['event_name'];
                 $eventCategory = (string) ($payload['event_category'] ?? 'custom');
@@ -924,74 +911,119 @@ final readonly class ProcessSignalInbox
                 $sessionDelta = 0;
                 $bouncedDelta = 0;
 
-                if ($item['sessionIdentifier'] !== null) {
-                    [$sessionId, $sessionCreatedNow] = $this->resolveStagedSession(
+                if ($spatial) {
+                    $anonymousId = SignalIdentifier::normalize($payload['anonymous_id'] ?? null);
+                    $identityId = $anonymousId === null
+                        ? null
+                        : ($identityPool['by_anonymous'][$consentKey . "\0" . $anonymousId] ?? null);
+                    $sessionId = $item['sessionIdentifier'] === null
+                        ? null
+                        : ($sessionPool['by_key'][$consentKey . "\0" . $item['sessionIdentifier']] ?? null);
+                    $sessionIdentity = $sessionId === null ? null : ($sessionPool['by_id'][$sessionId]['signal_identity_id'] ?? null);
+
+                    if (is_string($sessionIdentity) && $sessionIdentity !== '') {
+                        if ($identityId !== null && $identityId !== $sessionIdentity) {
+                            throw new SignalConsentDenied;
+                        }
+
+                        $identityId ??= $sessionIdentity;
+                    }
+
+                    $identityIdByRow[$row->id] = $identityId;
+                    if ($sessionId !== null) {
+                        $sessionIdByRow[$row->id] = $sessionId;
+                    }
+                    $sessionState = $sessionId === null ? null : $sessionPool['by_id'][$sessionId];
+                } else {
+                    $existingSession = $item['sessionIdentifier'] === null ? null : ($sessionPool['by_key'][$consentKey . "\0" . $item['sessionIdentifier']] ?? null);
+                    $requiredIdentity = $existingSession === null ? null : ($sessionPool['by_id'][$existingSession]['signal_identity_id'] ?? null);
+                    $identityId = $this->resolveStagedIdentity(
                         $property,
                         $grant,
                         $item['consentBasis'],
-                        $identityId,
                         $payload,
-                        $item['sessionIdentifier'],
-                        $item['occurredAt'],
-                        $eventCategory,
-                        $item['activeDuration'],
+                        $item['traits'],
+                        $item['seenAt'],
+                        $item['linked'],
                         $item['marketing'],
                         $now,
-                        $sessionPool,
-                        $coldSessions,
-                        $coldSessionMeta,
-                        $dirtySessions,
+                        $identityPool,
+                        $externalClaims,
+                        $coldIdentities,
+                        $dirtyIdentities,
+                        is_string($requiredIdentity) ? $requiredIdentity : null,
                     );
-                    $sessionIdByRow[$row->id] = $sessionId;
-                    $sessionWasBounced = ! $sessionCreatedNow && $sessionPool['by_id'][$sessionId]['bounced_at'] !== null;
-                }
+                    $identityIdByRow[$row->id] = $identityId;
 
-                if ($sessionId !== null) {
-                    $sessionState = $sessionPool['by_id'][$sessionId];
-                    $isNonHeartbeat = $eventName !== 'custom.engagement.active';
-
-                    if ($sessionCreatedNow) {
-                        if ($isNonHeartbeat) {
-                            $sessionsWithPriorNonHeartbeat[$sessionId] = true;
-                        }
-
-                        $sessionDelta = 1;
-                        $bouncedDelta = $sessionState['bounced_at'] !== null ? 1 : 0;
-                    } else {
-                        /** @var CarbonImmutable $startedAt */
-                        $startedAt = $sessionState['started_at'];
-                        /** @var CarbonImmutable|null $endedAt */
-                        $endedAt = $sessionState['ended_at'];
-
-                        if ($endedAt === null || $item['occurredAt']->greaterThanOrEqualTo($endedAt)) {
-                            $newExitPath = $payload['path'] ?? $sessionState['exit_path'];
-                            $newDuration = max(0, (int) $startedAt->diffInMilliseconds($item['occurredAt']));
-                            $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'exit_path', $newExitPath);
-                            $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'ended_at', $item['occurredAt']);
-                            $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'duration_milliseconds', $newDuration);
-                        }
-
-                        $newActiveDuration = (int) $sessionPool['by_id'][$sessionId]['active_duration_milliseconds'] + $item['activeDuration'];
-                        $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'active_duration_milliseconds', $newActiveDuration);
-
-                        $currentBounced = $sessionPool['by_id'][$sessionId]['bounced_at'];
-                        $engaged = $currentBounced === null
-                            || $newActiveDuration >= 10000
-                            || $eventCategory === 'conversion'
-                            || ($isNonHeartbeat && isset($sessionsWithPriorNonHeartbeat[$sessionId]));
-                        $newBounced = $engaged ? null : $currentBounced;
-                        $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'bounced_at', $newBounced);
-
-                        if ($isNonHeartbeat) {
-                            $sessionsWithPriorNonHeartbeat[$sessionId] = true;
-                        }
-
-                        if ($sessionWasBounced && $newBounced === null) {
-                            $bouncedDelta = -1;
-                        }
+                    if ($item['sessionIdentifier'] !== null) {
+                        [$sessionId, $sessionCreatedNow] = $this->resolveStagedSession(
+                            $property,
+                            $grant,
+                            $item['consentBasis'],
+                            $identityId,
+                            $payload,
+                            $item['sessionIdentifier'],
+                            $item['occurredAt'],
+                            $eventCategory,
+                            $item['activeDuration'],
+                            $item['marketing'],
+                            $now,
+                            $sessionPool,
+                            $coldSessions,
+                            $coldSessionMeta,
+                            $dirtySessions,
+                        );
+                        $sessionIdByRow[$row->id] = $sessionId;
+                        $sessionWasBounced = ! $sessionCreatedNow && $sessionPool['by_id'][$sessionId]['bounced_at'] !== null;
                     }
 
-                    $sessionState = $sessionPool['by_id'][$sessionId];
+                    if ($sessionId !== null) {
+                        $sessionState = $sessionPool['by_id'][$sessionId];
+                        $isNonHeartbeat = $eventName !== 'custom.engagement.active';
+
+                        if ($sessionCreatedNow) {
+                            if ($isNonHeartbeat) {
+                                $sessionsWithPriorNonHeartbeat[$sessionId] = true;
+                            }
+
+                            $sessionDelta = 1;
+                            $bouncedDelta = $sessionState['bounced_at'] !== null ? 1 : 0;
+                        } else {
+                            /** @var CarbonImmutable $startedAt */
+                            $startedAt = $sessionState['started_at'];
+                            /** @var CarbonImmutable|null $endedAt */
+                            $endedAt = $sessionState['ended_at'];
+
+                            if ($endedAt === null || $item['occurredAt']->greaterThanOrEqualTo($endedAt)) {
+                                $newExitPath = $payload['path'] ?? $sessionState['exit_path'];
+                                $newDuration = max(0, (int) $startedAt->diffInMilliseconds($item['occurredAt']));
+                                $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'exit_path', $newExitPath);
+                                $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'ended_at', $item['occurredAt']);
+                                $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'duration_milliseconds', $newDuration);
+                            }
+
+                            $newActiveDuration = (int) $sessionPool['by_id'][$sessionId]['active_duration_milliseconds'] + $item['activeDuration'];
+                            $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'active_duration_milliseconds', $newActiveDuration);
+
+                            $currentBounced = $sessionPool['by_id'][$sessionId]['bounced_at'];
+                            $engaged = $currentBounced === null
+                                || $newActiveDuration >= 10000
+                                || $eventCategory === 'conversion'
+                                || ($isNonHeartbeat && isset($sessionsWithPriorNonHeartbeat[$sessionId]));
+                            $newBounced = $engaged ? null : $currentBounced;
+                            $this->setStateField($sessionPool['by_id'][$sessionId], $dirtySessions, $sessionId, 'bounced_at', $newBounced);
+
+                            if ($isNonHeartbeat) {
+                                $sessionsWithPriorNonHeartbeat[$sessionId] = true;
+                            }
+
+                            if ($sessionWasBounced && $newBounced === null) {
+                                $bouncedDelta = -1;
+                            }
+                        }
+
+                        $sessionState = $sessionPool['by_id'][$sessionId];
+                    }
                 }
 
                 $eventRows[] = [
@@ -1019,7 +1051,7 @@ final readonly class ProcessSignalInbox
                     'term' => $item['marketing'] ? ($payload['term'] ?? ($payload['utm_term'] ?? ($sessionState['utm_term'] ?? null))) : null,
                     'revenue_minor' => $item['revenueMinor'],
                     'refunded_minor' => $item['refundedMinor'],
-                    'active_duration_milliseconds' => $item['activeDuration'],
+                    'active_duration_milliseconds' => $spatial ? 0 : $item['activeDuration'],
                     'currency' => $item['currency'],
                     'properties' => $item['properties'] === null ? null : json_encode($item['properties'], JSON_THROW_ON_ERROR),
                     'property_types' => $item['propertyTypes'] === null ? null : json_encode($item['propertyTypes'], JSON_THROW_ON_ERROR),
@@ -1028,27 +1060,27 @@ final readonly class ProcessSignalInbox
                     'updated_at' => $nowIso,
                 ];
 
-                if (in_array($eventName, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)) {
-                    $heatmapEventIds[$eventId] = true;
+                if ($spatial) {
+                    $projectionItems[] = null;
+                } else {
+                    $projectionItems[] = [
+                        'eventId' => $eventId,
+                        'propertyId' => $property->id,
+                        'ownerType' => $property->owner_type,
+                        'ownerId' => $property->owner_id === null ? null : (string) $property->owner_id,
+                        'occurredAt' => $item['occurredAt'],
+                        'sessionStartedAt' => $sessionState['started_at'] ?? null,
+                        'sessionDelta' => $sessionDelta,
+                        'bouncedDelta' => $bouncedDelta,
+                    ];
+
+                    $createdEvents[] = [
+                        'id' => $eventId,
+                        'tracked_property_id' => $property->id,
+                        'owner_type' => $property->owner_type,
+                        'owner_id' => $property->owner_id === null ? null : (string) $property->owner_id,
+                    ];
                 }
-
-                $projectionItems[] = [
-                    'eventId' => $eventId,
-                    'propertyId' => $property->id,
-                    'ownerType' => $property->owner_type,
-                    'ownerId' => $property->owner_id === null ? null : (string) $property->owner_id,
-                    'occurredAt' => $item['occurredAt'],
-                    'sessionStartedAt' => $sessionState['started_at'] ?? null,
-                    'sessionDelta' => $sessionDelta,
-                    'bouncedDelta' => $bouncedDelta,
-                ];
-
-                $createdEvents[] = [
-                    'id' => $eventId,
-                    'tracked_property_id' => $property->id,
-                    'owner_type' => $property->owner_type,
-                    'owner_id' => $property->owner_id === null ? null : (string) $property->owner_id,
-                ];
 
                 $outcomes[$row->id] = ['status' => 'processed', 'event_id' => $eventId, 'failure' => null];
             } catch (SignalConsentDenied) {
@@ -1069,14 +1101,7 @@ final readonly class ProcessSignalInbox
             (new SignalEvent)->getConnection()->table((new SignalEvent)->getTable())->insert($eventRows);
         }
 
-        if ($heatmapEventIds !== []) {
-            $projectionItems = array_values(array_filter(
-                $projectionItems,
-                static fn (array $item): bool => ! isset($heatmapEventIds[$item['eventId']])
-                    || $item['sessionDelta'] !== 0
-                    || $item['bouncedDelta'] !== 0,
-            ));
-        }
+        $projectionItems = array_values(array_filter($projectionItems, static fn (?array $item): bool => $item !== null));
 
         if ($projectionItems !== []) {
             $this->projectionWork->appendBatch($projectionItems);
@@ -1770,6 +1795,10 @@ final readonly class ProcessSignalInbox
             $item = null;
 
             foreach ($staged as $candidateItem) {
+                if ($candidateItem['spatial'] ?? false) {
+                    continue;
+                }
+
                 $candidateRow = $candidateItem['row'] ?? null;
 
                 if ($candidateRow instanceof SignalInbox && ($identityIdByRow[(string) $candidateRow->id] ?? null) === $coldId) {
@@ -1812,6 +1841,10 @@ final readonly class ProcessSignalInbox
             $this->indexIdentityState($identityPool, $winnerState);
 
             foreach ($staged as $candidateItem) {
+                if ($candidateItem['spatial'] ?? false) {
+                    continue;
+                }
+
                 $candidateRow = $candidateItem['row'] ?? null;
 
                 if (! $candidateRow instanceof SignalInbox
@@ -1870,7 +1903,7 @@ final readonly class ProcessSignalInbox
      * @param  list<array<string, mixed>>  $staged
      * @param  array<string, string|null>  $sessionIdByRow
      * @param  list<array<string, mixed>>  $eventRows
-     * @param  list<array{eventId: string, propertyId: string, ownerType: string|null, ownerId: string|null, occurredAt: CarbonImmutable, sessionStartedAt: CarbonImmutable|null, sessionDelta: int, bouncedDelta: int}>  $projectionItems
+     * @param  list<array{eventId: string, propertyId: string, ownerType: string|null, ownerId: string|null, occurredAt: CarbonImmutable, sessionStartedAt: CarbonImmutable|null, sessionDelta: int, bouncedDelta: int}|null>  $projectionItems
      * @param  array<string, array<string, true>>  $dirtySessions
      */
     private function flushColdSessions(
@@ -1958,6 +1991,10 @@ final readonly class ProcessSignalInbox
             $grant = null;
 
             foreach ($staged as $candidateItem) {
+                if ($candidateItem['spatial'] ?? false) {
+                    continue;
+                }
+
                 $candidateRow = $candidateItem['row'] ?? null;
 
                 if ($candidateRow instanceof SignalInbox

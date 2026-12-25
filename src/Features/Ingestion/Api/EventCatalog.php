@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Ingestion\Api;
 
+use AIArmada\Signals\Features\Ingestion\Support\HeatmapObservation;
 use InvalidArgumentException;
 
 final class EventCatalog
@@ -193,6 +194,8 @@ final class EventCatalog
     /** @param array<string, mixed> $properties */
     public function assertPayload(string $name, string $source, array $properties): void
     {
+        HeatmapObservation::assertEventName($name);
+        HeatmapObservation::assertNoSpatialPropertiesForOtherEvents($name, $properties);
         $definition = $this->definitionFor($name);
 
         if ($definition === null) {

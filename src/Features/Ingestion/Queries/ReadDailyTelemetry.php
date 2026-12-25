@@ -29,8 +29,6 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
 
     private const string BUCKET_GROUPS = 'GROUPING SETS ((local_day), (utc_hour))';
 
-    private const string NON_HEATMAP_FILTER = "event_name <> 'custom.engagement.heatmap_click'";
-
     public function forProperty(CarbonImmutable $date, string $propertyId): DailyTelemetry
     {
         $property = TrackedProperty::query()->forOwner()->whereKey($propertyId)->sharedLock()->firstOrFail();
@@ -83,7 +81,7 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
 
             $events = SignalEvent::query()->forOwner()->where('tracked_property_id', $propertyId)
                 ->where('owner_type', $property->owner_type)->where('owner_id', $property->owner_id)
-                ->whereRaw(self::NON_HEATMAP_FILTER)
+                ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)
                 ->select(['tracked_property_id', 'signal_identity_id', 'signal_session_id', 'event_category', 'active_duration_milliseconds', 'revenue_minor', 'refunded_minor', 'currency']);
             $sessions = SignalSession::query()->forOwner()->where('tracked_property_id', $propertyId)
                 ->where('owner_type', $property->owner_type)->where('owner_id', $property->owner_id)
@@ -161,7 +159,7 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
         $rows = SignalEvent::query()->forOwner()
             ->where('tracked_property_id', $propertyId)
             ->whereIn('id', $eventIds)
-            ->whereRaw(self::NON_HEATMAP_FILTER)
+            ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)
             ->toBase()
             ->get([
                 'id',
@@ -262,7 +260,7 @@ final readonly class ReadDailyTelemetry implements DailyTelemetryRead
         $day = $date->toDateString();
 
         $events = SignalEvent::query()->forOwner()->whereIn('tracked_property_id', $ids)
-            ->whereRaw(self::NON_HEATMAP_FILTER);
+            ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS);
         $property = $properties->count() === 1 ? $properties->first() : null;
         $events = $hourly
             ? $events->where('occurred_at', '>=', $date)->where('occurred_at', '<', $date->addHour())

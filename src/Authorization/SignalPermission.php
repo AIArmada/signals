@@ -16,6 +16,7 @@ enum SignalPermission: string implements DescribesPermission
     case DeliverWebhook = 'signal-report.deliver.webhook';
     case SubjectView = 'signal-subject.view';
     case DashboardManage = 'signal-dashboard.manage';
+    case HeatmapCapture = 'signal-report.heatmap.capture';
 
     public function label(): string
     {
@@ -28,6 +29,7 @@ enum SignalPermission: string implements DescribesPermission
             self::DeliverWebhook => 'Deliver signal reports by webhook',
             self::SubjectView => 'View signal subjects',
             self::DashboardManage => 'Manage signal dashboards',
+            self::HeatmapCapture => 'Capture signal page snapshots',
         };
     }
 

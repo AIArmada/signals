@@ -249,6 +249,8 @@ final readonly class ManageSignalConsent implements ConsentAdministration
             $consent ??= new SignalConsent;
 
             $previouslyActive = $consent->exists && $consent->isLive($now);
+            $experienceExempt = $policy->policyFor(SignalPurpose::ExperienceRecording) === PurposePolicy::Exempt;
+            $previouslyLiveExperience = $consent->exists && $consent->allows(SignalPurpose::ExperienceRecording, $now);
             $identityExempt = $policy->policyFor(SignalPurpose::IdentityLinkage) === PurposePolicy::Exempt;
             $previouslyLinked = $consent->exists && ($consent->allows(SignalPurpose::IdentityLinkage, $now) || $identityExempt);
             $nextLinked = $status === 'granted' && (
@@ -265,7 +267,7 @@ final readonly class ManageSignalConsent implements ConsentAdministration
             );
             $keepExperienceRecording = $status === 'granted' && (
                 in_array(SignalPurpose::ExperienceRecording->value, $purposes, true)
-                || $policy->policyFor(SignalPurpose::ExperienceRecording) === PurposePolicy::Exempt
+                || $experienceExempt
             );
             $retireIdentity = $consent->exists && (! $previouslyActive || $status !== 'granted' || $previouslyLinked !== $nextLinked);
 
@@ -327,7 +329,7 @@ final readonly class ManageSignalConsent implements ConsentAdministration
                     ]);
             }
 
-            if ($consent->exists && ! $keepExperienceRecording) {
+            if ($consent->exists && (! $keepExperienceRecording || (! $experienceExempt && ! $previouslyLiveExperience))) {
                 SignalEvent::query()->forOwner()->where('tracked_property_id', $lockedProperty->id)
                     ->where('consent_id', $consent->id)
                     ->whereIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)

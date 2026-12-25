@@ -14,6 +14,7 @@ The `aiarmada/signals` package is the analytics foundation for Commerce. It owns
 - Event ingestion endpoints, browser context bootstrapping, and the tracker script endpoint
 - Request metadata enrichment, session stitching, attribution dimensions, and device or bot analysis
 - Reporting, alerting, route-aware filter helpers, and cross-package analytics listeners
+- Dedicated visual heatmap observations, screenshot baselines, and isolated page-snapshot capture
 
 ## What this package does not own
 
@@ -30,12 +31,10 @@ The `aiarmada/signals` package is the analytics foundation for Commerce. It owns
 
 ## Main models services or surfaces
 
-- **Actions** — `IngestSignalEvent`, `ResolveSession`, `EvaluateAlertRules`, `IdentifySignalIdentity`, `CaptureSignalPageView`, `CaptureSignalGeolocation`, `TrackerScriptController`, and alert-read actions
-- **Contracts** — `BrowserContextResolverInterface`, `ReportInterface`, `ReverseGeocoderContract`, `SignalLocationResolverContract`
-- **Public ingestion API** — `Features\Ingestion\Api\SignalIngestion` returns an immutable `IngestedSignalEvent` receipt
-- **Ingestion surface** — HTTP actions for identity, page-view, custom-event capture, geolocation capture, and tracker-script delivery
-- **Browser surface** — browser-context cookies, optional automatic tracker injection, and Blade `@signalsTracker` rendering
-- **Models and services** — signals domain models, report services (`PageViewReportService`, `DashboardRead`, funnel/acquisition/journey/retention/content/goals/live/devices), alerting, ingestion helpers, route catalogs, and daily aggregation
+- **Actions** — `IngestSignalEvent`, `ResolveSession`, `EvaluateAlertRules`, `IdentifySignalIdentity`, `CaptureSignalPageView`, `CaptureSignalGeolocation`, `RequestPageSnapshot`, `CapturePageSnapshot`, `CleanUpPageSnapshots`, and alert-read actions
+- **Contracts** — `BrowserContextResolverInterface`, `ReportInterface`, `ReverseGeocoderContract`, `SignalLocationResolverContract`, `PageSnapshotRenderer`, `PageSnapshotStorage`
+- **Public ingestion API** — `Features\Ingestion\Api\SignalIngestion` returns an immutable `IngestedSignalEvent` receipt; `HeatmapRead`, `PageSnapshotRead`, and `PageSnapshotAdministration` expose visual heatmaps and snapshot descriptors
+- **Models and services** — signals domain models, `SignalPageSnapshot`, report services (`PageViewReportService`, `DashboardRead`, funnel/acquisition/journey/retention/content/goals/live/devices), alerting, ingestion helpers, route catalogs, and daily aggregation
 - **ReportRegistry** — central registry for `ReportInterface` implementations, used by `DashboardRead` and Filament admin surfaces
 - **Integration surface** — `CommerceSignalsRecorder`, `CommerceSignalsIntegrationRegistrar`, and per-event listeners for cart, checkout, orders, vouchers, and affiliates
 
@@ -59,6 +58,7 @@ The `aiarmada/signals` package is the analytics foundation for Commerce. It owns
 - Dedicated report services for page views, funnels, acquisition, journeys, retention, content performance, goals, live activity, and devices
 - Saved reports, goals, segments, route-aware filter helpers, and alert rules
 - Built-in tracker script endpoint for browser page-view and SPA navigation capture
+- Privacy-policy-gated visual heatmaps over approved static page snapshots (clicks, rage, dead, scroll reach, approved elements; consent-free when `experience_recording` is `'exempt'` with `analytics` `'anonymous'` or `'exempt'`, otherwise a live grant is required) with no session replay or DOM recording
 - Configurable monetary analytics so outcome-only installs can hide revenue-focused behavior
 - Owner-aware multi-tenancy via `commerce-support`
 - Automatic integration listeners for cart, checkout, orders, vouchers, and affiliates

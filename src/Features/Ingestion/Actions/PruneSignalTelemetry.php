@@ -49,6 +49,7 @@ final readonly class PruneSignalTelemetry
         private InvalidatePropertyExports $exports,
         private PrepareSignalEvent $prepare,
         private SignalEventPropertyTypeInferrer $propertyTypeInferrer,
+        private CleanUpPageSnapshots $pageSnapshots,
     ) {}
 
     /**
@@ -435,7 +436,7 @@ final readonly class PruneSignalTelemetry
         array $hasStage,
     ): array {
         return $property->getConnection()->transaction(function () use ($property, $cutoff, $inboxProcessedCutoff, $ipDays, $limit, $now, $hasStage): array {
-            TrackedProperty::query()->forOwner()->whereKey($property->id)->sharedLock()->firstOrFail();
+            $locked = TrackedProperty::query()->forOwner()->whereKey($property->id)->sharedLock()->firstOrFail();
 
             $counts = [];
             $expiredConsentIds = collect();
@@ -474,6 +475,11 @@ final readonly class PruneSignalTelemetry
                 }
 
                 if ($expiredConsentIds->isNotEmpty()) {
+                    SignalEvent::query()->forOwner()->where('tracked_property_id', $property->id)
+                        ->whereIn('consent_id', $expiredConsentIds)
+                        ->where('consent_basis', ConsentBasis::Consent->value)
+                        ->whereIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS)
+                        ->update(['properties' => null, 'property_types' => null, 'marketing_property_keys' => null]);
                     SignalInbox::query()->forOwner()->where('tracked_property_id', $property->id)->whereIn('consent_id', $expiredConsentIds)->whereIn('status', ['pending', 'quarantined'])->update([
                         'status' => 'discarded', 'payload' => null, 'failure_code' => 'consent_expired', 'processed_at' => $now,
                     ]);
@@ -554,6 +560,8 @@ final readonly class PruneSignalTelemetry
                     ? SignalConsentEvent::query()->forOwner()->whereIn('id', $auditIds)->toBase()->delete()
                     : 0;
             }
+
+            $counts['page_snapshots'] = $this->pageSnapshots->expireProperty($locked, $cutoff('page_snapshots'), $limit);
 
             return $counts;
         });

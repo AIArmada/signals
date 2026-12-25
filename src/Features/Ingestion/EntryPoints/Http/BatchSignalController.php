@@ -57,7 +57,11 @@ final readonly class BatchSignalController
                 }
 
                 $event['write_key'] = $key;
-                $this->validator->assertBatchEvent($event, $trusted);
+                $this->validator->assertBatchEvent($event, $trusted, $request);
+
+                if (! $trusted) {
+                    $this->validator->assertHeatmapRequestOrigin($request, $property, $event);
+                }
                 $payloads[$index] = $trusted
                     ? SignalEventInput::trusted($event)->toEventPayload()
                     : SignalEventInput::browser($event, deferred: true);

@@ -17,6 +17,8 @@ use AIArmada\Signals\Features\Alerts\EntryPoints\Console\ProcessSignalAlertsComm
 use AIArmada\Signals\Features\Alerts\Models\SignalAlertDelivery;
 use AIArmada\Signals\Features\Alerts\Models\SignalAlertLog;
 use AIArmada\Signals\Features\Alerts\Models\SignalAlertRule;
+use AIArmada\Signals\Features\Ingestion\EntryPoints\Console\CapturePageSnapshotsCommand;
+use AIArmada\Signals\Features\Ingestion\EntryPoints\Console\CleanUpPageSnapshotsCommand;
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Console\DiscoverSignalCatalogCommand;
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Console\ProcessSignalInboxCommand;
 use AIArmada\Signals\Features\Ingestion\EntryPoints\Console\PruneSignalsCommand;
@@ -60,7 +62,9 @@ final class SignalsServiceProvider extends PackageServiceProvider
             ->hasCommand(ProcessReportExportsCommand::class)
             ->hasCommand(CleanupReportExportArtifactsCommand::class)
             ->hasCommand(SignalsHealthCommand::class)
-            ->hasCommand(DiscoverSignalCatalogCommand::class);
+            ->hasCommand(DiscoverSignalCatalogCommand::class)
+            ->hasCommand(CapturePageSnapshotsCommand::class)
+            ->hasCommand(CleanUpPageSnapshotsCommand::class);
 
         if ($this->app->runningInConsole()) {
             $package->discoversMigrations();

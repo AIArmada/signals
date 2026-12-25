@@ -28,6 +28,22 @@ Funnel stages are calculated in PostgreSQL over the complete matching event set,
 
 Calendar report filters are inclusive local dates for each tracked property, implemented as half-open UTC timestamp ranges. A multi-property report applies the same calendar labels separately in each property's IANA timezone. Daylight-saving days may contain 23 or 25 hours. A property's reporting timezone and currency are immutable after creation so that existing daily aggregates and raw reporting retain the same calendar and monetary basis. Saved date filters require exact YYYY-MM-DD values and reject duplicate keys. Text contains, prefix and suffix conditions use case-insensitive matching; equality and membership remain case-sensitive. Raw report reads and daily telemetry use the same range calculation; retention observation windows use local calendar-day boundaries as well.
 
+## Visual heatmap reporting
+
+Visual heatmaps use a dedicated owner-scoped `HeatmapRead` contract instead of generic `AnalyticsQuery` dimensions. A query requires an owner-authorized property UUID, an exact approved path or constrained trailing wildcard, an approved `page_version`, a viewport bucket, a property-local range of at most 90 days, a map type (`click`, `rage`, `dead`, `scroll`, `element`), and an optional compatible cohort segment. Immutable DTOs return bins (16 px CSS resolution, automatically coarsening to 32/64 px and further when over 5000 bins), 5% scroll-reach bands, approved element rows with pagination, the ready snapshot descriptor, and explicit statuses: `ready`, `no_data`, `suppressed`, `background_pending`, `background_missing`, `background_failed`, `version_mismatch`, `outside_retention`, and `unsupported_segment`.
+
+Privacy and accuracy invariants:
+
+- The effective cohort floor is `max(5, signals.reporting.privacy.min_cohort_size)`, non-disableable for heatmaps even when the configured value is `0` (generic reports may disable suppression at `0`). It is enforced independently for whole results, bins, rage/dead bins, elements, scroll bands, segment-filtered results and path/version discovery. Cohort segment queries also suppress when the complement cohort is `1..min-1` (0 or `>= min` is allowed), so a segment cannot be derived by subtraction. Rage/dead counts are enforced in SQL `CASE` with the cohort floor. Small groups are withheld rather than rendered as zero.
+- Scroll reach takes one maximum reach per consent-backed actor and view, includes initial exposures in the denominator, and reverse-aggregates at 5% bands. Scroll bands allow a zero complement and suppress a complement of `1..min-1`.
+- Click aggregation maps document basis points onto the ready snapshot image dimensions (bins clamp `x`/`y` at the image bounds; geometry tolerance scales with document dimensions on very tall pages; clamped client `scroll_x`/`scroll_y` drive reach/clicks), preferring approved element rectangles and element-relative positions. Element keys never come from text, selectors, DOM IDs, URLs or values. When the page cohort passes but all approved element cohorts are small, element results return `suppressed`. Retention boundaries use `max(raw_pruned_before, configured events retention cutoff)`.
+- Constrained trailing wildcard queries aggregate approved paths under one layout version and use the first ready matching snapshot (sorted by path) for coordinate mapping and the background image; use exact paths for precise background alignment.
+- Results follow the resolved privacy policy for `analytics` and `experience_recording` (`experience_recording = 'exempt'` with `analytics` `'anonymous'` or `'exempt'` enables consent-free heatmaps; a `'required'` purpose needs a live grant; `browser_signals` GPC/DNT modes apply through the policy engine), exclude scrubbed/missing properties, and fail closed when heatmaps are disabled. There is no cross-version merging and no raw point export.
+- Generic reporting, exports, schedules, dashboards, event explorer and alert evaluations exclude `custom.engagement.heatmap.point` and `custom.engagement.heatmap.reach`; these events never contribute sessions, actors, page views, conversions, revenue or alert metrics.
+- Page snapshot baselines are shared property assets independent of visitor grants. Snapshot files are private and served only through authenticated short-lived signed Filament panel routes inside the panel/tenant boundary with live property/policy revalidation and `Cache-Control: private, no-store` and `X-Content-Type-Options: nosniff`; the route also fails closed when the Heatmaps UI or the Signals heatmaps integration is disabled. Withdrawal removes spatial observations, not the shared screenshot baseline.
+
+The Filament Heatmaps page provides property/path/version/viewport/date/segment/map-type/opacity controls, a static screenshot with a Canvas 2D overlay, accessible tabular breakdowns, clear state messaging, and separate `signal-report.heatmap.capture` permission for requesting or retrying snapshots; a retry clears cached page state. See [Visual Heatmaps](09-visual-heatmaps.md).
+
 ## Currency-explicit reporting
 
 Revenue is always reported with its currency. Reports never convert or sum across currencies implicitly:
@@ -208,17 +224,17 @@ Interactive analytics, dashboard, funnel and retention queries enforce `signals.
 
 ### Privacy-preserving reporting predicates and k-anonymity
 
-Click heatmap (`experience_recording`) and resolved precise geography (`precise_location`) queries apply a dual-branch predicate based on the resolved `PrivacyPolicyResolver` policy:
+Visual heatmap queries (`experience_recording`, via the dedicated `HeatmapRead` contract) and resolved precise geography (`precise_location`) apply a dual-branch predicate based on the resolved `PrivacyPolicyResolver` policy:
 
 - Consented branch: rows with `consent_basis = 'consent'` backed by a live grant carrying the required purpose and matching `signals.features.privacy.policy_version` (when configured).
 - Exempt branch: when the resolved policy for that purpose is explicitly `'exempt'`, rows with `consent_basis = 'exempt'` are also eligible. Hard-disabled purposes and invalid `policy_version` configurations return empty results.
 
-Scroll-depth queries aggregate ordinary `custom.engagement.scroll` analytics events and apply small-group suppression without an `experience_recording` grant check.
+Ordinary `custom.engagement.scroll` milestones retain only `depth_percent`; they are ordinary analytics events with no spatial attribution and no `experience_recording` check. Scroll reach for heatmaps comes only from `custom.engagement.heatmap.reach` through `HeatmapRead`.
 
 Actor-keyed k-anonymity suppression uses `COUNT(DISTINCT (ReportActor::COHORT_ACTOR_KEY)) >= min_cohort_size` from `signals.reporting.privacy`:
 
-- `min_cohort_size` defaults to `5`. Setting `0` disables suppression and raises a warning in `PrivacyPostureRead`, Filament Data Health, and click-distribution copy.
-- `suppression_scope` (`CohortSuppressionScope`) selects `'sensitive'` (default: click heatmaps, scroll-depth queries and resolved precise geography), `'exports'` (sensitive queries plus all grouped exports), or `'all_breakdowns'` (all grouped analytics queries and exports).
+- `min_cohort_size` defaults to `5`. Setting `0` disables suppression for generic reports and raises a warning in `PrivacyPostureRead` and Filament Data Health; heatmap cohort enforcement remains non-disableable at a floor of 5.
+- `suppression_scope` (`CohortSuppressionScope`) selects `'sensitive'` (default: resolved precise geography in generic analytics), `'exports'` (sensitive queries plus all grouped exports), or `'all_breakdowns'` (all grouped analytics queries and exports). Visual heatmaps are not governed by this scope: `HeatmapRead` always enforces `max(5, signals.reporting.privacy.min_cohort_size)`.
 
 > **warning**
 > Disabling cohort suppression (`min_cohort_size = 0`) or marking sensitive purposes `'exempt'` are explicit operator choices. k-anonymity suppression reduces small-group disclosure risk but does not guarantee formal anonymity or automatic legal compliance.

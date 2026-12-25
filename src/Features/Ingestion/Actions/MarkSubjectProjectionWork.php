@@ -18,7 +18,8 @@ final readonly class MarkSubjectProjectionWork
     public function handle(TrackedProperty $property, string $consentId, ?string $identityId = null): void
     {
         $events = SignalEvent::query()->withoutOwnerScope()->where('tracked_property_id', $property->id)->where('consent_id', $consentId)
-            ->where('owner_type', $property->owner_type)->where('owner_id', $property->owner_id);
+            ->where('owner_type', $property->owner_type)->where('owner_id', $property->owner_id)
+            ->whereNotIn('event_name', SignalEvent::EXPERIENCE_RECORDING_EVENTS);
 
         if ($identityId !== null) {
             $events->where('signal_identity_id', $identityId);

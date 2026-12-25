@@ -3,11 +3,13 @@
     "name": "Ingestion",
     "owns": [
         "table:signal_events",
+        "table:signal_page_snapshots",
         "table:signal_identities",
         "table:signal_sessions",
         "table:signal_tracked_properties",
         "table:signal_interaction_rules",
         "store:signals:trusted:signature",
+        "store:signals:page-snapshots",
         "table:signal_consents",
         "table:signal_consent_events",
         "table:signal_inbox"
@@ -15,10 +17,14 @@
     "exports": [
         "FeatureServiceProvider.php",
         "Models/SignalEvent.php",
+        "Models/SignalPageSnapshot.php",
         "Models/SignalIdentity.php",
         "Models/SignalSession.php",
         "Models/TrackedProperty.php",
         "Models/SignalInteractionRule.php",
+        "Support/HeatmapPagePolicy.php",
+        "EntryPoints/Console/CapturePageSnapshotsCommand.php",
+        "EntryPoints/Console/CleanUpPageSnapshotsCommand.php",
         "EntryPoints/Console/DiscoverSignalCatalogCommand.php",
         "EntryPoints/Console/ProcessSignalInboxCommand.php",
         "EntryPoints/Console/PruneSignalsCommand.php",

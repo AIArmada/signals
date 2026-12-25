@@ -243,7 +243,7 @@ final readonly class AcceptSignalInbox
 
         $now ??= CarbonImmutable::now();
         CrossTenantQuery::assertOpenLockedEvent($lockedProperty, $prepared['occurredAt']);
-        $safe = $this->prepare->restrict($prepared['payload'], $grant, $source, now: $now, policy: $policy);
+        $safe = $this->prepare->restrict($prepared['payload'], $grant, $source, now: $now, policy: $policy, trackedProperty: $lockedProperty);
         $receiptBasis = $basis;
 
         if (in_array($safe['event_name'] ?? null, SignalEvent::EXPERIENCE_RECORDING_EVENTS, true)) {

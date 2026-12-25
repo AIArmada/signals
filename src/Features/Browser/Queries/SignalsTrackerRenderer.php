@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace AIArmada\Signals\Features\Browser\Queries;
 
+use AIArmada\Signals\Contracts\ResolvedPrivacyPolicy;
 use AIArmada\Signals\Features\Browser\Api\BrowserPageProperties;
 use AIArmada\Signals\Features\Browser\Api\TrackerMarkup;
 use AIArmada\Signals\Features\Browser\EntryPoints\Http\TrackerScriptController;
@@ -13,6 +14,8 @@ use AIArmada\Signals\Features\Ingestion\Api\BrowserProperty;
 use AIArmada\Signals\Features\Ingestion\Api\BrowserPropertyResolver;
 use AIArmada\Signals\Features\Ingestion\Api\ConsentRead;
 use AIArmada\Signals\Features\Ingestion\Api\SignalPurpose;
+use AIArmada\Signals\Features\Ingestion\Models\TrackedProperty;
+use AIArmada\Signals\Features\Ingestion\Support\HeatmapPagePolicy;
 use AIArmada\Signals\Support\EngagementTiming;
 use AIArmada\Signals\Support\Http\SignalsBrowserContextManager;
 use Illuminate\Contracts\Auth\Authenticatable;
@@ -27,6 +30,7 @@ final class SignalsTrackerRenderer implements TrackerMarkup
         private readonly BrowserInteractionRules $browserInteractionRules,
         private readonly BrowserPageProperties $browserPageProperties,
         private readonly ConsentRead $consent,
+        private readonly HeatmapPagePolicy $heatmapPagePolicy,
     ) {}
 
     /**
@@ -89,6 +93,7 @@ final class SignalsTrackerRenderer implements TrackerMarkup
         $ingestionMaxEvents = $this->resolveClampedInt('signals.ingestion.batch.max_events', 100, 1, 1000);
         $maxBatchSize = min($this->resolveClampedInt('signals.integrations.browser.transport.max_batch_size', 50, 1, 100), $ingestionMaxEvents);
         $samplingRates = $this->resolveSamplingRates();
+        $heatmapConfig = $this->heatmapConfig($trackedProperty, $policy);
         $attributes = [
             'defer' => true,
             'src' => $this->trackerScriptUrl(),
@@ -118,7 +123,8 @@ final class SignalsTrackerRenderer implements TrackerMarkup
             'data-transport-flush-interval-ms' => (string) $flushIntervalMs,
             'data-transport-max-batch-size' => (string) $maxBatchSize,
             'data-sampling-rates' => $samplingRates === [] ? null : $this->jsonEncode($samplingRates),
-            'data-enable-heatmaps' => $heatmapsAvailable && $this->consent->allows($trackedProperty->id, SignalPurpose::ExperienceRecording) ? 'true' : 'false',
+            'data-enable-heatmaps' => $heatmapConfig === null ? 'false' : 'true',
+            'data-heatmap-config' => $heatmapConfig === null ? null : $this->jsonEncode($heatmapConfig),
             'data-enable-performance' => config('signals.integrations.browser.performance.enabled', false) ? 'true' : 'false',
             'data-performance-release' => is_string($release) && preg_match('/\A[A-Za-z0-9._-]{1,64}\z/', $release) === 1 ? $release : null,
             'data-identify-endpoint' => $this->signalUrl('collect/identify'),
@@ -141,6 +147,39 @@ final class SignalsTrackerRenderer implements TrackerMarkup
         $this->browserContextManager->markTrackerRendered($request);
 
         return $this->scriptTag($attributes);
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function heatmapConfig(BrowserProperty $property, ResolvedPrivacyPolicy $policy): ?array
+    {
+        if (! (bool) config('signals.integrations.browser.heatmaps.enabled', false) || $policy->isHardDisabled(SignalPurpose::ExperienceRecording)) {
+            return null;
+        }
+
+        if (! $this->consent->allows($property->id, SignalPurpose::ExperienceRecording)) {
+            return null;
+        }
+
+        try {
+            $slug = TrackedProperty::query()->forOwner()->whereKey($property->id)->value('slug');
+            $entries = $this->heatmapPagePolicy->entriesForPropertyReference($property->id, is_string($slug) ? $slug : null);
+
+            if ($entries === []) {
+                return null;
+            }
+
+            return [
+                'sampling_percent' => $this->heatmapPagePolicy->samplingPercent(),
+                'pages' => array_map(
+                    static fn (array $entry): array => ['origin' => $entry['origin'], 'path' => $entry['path'], 'page_version' => $entry['page_version']],
+                    $entries,
+                ),
+            ];
+        } catch (Throwable) {
+            return null;
+        }
     }
 
     private function signalUrl(string $suffix): string

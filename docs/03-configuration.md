@@ -200,7 +200,7 @@ Funnel and retention reports use a default date window, and interactive report r
 ],
 ```
 
-`reporting.projections` configures the sharded incremental projection worker (`signals:process-projections`). Projection work rows are hashed across 16 fixed shards (`SignalProjectionWork::PROJECTION_SHARDS`) by `(tracked_property_id, session_started_at)` when a session timestamp is present (or `event_id` otherwise). Zero-delta experience-recording events (`custom.engagement.heatmap_click`) skip projection-work enqueuing when `session_delta === 0` and `bounced_delta === 0`.
+`reporting.projections` configures the sharded incremental projection worker (`signals:process-projections`). Projection work rows are hashed across 16 fixed shards (`SignalProjectionWork::PROJECTION_SHARDS`) by `(tracked_property_id, session_started_at)` when a session timestamp is present (or `event_id` otherwise). Zero-delta experience-recording events (the `custom.engagement.heatmap` namespace) skip projection-work enqueuing when `session_delta === 0` and `bounced_delta === 0`.
 
 - `--limit=` — maximum work rows to claim across pairs per pass (defaults to `reporting.projections.batch_limit`, clamped `1..max_limit`).
 - `--shard=` — optional shard index `0..15` to restrict incremental `event` processing to a single shard (invalid values fail with exit code `1`). Rebuilds remain property-exclusive on Tier-1 `FOR UPDATE` and run when `--shard` is omitted.
@@ -212,16 +212,16 @@ Actors are canonically sorted by `(bucket, actor_kind, actor_id)` before chunked
 
 `reporting.privacy` controls actor-keyed k-anonymity suppression across analytics queries and exports:
 
-- `min_cohort_size` (default `5`, integer `>= 0`): minimum distinct actors required to publish a grouped row. Setting `0` disables cohort suppression and emits a warning in `PrivacyPostureRead` and the Filament Data Health page.
+- `min_cohort_size` (default `5`, integer `>= 0`): minimum distinct actors required to publish a grouped row. Setting `0` disables cohort suppression for generic reports and emits a warning in `PrivacyPostureRead` and the Filament Data Health page; visual heatmaps (`HeatmapRead`) keep a non-disableable floor of `max(5, signals.reporting.privacy.min_cohort_size)`, so `0` must not disable heatmap suppression.
 - `suppression_scope` (default `'sensitive'`, enum `CohortSuppressionScope`):
-  - `'sensitive'` — suppresses small groups on click heatmaps, scroll-depth queries and resolved precise geography queries.
+  - `'sensitive'` — suppresses small groups on resolved precise geography queries in generic analytics. Visual heatmaps always enforce their non-disableable `max(5, …)` floor regardless of this scope.
   - `'exports'` — suppresses sensitive queries plus all grouped export breakdowns.
   - `'all_breakdowns'` — suppresses all grouped analytics queries and exports.
 
 Invalid `min_cohort_size` values fail closed to `5`; invalid `suppression_scope` values fail closed to `'all_breakdowns'`.
 
 > **warning**
-> Setting `min_cohort_size` to `0` removes small-group suppression entirely. Treat it as an explicit operator choice and verify disclosure risk; k-anonymity suppression is a privacy safeguard, not a guarantee against all inference or legal compliance.
+> Setting `min_cohort_size` to `0` removes small-group suppression for generic reports entirely (visual heatmaps remain suppressed below `max(5, signals.reporting.privacy.min_cohort_size)`). Treat it as an explicit operator choice and verify disclosure risk; k-anonymity suppression is a privacy safeguard, not a guarantee against all inference or legal compliance.
 
 When no explicit date range is passed, reports default to the trailing `default_window_days`. Reports calculate over the complete matching dataset using PostgreSQL aggregation. `statement_timeout_ms` (default `15000`) is enforced as a PostgreSQL `statement_timeout` for interactive analytics, dashboard, funnel, and retention reads both outside and inside caller transactions: outside a transaction it runs in its own transaction, while inside a caller transaction it applies through a PostgreSQL savepoint without weakening a stricter caller timeout or leaking after return or failure. A value at or below zero disables it, and background report exports retain their 30-second statement timeout budget. `requester_provider` supplies explicit report requester identity where configured, and `notifications.destinations` lists named email, Slack, and webhook destinations available to report schedules.
 
@@ -345,7 +345,10 @@ Geolocation and reverse geocoding are independently opt-in (`enabled: false`) an
             'element_tag', 'element_id', 'element_class', 'element_href',
             'action', 'accordion_state', 'media_current_time', 'media_duration',
             'app_version', 'app_build', 'network_type', 'screen',
-            'heatmap_cell', 'viewport_class', 'page_version',
+            'page_version', 'viewport_bucket', 'viewport_width', 'viewport_height',
+            'document_width', 'document_height', 'scroll_x', 'scroll_y',
+            'x_bp', 'y_bp', 'view_id', 'reach_bp',
+            'element_key', 'element_x_bp', 'element_y_bp', 'rage', 'dead',
             'metric_name', 'metric_value', 'metric_unit', 'release_version', 'error_kind',
             'experiment_contexts', 'experiment_id', 'experiment_slug',
             'first_order', 'gateway', 'item_count', 'item_id', 'item_name',
@@ -381,6 +384,8 @@ All five purposes (`SignalPurpose`) default to `'required'`, which requires a li
 - `'anonymous'` — valid **only** for `analytics`; permits collection without a grant (`consent_basis = 'anonymous'`, `consent_id = null`, `consent_revision = null`). Configuring `'anonymous'` on any other purpose fails closed to `'required'` with a configuration error.
 - `'exempt'` — explicitly exempts the purpose from consent (`consent_basis = 'exempt'`). Emits a privacy warning in `PrivacyPostureRead` and Filament Data Health.
 - `'disabled'` — hard-disables the purpose even when a grant exists.
+
+For visual heatmaps, `signals.features.privacy.purposes.experience_recording = 'exempt'` (with `analytics` configured as `'anonymous'` or `'exempt'`) enables consent-free observation and query under the resolved policy. `browser_signals` GPC/DNT modes apply through the policy engine: `'suppress_implicit'` downgrades an implicit exempt/anonymous basis to `'required'` while honoring an explicit grant, and `'override_all'` hard-disables the listed purposes even with a grant. When `experience_recording` is `'required'` or `'disabled'`, or a grant is narrowed, expired, or withdrawn, the live-grant requirements in [Visual Heatmaps](09-visual-heatmaps.md) apply and observations fail closed. `'anonymous'` is valid only for `analytics`, never for `experience_recording`.
 
 Invalid policy values fail closed to `'required'`. When `policy_version` is set to a non-empty string, grants record that version; bumping `policy_version` marks older grants as `reconsentRequired` until refreshed. An invalid `policy_version` fails closed and disables offering purposes on the consent gate. Bind a custom `PrivacyPolicyResolver` when you need request-aware policies or named profiles.
 
@@ -507,6 +512,29 @@ Each integration is independently toggled. `browser`, `cart`, and `filament_cart
     ],
     'heatmaps' => [
         'enabled' => false,
+        'sampling_percent' => 20,
+        'pages' => [
+            [
+                'property' => 'commerce-browser', // tracked property UUID or uniquely-owned slug
+                'origin' => 'https://shop.example',
+                'path' => '/',
+                'page_version' => 'home-v1',
+            ],
+        ],
+        'snapshots' => [
+            'disk' => env('SIGNALS_SNAPSHOT_DISK', 'local'),
+            'queue' => 'signals-snapshots',
+            'node_binary' => env('SIGNALS_SNAPSHOT_NODE_BINARY', 'node'),
+            'renderer_path' => env('SIGNALS_SNAPSHOT_RENDERER_PATH'),
+            'timeout_seconds' => 45, // valid range 5-60
+            'max_bytes' => 8_388_608,
+            'node_env' => [
+                'PATH' => env('SIGNALS_SNAPSHOT_PATH', '/usr/local/bin:/usr/bin:/bin'),
+                'HOME' => env('SIGNALS_SNAPSHOT_HOME', env('HOME')),
+                'NODE_PATH' => env('SIGNALS_SNAPSHOT_NODE_PATH'),
+                'PLAYWRIGHT_BROWSERS_PATH' => env('SIGNALS_SNAPSHOT_BROWSERS_PATH', env('PLAYWRIGHT_BROWSERS_PATH')),
+            ],
+        ],
     ],
     'performance' => [
         'enabled' => false,
@@ -557,7 +585,22 @@ Browser integration controls:
 - whether browser identify / geolocation payloads should be emitted
 - optional first-party consent gate (`route_prefix`, `purposes`, `expiry_days` / `max_expiry_days`, `policy_url`, safe same-origin `return_url`, cookie `name_prefix`/`path`/`domain`/`secure`/`same_site`, optional `csp_nonce` string or closure, and localized `copy` overrides backed by `signals::consent.*`). Rebuild Laravel's route cache after changing `route_prefix` because it is bound at route registration.
 - browser identifier strategy (`BrowserIdentifierStrategy`): `'cookie'` (default persistent `sig_vid`/`sig_sid` cookies), `'ephemeral_hash'` (cookieless HMAC rotated every `ephemeral_rotation_hours`, `1..24`), or `'stateless'` (no persistent visitor/session cookie). Invalid values fail closed to `'stateless'`. Using `'cookie'` alongside an `'anonymous'` analytics policy emits a warning in `PrivacyPostureRead`.
-- optional engagement, heatmap, and performance observations
+- optional first-party consent UI, engagement, visual heatmap, and performance observations
+
+Visual heatmap configuration rules:
+
+- `experience_recording` follows the resolved privacy policy: `'exempt'` (with `analytics` `'anonymous'` or `'exempt'`) enables consent-free heatmaps; `'required'` or `'disabled'`, or a narrowed, expired, or withdrawn grant, applies the live-grant requirements and fails closed. `browser_signals` GPC/DNT modes apply through the policy engine.
+- `heatmaps.enabled` is opt-in; disabling it rejects new spatial observations, queries, and captures.
+- `sampling_percent` is an integer from 1 to 100 (default 20). Sampling is deterministic per page view and event namespace `custom.engagement.heatmap`.
+- `pages` is the authoritative registry of exact approved public routes. Each entry requires a tracked property UUID or slug that resolves uniquely across all owners (a slug shared by two owners fails closed), a trusted HTTPS storefront origin (HTTP is allowed only in local/testing environments), an exact normalized path, and a `page_version` matching `data-signals-heatmap-version`. The browser requires `window.location.origin` to match the entry origin and the server rejects browser observations whose HTTP `Origin`, scheme/host and raw `Host` do not match the approved origin. Encoded, traversal, query-bearing, fragment-bearing, external, authentication, account, checkout, payment, admin, consent, and other restricted routes fail closed. Wildcards are accepted only by reporting queries, never by the capture registry.
+- The two closed spatial event definitions are `custom.engagement.heatmap.point` and `custom.engagement.heatmap.reach` (producer `signals`, source `browser`, category `engagement`). The entire `custom.engagement.heatmap` namespace is reserved; undeclared variants are rejected before the generic `custom.*` allowlist.
+- `snapshots.disk` must be a private filesystem disk; `queue` defaults to `signals-snapshots`. `timeout_seconds` (renderer) valid range is 5–60 seconds (default 45); the job timeout is 75 seconds, the Horizon supervisor timeout 85 seconds, and Redis `retry_after` must be `>= 100` seconds, with attempts 3, backoff 30/120/600 seconds, and concurrency 1. `node_binary` and `renderer_path` locate the isolated Playwright/Chromium renderer; keep the default package renderer unless a verified host override is required.
+- `snapshots.node_env` is the only retained Node snapshot renderer environment (`PATH`, `HOME`, `NODE_PATH`, `PLAYWRIGHT_BROWSERS_PATH`, each overridable via `SIGNALS_SNAPSHOT_PATH`/`SIGNALS_SNAPSHOT_HOME`/`SIGNALS_SNAPSHOT_NODE_PATH`/`SIGNALS_SNAPSHOT_BROWSERS_PATH` as shown above). The driver scrubs every inherited worker environment variable and supplies only these keys plus `LANG=C.UTF-8`; renderer secrets from the worker environment never leak to Node.
+- Snapshot rendering is hardened: Chromium sandboxing is enabled; only `GET`/`HEAD` requests (same-origin `fetch`/XHR `GET`/`HEAD` except blocked first-party Signals/analytics/collect/tracker paths; `data:` URLs only for image/font/stylesheet), a host resolver pinning one validated public IP (`MAP * ~NOTFOUND`, bracketed IPv6) plus a localhost-only validated egress proxy tunneling only the approved host/standard port to that public IP, response-level `route.fetch({ maxRedirects: 0 })` rejection of every 3xx redirect through that same proxied path, immediate tracker exit when the snapshot flag is present, suppression of `data-enable-heatmaps` in the server renderer when the resolved `browser_signals` GPC/DNT policy denies `experience_recording` (the client gate applies only to heatmaps, not all analytics tracking, and follows the configured `gpc_mode`/`dnt_mode`), masks for `img`/`picture`/`svg`/`object`/`embed` with cleared `background-image` and form values/placeholders, transient-dialog removal before element bounds are collected, one shared preflight+subprocess deadline reserving time for PHP validation/publication within the 75s job budget, bounded 5s load / 3s font deadlines, and PNG MIME validation. See [Visual Heatmaps](09-visual-heatmaps.md).
+- `snapshots.max_bytes` is bounded by 8 MiB; file dimensions and pixel area are validated again by PHP. Page snapshot files use owner-scoped immutable paths under `signals/page-snapshots/{snapshot}/{attempt}.png`.
+- Snapshot retention uses `retention.days.page_snapshots` (default 90) with property/owner overrides. Run `signals:capture-page-snapshots` for deployment prewarm/refresh (it counts actual capture dispatches, so healthy snapshots cannot starve later entries, and skips rows pending deletion) and `signals:cleanup-page-snapshots` on a schedule for expired, deleted-property, terminal failed and superseded files; cleanup revalidates locked ready rows before orphan deletion.
+
+Spatial properties are accepted only on the two declared heatmap events; sending them on unrelated events is rejected. Ordinary `custom.engagement.scroll` milestones retain only `depth_percent` and carry no spatial attribution.
 
 `TrackerScriptController` serves the cached tracker bundle with a content-version query string (`?v=<hash>`), a SHA-256 `ETag`, `304` conditional responses, and public immutable caching for matching versions (`Cache-Control: public, max-age=86400, immutable`; unversioned requests revalidate with `public, max-age=3600, must-revalidate`). Personalized HTML responses that inject browser state remain `Cache-Control: private, no-store`. Browser property and interaction-rule metadata use `OwnerCache` with immediate invalidation on model changes, while consent reads use an Octane-safe request-scoped cache that is invalidated immediately on consent or subject mutation.
 
@@ -699,6 +742,7 @@ Browser property resolution selects the configured `tracked_property.id` (when s
 - `anonymize_raw`: `null` (nullable integer `1..3650`; when set, must be strictly less than `min(events, sessions)` and strips identifying fields from raw rows before hard deletion)
 - `inbox_processed`: `7` (integer `1..3650`, must be less than or equal to `events`; applies only to `processed`/`discarded` inbox receipts — `quarantined` receipts keep the `events` horizon)
 - `events`: `90`
+- `page_snapshots`: `90` (page snapshot retention; see [Visual Heatmaps](09-visual-heatmaps.md))
 - `identities`: `180`
 - `sessions`: `180`
 - `rollups`: `365`

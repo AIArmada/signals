@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Cache;
 final class TrackerBundleCache
 {
     /** @var list<string> */
-    public const array ASSET_FILES = ['tracker.js', 'transport.js', 'performance.js', 'engagement.js'];
+    public const array ASSET_FILES = ['tracker.js', 'transport.js', 'performance.js', 'engagement.js', 'heatmaps.js'];
 
     /** @var array<string, array{script: string, etag: string, version: string}> */
     private array $bundles = [];
@@ -81,8 +81,9 @@ final class TrackerBundleCache
         $transport = file_get_contents($dir . 'transport.js');
         $performance = file_get_contents($dir . 'performance.js');
         $engagement = file_get_contents($dir . 'engagement.js');
+        $heatmaps = file_get_contents($dir . 'heatmaps.js');
 
-        if ($script === false || $transport === false || $performance === false || $engagement === false) {
+        if ($script === false || $transport === false || $performance === false || $engagement === false || $heatmaps === false) {
             abort(500, 'Signals tracker assets are unavailable.');
         }
 
@@ -91,6 +92,7 @@ final class TrackerBundleCache
         $script = str_replace('__SIGNALS_TRANSPORT__', str_replace('export function createSignalsTransport', 'function createSignalsTransport', $transport), $script);
         $script = str_replace('__SIGNALS_PERFORMANCE__', str_replace('export function createSignalsPerformance', 'function createSignalsPerformance', $performance), $script);
         $script = str_replace('__SIGNALS_ENGAGEMENT__', str_replace('export function createSignalsEngagement', 'function createSignalsEngagement', $engagement), $script);
+        $script = str_replace('__SIGNALS_HEATMAPS__', str_replace('export function createSignalsHeatmaps', 'function createSignalsHeatmaps', $heatmaps), $script);
         $script = str_replace('__SIGNALS_PAGE_VIEW_EVENT__', json_encode($pageViewEvent, JSON_THROW_ON_ERROR), $script);
         $script = str_replace('__TRACKER_SCRIPT_PATTERN__', $trackerScriptPattern, $script);
 
