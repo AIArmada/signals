@@ -174,7 +174,7 @@ foreach ($dashboard->availableReports() as $type => $name) {
 }
 ```
 
-For specialized report reads, inject the Ingestion `GoalsReportRead`, `RetentionReportRead`, `ConversionFunnelReportRead`, `AcquisitionReportRead`, `ContentPerformanceReportRead`, `DevicesReportRead`, `JourneyReportRead`, or `LiveActivityReportRead` interface. Database-backed Filament tables use the owner-scoped report query entry points on `SignalEvent` and `SignalSession`, rather than importing concrete report services.
+For specialized report reads, inject the Ingestion `GoalsReportRead`, `RetentionReportRead`, `ConversionFunnelReportRead`, `AcquisitionReportRead`, `ContentPerformanceReportRead`, `DevicesReportRead`, `JourneyReportRead`, or `LiveActivityReportRead` interface. `LiveActivityReportRead::liveVisitors()` returns an owner-scoped, identifier-free real-time snapshot for the last 1–60 minutes: distinct active visitors, active sessions, active pages, event/page-view counts, average elapsed and active durations, visitors grouped by their most recent non-empty page path, and `entry_path` to `current_path` movement flows. Experience-recording heatmap events are excluded, and `all_breakdowns` cohort suppression applies to grouped page and flow rows. Database-backed Filament tables use the owner-scoped report query entry points on `SignalEvent` and `SignalSession`, rather than importing concrete report services.
 
 To add a custom report, implement `ReportInterface` and register it on the Reporting feature's `ReportRegistry` singleton in your service provider. Built-in telemetry readers implement the interface directly and are discovered through the `signals.reports` extension slot.
 
