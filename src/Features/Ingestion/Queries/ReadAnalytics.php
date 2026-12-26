@@ -117,7 +117,8 @@ final readonly class ReadAnalytics implements AnalyticsRead
             if ($dimension === 'day') {
                 $base->selectRaw('timezone(?, occurred_at)::date AS ' . $alias, [$property?->timezone]);
             } else {
-                $base->selectRaw($this->dimension($dimension) . ' AS ' . $alias);
+                [$dimensionExpression, $dimensionBindings] = $this->dimensionExpression($dimension);
+                $base->selectRaw($dimensionExpression . ' AS ' . $alias, $dimensionBindings);
             }
 
             $base->groupByRaw($index === 0 ? '1' : '2');
@@ -334,6 +335,23 @@ final readonly class ReadAnalytics implements AnalyticsRead
         });
     }
 
+    /** @return array{literal-string, list<string>} */
+    private function dimensionExpression(string $dimension): array
+    {
+        if (in_array($dimension, AnalyticsQuery::DIMENSIONS, true)) {
+            return [$this->dimension($dimension), []];
+        }
+
+        if (in_array($dimension, AnalyticsQuery::customDimensions(), true)) {
+            return [
+                "CASE WHEN jsonb_typeof(properties -> ?) = 'array' THEN NULLIF(array_to_string(ARRAY(SELECT elements.item #>> '{}' FROM jsonb_array_elements(properties -> ?) AS elements(item) WHERE jsonb_typeof(elements.item) IN ('string', 'number', 'boolean') ORDER BY elements.item #>> '{}'), ','), '') WHEN jsonb_typeof(properties -> ?) IN ('string', 'number', 'boolean') THEN properties ->> ? END",
+                [$dimension, $dimension, $dimension, $dimension],
+            ];
+        }
+
+        throw new InvalidArgumentException('Unsupported analytics dimension.');
+    }
+
     /** @return literal-string */
     private function dimension(string $dimension): string
     {
@@ -383,7 +401,11 @@ final readonly class ReadAnalytics implements AnalyticsRead
             'event_ratio' => ['ROUND(COUNT(*) FILTER (WHERE event_name = ?)::numeric / NULLIF(COUNT(*) FILTER (WHERE event_name = ?), 0), 6)', [$specification->eventNames[0] ?? '', $specification->eventNames[1] ?? '']],
             'frequency' => ['ROUND(COUNT(*)::numeric / NULLIF(COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')), 0), 6)', []],
             'dau_wau', 'dau_mau' => ['ROUND(100.0 * COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')) FILTER (WHERE occurred_at >= timezone(?, ?::date::timestamp)) / NULLIF(COUNT(DISTINCT (' . ReportActor::EVENT_KEY . ')), 0), 2)', [$timezone ?? 'UTC', $specification->until]],
-            'distinct' => ['COUNT(DISTINCT ' . $this->dimension($specification->field ?? '') . ')', []],
+            'distinct' => (function () use ($specification): array {
+                [$expression, $bindings] = $this->dimensionExpression($specification->field ?? '');
+
+                return ['COUNT(DISTINCT (' . $expression . '))', $bindings];
+            })(),
             default => $this->numericMetric($specification),
         };
     }

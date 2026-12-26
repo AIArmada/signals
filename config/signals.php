@@ -301,6 +301,7 @@ return [
         'requester_provider' => env('SIGNALS_REPORT_REQUESTER_PROVIDER'),
         'notifications' => ['destinations' => ['email' => [], 'slack' => [], 'webhook' => []]],
         'statement_timeout_ms' => 15000,
+        'custom_dimensions' => [],
         'privacy' => [
             'min_cohort_size' => 5,
             'suppression_scope' => 'sensitive',

@@ -59,6 +59,7 @@ return new class extends Migration
         DB::statement('CREATE INDEX ' . $grammar->wrap($tableName . '_signal_session_id_id_index') . ' ON ' . $table . ' (signal_session_id, id) WHERE signal_session_id IS NOT NULL');
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_events_session_touch_idx') . ' ON ' . $table . ' (tracked_property_id, signal_session_id, occurred_at, id) WHERE signal_session_id IS NOT NULL');
         DB::statement('CREATE INDEX ' . $grammar->wrap('signal_events_visual_map_idx') . ' ON ' . $table . " (tracked_property_id, path, (properties->>'page_version'), (properties->>'viewport_bucket'), event_name, occurred_at, id) WHERE event_name IN ('custom.engagement.heatmap.point', 'custom.engagement.heatmap.reach') AND properties IS NOT NULL");
+        DB::statement('CREATE INDEX ' . $grammar->wrap('signal_events_first_path_visit_idx') . ' ON ' . $table . ' (tracked_property_id, event_name, path, occurred_at, id) WHERE path IS NOT NULL');
         DB::statement('CREATE INDEX ' . $grammar->wrap($tableName . '_signal_identity_id_occurred_at_id_index') . ' ON ' . $table . ' (signal_identity_id, occurred_at, id) WHERE signal_identity_id IS NOT NULL');
         DB::statement('CREATE INDEX ' . $grammar->wrap('signals_event_properties_gin_' . $suffix) . ' ON ' . $table . ' USING GIN (properties jsonb_path_ops) WHERE properties IS NOT NULL');
     }

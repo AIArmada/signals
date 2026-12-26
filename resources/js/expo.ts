@@ -62,7 +62,6 @@ export async function createExpoQueueStorage(writeKey: string): Promise<ExpoQueu
         const secret = await loadKey('signals.queue.' + digest);
         await database.execAsync("PRAGMA key = \"x'" + secret + "'\";");
         await database.execAsync('PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON; PRAGMA journal_mode = DELETE;');
-        await database.execAsync('DROP TABLE IF EXISTS signals_queue;');
         await database.execAsync('CREATE TABLE IF NOT EXISTS signals_queue_items (id TEXT PRIMARY KEY NOT NULL, revision TEXT NOT NULL, anonymous_id TEXT NOT NULL, payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL);');
         await database.execAsync('CREATE INDEX IF NOT EXISTS signals_queue_items_order_idx ON signals_queue_items (created_at, id);');
     } catch (error) {

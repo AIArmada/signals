@@ -28,7 +28,7 @@ final class DiscoverSignalCatalogCommand extends Command
             'events' => $catalog->definitions(),
             'analytics' => [
                 'metrics' => AnalyticsQuery::METRICS,
-                'dimensions' => AnalyticsQuery::DIMENSIONS,
+                'dimensions' => AnalyticsQuery::supportedDimensions(),
                 'numeric_fields' => AnalyticsQuery::NUMERIC_FIELDS,
                 'filter_fields' => SignalCondition::SUPPORTED_DIRECT_FIELDS,
                 'filter_operators' => SignalCondition::SUPPORTED_OPERATORS,

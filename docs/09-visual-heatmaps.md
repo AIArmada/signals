@@ -6,9 +6,6 @@ title: Visual Heatmaps
 
 Signals visual heatmaps are screenshot-backed visual maps for clicks, rage clicks, dead clicks, scroll reach, and approved elements. They are privacy-first, opt-in, owner-scoped, and deliberately separate from generic analytics.
 
-> [!danger]
-> **Breaking contract.** The retired viewport-cell event names, generic heatmap/scroll dimensions, old heatmap query index, legacy click-grid partial and Event Explorer/Livewire grid dispatch are removed. There is no conversion or backfill. Old pending receipts and retired spatial observations are rejected or scrubbed and must be controlled-expired before cutover. Do not merge historical layout versions.
-
 ## Event and browser contract
 
 Only two closed browser events are accepted:
@@ -127,22 +124,3 @@ Snapshot images are served inside the authenticated Filament panel and tenant mi
 - Use `.github/scripts/check-migration-policy.php` and provider-level `EXPLAIN` against the two event names to confirm `signal_events_visual_map_idx` selection, including prepared statements.
 - Do not add session replay, DOM recording, mouse-move maps, authenticated-page captures, manual uploads, cross-version merging or raw point exports.
 - Review consent posture, retention and wellness/health-adjacent page content with privacy/legal stakeholders before production activation.
-
-## Existing databases: heatmap index replacement
-
-The partial index on `signal_events` is created by `2001_02_01_000004_create_signals_events_table`. A host database that already ran that migration before the index was replaced will not receive `signal_events_visual_map_idx` by running `php artisan migrate` again, because the migration is recorded as already run (the package edits its creation migrations in place and ships no replacement migration). Fresh installs get the index from the migration. Existing hosts must apply the replacement themselves, once, as operational DDL:
-
-```sql
-DROP INDEX IF EXISTS signal_events_heatmap_idx;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS signal_events_visual_map_idx ON signal_events (tracked_property_id, path, (properties->>'page_version'), (properties->>'viewport_bucket'), event_name, occurred_at, id) WHERE event_name IN ('custom.engagement.heatmap.point', 'custom.engagement.heatmap.reach') AND properties IS NOT NULL;
-```
-
-Run this in `psql` outside a transaction block so `CONCURRENTLY` can take effect (on a small database the plain `CREATE INDEX ...` form without `CONCURRENTLY` is equivalent). If the host customized `signals.database.tables.events`, substitute that table name in the `CREATE INDEX` statement; the retired index name `signal_events_heatmap_idx` is unchanged. No backfill is performed or required: the index build only reorganizes existing rows, and retired spatial observations are not converted (see the breaking-contract note above). Verify afterwards with provider-level `EXPLAIN` against `custom.engagement.heatmap.point` and `custom.engagement.heatmap.reach`.
-
-## Upgrading from the retired grid
-
-1. Remove retired heatmap/scroll dimension and event assumptions from dashboards, saved reports and host config. Saved reports using retired dimensions become invalid on load and are not migrated.
-2. Enable `signals.integrations.browser.heatmaps`, publish the new page registry, and resolve the `experience_recording` privacy purpose: set it to `'exempt'` (with `analytics` `'anonymous'` or `'exempt'`) for consent-free heatmaps, or keep it `'required'` and request the separate live `experience_recording` grant; configure `browser_signals` GPC/DNT modes and `policy_version` as needed.
-3. Update host layout markers to `data-signals-heatmap-version` revisions and add authored `data-signal-heatmap-id` keys on approved targets; keep forms and private/account regions excluded.
-4. Deploy the package, run config clear/assets/migrations for the `signal_page_snapshots` table, apply the operational index replacement in [Existing databases: heatmap index replacement](#existing-databases-heatmap-index-replacement) on hosts that already ran `2001_02_01_000004`, then prewarm snapshots and schedule cleanup.
-5. Confirm old spatial observations/receipts cannot surface through the new query contract and expire or dispose of them through the controlled operational process before cutover.

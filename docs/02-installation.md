@@ -22,18 +22,7 @@ php artisan vendor:publish --tag=signals-config
 php artisan migrate
 ```
 
-> Requires PHP 8.6+, Laravel 13 and PostgreSQL 19. Use the current owning creation migrations on a clean schema. No legacy aliases, conversion migration, dual-write or historical backfill is supplied. Do not run destructive migrations on a production database. The idempotency scope is `(tracked_property_id, ingestion_source, idempotency_key)`.
-
-#### Existing databases: heatmap index replacement
-
-This package edits its creation migrations in place, so a database that already ran `2001_02_01_000004_create_signals_events_table` before the heatmap index was replaced will not gain `signal_events_visual_map_idx` from `php artisan migrate` (the migration is already recorded as run) and no replacement migration is shipped. Fresh installs receive the index from that migration. Existing hosts apply the replacement once, as operational DDL in `psql` outside a transaction so `CONCURRENTLY` can take effect:
-
-```sql
-DROP INDEX IF EXISTS signal_events_heatmap_idx;
-CREATE INDEX CONCURRENTLY IF NOT EXISTS signal_events_visual_map_idx ON signal_events (tracked_property_id, path, (properties->>'page_version'), (properties->>'viewport_bucket'), event_name, occurred_at, id) WHERE event_name IN ('custom.engagement.heatmap.point', 'custom.engagement.heatmap.reach') AND properties IS NOT NULL;
-```
-
-Substitute the configured `signals.database.tables.events` table name if customized; the retired index name is unchanged. This is an index build only — it does not backfill or convert retired spatial observations. See [Visual Heatmaps](09-visual-heatmaps.md) for the full upgrade notes.
+> Requires PHP 8.6+, Laravel 13 and PostgreSQL 19. Use the current owning creation migrations on a clean schema. Do not run destructive migrations on a production database. The idempotency scope is `(tracked_property_id, ingestion_source, idempotency_key)`.
 
 ## 4. Configure a tracked property
 

@@ -21,6 +21,9 @@ final readonly class AnalyticsQuery
     public const array NUMERIC_FIELDS = ['active_duration_milliseconds', 'revenue_minor', 'refunded_minor', 'net_revenue_minor'];
 
     /** @var list<string> */
+    private const array RESERVED_CUSTOM_DIMENSIONS = ['value'];
+
+    /** @var list<string> */
     public array $eventNames;
 
     /** @var list<string> */
@@ -62,7 +65,7 @@ final readonly class AnalyticsQuery
         }
 
         foreach ($dimensions as $dimension) {
-            if (in_array($dimension, self::DIMENSIONS, true) === false) {
+            if (! self::isSupportedDimension($dimension)) {
                 throw new InvalidArgumentException('Unsupported analytics dimension.');
             }
         }
@@ -112,7 +115,7 @@ final readonly class AnalyticsQuery
         }
 
         if ($metric === 'distinct') {
-            if ($field === null || in_array($field, ['day', ...self::PRECISE_GEOGRAPHY], true) || in_array($field, self::DIMENSIONS, true) === false) {
+            if ($field === null || in_array($field, ['day', ...self::PRECISE_GEOGRAPHY], true) || ! self::isSupportedDimension($field)) {
                 throw new InvalidArgumentException('Distinct requires an allowed event dimension.');
             }
         } elseif (in_array($metric, ['sum', 'avg', 'min', 'max', 'median', 'percentile'], true)) {
@@ -143,6 +146,44 @@ final readonly class AnalyticsQuery
         $days = (int) $from->diff($until)->days + 1;
 
         return self::fromSettings($from->modify(sprintf('-%d days', $days))->format('Y-m-d'), $from->modify('-1 day')->format('Y-m-d'), $this->propertyId, $this->segmentId, $this->settings());
+    }
+
+    /** @return list<string> */
+    public static function customDimensions(): array
+    {
+        $configured = config('signals.reporting.custom_dimensions', []);
+
+        if (! is_array($configured) || ! array_is_list($configured)) {
+            throw new InvalidArgumentException('signals.reporting.custom_dimensions must be a list of property keys.');
+        }
+
+        $dimensions = [];
+
+        foreach ($configured as $dimension) {
+            if (! is_string($dimension) || preg_match('/\A[a-z][a-z0-9_]{0,63}\z/', $dimension) !== 1) {
+                throw new InvalidArgumentException('Custom analytics dimensions must match /^[a-z][a-z0-9_]{0,63}$/.');
+            }
+
+            if (in_array($dimension, self::DIMENSIONS, true) || in_array($dimension, self::RESERVED_CUSTOM_DIMENSIONS, true)) {
+                throw new InvalidArgumentException("Custom analytics dimension [{$dimension}] is reserved or collides with a built-in dimension.");
+            }
+
+            $dimensions[] = $dimension;
+        }
+
+        return array_values(array_unique($dimensions));
+    }
+
+    /** @return list<string> */
+    public static function supportedDimensions(): array
+    {
+        return [...self::DIMENSIONS, ...self::customDimensions()];
+    }
+
+    public static function isSupportedDimension(string $dimension): bool
+    {
+        return in_array($dimension, self::DIMENSIONS, true)
+            || in_array($dimension, self::customDimensions(), true);
     }
 
     public static function requiredCalendarDays(string $metric): ?int
