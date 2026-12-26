@@ -47,7 +47,7 @@ final readonly class ReadReportExport implements ReportExportRead
             ->where('expires_at', '>', CarbonImmutable::now())->whereNull('invalidated_at')->orderByDesc('id')->limit(10);
         $this->telemetry->constrainToOwnedProperties($query, 'tracked_property_id');
 
-        $rows = $query->get(['id', 'tracked_property_id', 'status', 'format', 'row_count', 'content_bytes', 'expires_at', 'failure_code', 'notification_status'])
+        $rows = $query->get(['id', 'tracked_property_id', 'status', 'format', 'row_count', 'content_bytes', 'expires_at', 'failure_code', 'notification_status', 'query_specification->report_name as report_name', 'query_specification->from as date_from', 'query_specification->until as date_to'])
             ->map(static fn (SignalReportExport $row): array => $row->toArray())->all();
 
         return array_values($rows);

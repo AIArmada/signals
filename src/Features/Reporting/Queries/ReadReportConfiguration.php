@@ -15,6 +15,7 @@ use AIArmada\Signals\Features\Reporting\Api\SegmentOptions;
 use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
 use AIArmada\Signals\Features\Reporting\Models\SignalGoal;
 use AIArmada\Signals\Features\Reporting\Models\SignalSegment;
+use AIArmada\Signals\Support\SavedSignalReportDefinition;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Collection;
@@ -88,10 +89,20 @@ final class ReadReportConfiguration implements ReportConfiguration, SegmentOptio
         );
     }
 
-    public function savedReportOptions(string $type): array
+    public function savedReportOptions(?string $type = null, bool $requireProperty = false): array
     {
-        return SavedSignalReport::query()->forOwner()->where('report_type', $type)
-            ->where('is_active', true)->orderBy('name')->pluck('name', 'id')->all();
+        $types = SavedSignalReportDefinition::reportTypeOptions();
+        $reports = SavedSignalReport::query()->forOwner()->where('is_active', true)
+            ->whereIn('report_type', $type === null ? array_keys($types) : [$type])
+            ->when($requireProperty, fn (Builder $query): Builder => $query->whereNotNull('tracked_property_id'))
+            ->orderBy('name')->get(['id', 'name', 'report_type']);
+
+        $options = [];
+        foreach ($reports as $report) {
+            $options[$report->id] = $type === null ? $report->name . ' · ' . $types[$report->report_type] : $report->name;
+        }
+
+        return $options;
     }
 
     public function getSegmentOptions(): array

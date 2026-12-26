@@ -5,8 +5,7 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Reporting\Queries;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
-use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
-use AIArmada\Signals\Features\Ingestion\Api\AnalyticsRead;
+use AIArmada\Signals\Features\Ingestion\Api\ReportDatasetRead;
 use AIArmada\Signals\Features\Reporting\Api\DashboardLayoutRead;
 use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
 use AIArmada\Signals\Features\Reporting\Models\SignalDashboard;
@@ -17,7 +16,7 @@ use InvalidArgumentException;
 
 final readonly class ReadDashboardLayout implements DashboardLayoutRead
 {
-    public function __construct(private AnalyticsRead $analytics) {}
+    public function __construct(private ReportDatasetRead $datasets) {}
 
     public function options(): array
     {
@@ -41,7 +40,7 @@ final readonly class ReadDashboardLayout implements DashboardLayoutRead
     public function render(string $id, string $from, string $until, ?string $propertyId, ?string $segmentId): array
     {
         $widgets = $this->layout($id)['widgets'];
-        $reports = SavedSignalReport::query()->forOwner()->where('report_type', 'event_explorer')->where('is_active', true)
+        $reports = SavedSignalReport::query()->forOwner()->where('is_active', true)
             ->whereKey(array_column($widgets, 'report_id'))->get()->keyBy('id');
         $result = [];
 
@@ -66,15 +65,16 @@ final readonly class ReadDashboardLayout implements DashboardLayoutRead
             $row['segment_id'] = $report->signal_segment_id ?? $segmentId;
 
             try {
-                $query = AnalyticsQuery::fromSettings($from, $until, $row['property_id'], $row['segment_id'], $report->normalizedSettings());
-                $current = $this->analytics->query($query);
-                $previous = $widget['compare'] ? $this->analytics->query($query->previousPeriod()) : null;
+                $query = $report->queryForPeriod($from, $until, $propertyId, $segmentId);
+                $current = $this->datasets->read($report->report_type, $report->id, $query, false);
+                $previous = $widget['compare'] ? $this->datasets->read($report->report_type, $report->id, $query->previousPeriod(), false) : null;
                 $result[] = [
                     ...$row,
-                    'settings' => $query->settings(),
+                    'report_type' => $report->report_type,
+                    'settings' => $report->normalizedSettings(),
                     'current' => $current,
                     'previous' => $previous,
-                    'comparison' => $previous === null ? null : AnalyticsComparison::summarize($query, $current, $previous),
+                    'comparison' => $previous === null || $report->report_type !== 'event_explorer' ? null : AnalyticsComparison::summarize($query, $current, $previous),
                 ];
             } catch (InvalidArgumentException | ModelNotFoundException) {
                 $result[] = [...$row, 'error' => 'This report cannot run with the current filters.'];

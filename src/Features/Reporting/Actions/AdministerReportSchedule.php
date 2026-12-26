@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace AIArmada\Signals\Features\Reporting\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
-use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
 use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
 use AIArmada\Signals\Features\Reporting\Api\ReportScheduleAdministration;
 use AIArmada\Signals\Features\Reporting\Api\ReportScheduleClock;
@@ -37,7 +36,7 @@ final readonly class AdministerReportSchedule implements ReportScheduleAdministr
             ReportNotificationDestination::resolve($requester, $channel, $destination);
         }
 
-        $report = SavedSignalReport::query()->forOwner()->where('report_type', 'event_explorer')->where('is_active', true)->whereKey($reportId)->firstOrFail();
+        $report = SavedSignalReport::query()->forOwner()->where('is_active', true)->whereKey($reportId)->firstOrFail();
         $propertyId = $report->tracked_property_id;
 
         if ($propertyId === null) {
@@ -47,7 +46,7 @@ final readonly class AdministerReportSchedule implements ReportScheduleAdministr
         $timezone = $this->telemetry->propertyTimezone($propertyId);
         $next = ReportScheduleClock::next(CarbonImmutable::now(), $timezone, $cadence);
         $range = ReportScheduleClock::range($next, $timezone, $cadence);
-        AnalyticsQuery::fromSettings($range['from'], $range['until'], $propertyId, $report->signal_segment_id, $report->normalizedSettings())->assertExportable();
+        $report->queryForPeriod($range['from'], $range['until'])->assertExportable();
 
         return (new SignalReportSchedule)->getConnection()->transaction(function () use ($owner, $requester, $reportId, $cadence, $format, $next, $propertyId, $channel, $destination): string {
             $type = $requester->getMorphClass();

@@ -33,14 +33,16 @@ final class ReportExportController
             'property_id' => ['required', 'uuid'],
             'segment_id' => ['nullable', 'uuid'],
             'format' => ['required', 'in:csv,json'],
-            'settings' => ['required', 'array:event_names,metric,field,dimensions,conditions,percentile,limit'],
+            'report_id' => ['required_without:settings', 'prohibits:settings', 'uuid'],
+            'settings' => ['required_without:report_id', 'array:event_names,metric,field,dimensions,conditions,percentile,limit'],
         ]);
 
         try {
-            $query = AnalyticsQuery::fromSettings($data['from'], $data['until'], $data['property_id'], $data['segment_id'] ?? null, $data['settings']);
-            $id = $exports->run($query, $data['format'], $requester);
+            $id = isset($data['report_id'])
+                ? $exports->saved($data['report_id'], $data['from'], $data['until'], $data['property_id'], $data['segment_id'] ?? null, $data['format'], $requester)
+                : $exports->run(AnalyticsQuery::fromSettings($data['from'], $data['until'], $data['property_id'], $data['segment_id'] ?? null, $data['settings']), $data['format'], $requester);
         } catch (InvalidArgumentException $exception) {
-            throw ValidationException::withMessages(['settings' => $exception->getMessage()]);
+            throw ValidationException::withMessages([(isset($data['report_id']) ? 'report_id' : 'settings') => $exception->getMessage()]);
         }
 
         return response()->json(['id' => $id, 'status' => 'pending'], 202)->header('Cache-Control', 'private, no-store');

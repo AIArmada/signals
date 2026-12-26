@@ -44,10 +44,10 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
     /**
      * @return array{summary:array{cohorts:int,identities:int,mode:string,return_event_name:string|null,windows:list<array{days:int,eligible:int,retained:int,retention_rate:float|null}>},rows:list<array{cohort_date:string,cohort_size:int,windows:list<array{days:int,eligible:int,retained:int,retention_rate:float|null}>}>}
      */
-    public function report(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null, ?string $savedReportId = null): array
+    public function report(?string $trackedPropertyId = null, ?string $from = null, ?string $until = null, ?string $signalSegmentId = null, ?string $savedReportId = null, bool $export = false): array
     {
         $context = $this->resolveReportContext($trackedPropertyId, $from, $until, $signalSegmentId, $savedReportId);
-        $cohorts = $this->cohorts($context);
+        $cohorts = $this->cohorts($context, $export);
 
         return [
             'summary' => $this->summarize($cohorts, $context),
@@ -102,7 +102,7 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
      * @param  array{tracked_property_id:string|null,from:string|null,until:string|null,signal_segment_id:string|null,retention_windows:list<int>,retention_mode:string,interval_days:int,return_event_name:string|null}  $context
      * @return list<array{cohort_date:string,cohort_size:int,windows:list<array{days:int,eligible:int,retained:int,retention_rate:float|null}>}>
      */
-    private function cohorts(array $context): array
+    private function cohorts(array $context, bool $export = false): array
     {
         [$from, $until] = $this->resolveBounds($context['from'], $context['until']);
         $now = CarbonImmutable::now('UTC')->toIso8601String();
@@ -210,7 +210,7 @@ final class RetentionReportService implements ReportInterface, RetentionReportRe
             ->orderByDesc('cohort_date')
             ->orderBy('days');
 
-        if (ReportingPrivacy::appliesToAllBreakdowns()) {
+        if (ReportingPrivacy::appliesToAllBreakdowns() || ($export && ReportingPrivacy::appliesToExports())) {
             $rowsQuery->havingRaw(
                 "COUNT(DISTINCT (CASE WHEN consent_id IS NOT NULL THEN 'c:' || consent_id::text ELSE 'i:' || member_id::text END)) >= ?",
                 [ReportingPrivacy::minCohortSize()],

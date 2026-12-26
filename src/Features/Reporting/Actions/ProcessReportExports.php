@@ -10,8 +10,9 @@ use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\CommerceSupport\Support\OwnerReference;
 use AIArmada\Signals\Authorization\SignalPermission;
 use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
-use AIArmada\Signals\Features\Ingestion\Api\AnalyticsRead;
+use AIArmada\Signals\Features\Ingestion\Api\ReportDatasetRead;
 use AIArmada\Signals\Features\Reporting\Api\ReportConfiguration;
+use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
 use AIArmada\Signals\Features\Reporting\Models\SignalReportExport;
 use AIArmada\Signals\Features\Reporting\Models\SignalReportExportArtifact;
 use AIArmada\Signals\Features\Reporting\Support\ReportExportArtifactStatus;
@@ -33,7 +34,7 @@ final readonly class ProcessReportExports
 {
     private const STALE_WRITER_GRACE_SECONDS = 60;
 
-    public function __construct(private AnalyticsRead $analytics, private ReportConfiguration $configuration) {}
+    public function __construct(private ReportDatasetRead $datasets, private ReportConfiguration $configuration) {}
 
     /** @return array{ready: int, retry: int, failed: int, expired: int} */
     public function run(int $limit = 10): array
@@ -488,13 +489,27 @@ final readonly class ProcessReportExports
     private function queryResult(SignalReportExport $record): array
     {
         $specification = $record->query_specification;
-        $query = AnalyticsQuery::fromSettings($specification['from'], $specification['until'], $record->tracked_property_id, $specification['segment_id'], $specification['settings']);
+        if (! isset($specification['report_type'])) {
+            throw new InvalidArgumentException('Missing report definition.');
+        }
+
+        $type = $specification['report_type'];
+        $id = $specification['report_id'];
+        if ($id !== null) {
+            $report = SavedSignalReport::query()->forOwner()->whereKey($id)->where('report_type', $type)->where('is_active', true)->firstOrFail();
+            $query = $report->queryForPeriod($specification['from'], $specification['until'], $record->tracked_property_id, $specification['segment_id']);
+            if ($report->definitionFingerprint() !== $specification['fingerprint'] || $query->segmentId !== $specification['segment_id']) {
+                throw new InvalidArgumentException('The saved report changed before generation.');
+            }
+        } else {
+            $query = AnalyticsQuery::fromSettings($specification['from'], $specification['until'], $record->tracked_property_id, $specification['segment_id'], $specification['settings']);
+        }
 
         if ($query->segmentId !== null && $this->configuration->segment($query->segmentId) === null) {
             throw new InvalidArgumentException('Report export segment is unavailable.');
         }
 
-        return $this->analytics->queryForExport($query);
+        return $this->datasets->read($type, $id, $query, true);
     }
 
     private function cleanupExpired(): int

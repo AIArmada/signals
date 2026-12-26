@@ -216,7 +216,7 @@ A segment can select matching events or a dynamic actor cohort. A cohort reuses 
 
 ### Custom dashboards
 
-Dashboard layouts are owner-scoped collections of one to twelve existing active Event Explorer saved report definitions, with an ordered widget list, one- or two-column width and optional previous-period comparison. The dashboard page applies one global calendar range to every widget. A global property or segment may narrow an unscoped saved report; a conflict with a saved report's scope fails that widget closed rather than silently changing it. Each widget executes the same `AnalyticsRead` contract, shows truncation and currency metadata, and links to the canonical explorer for drill-down. Deleted or inactive source reports render as unavailable, never as an unfiltered query. No telemetry is copied or materialized in dashboards.
+Dashboard layouts are owner-scoped collections of one to twelve active saved reports of any supported type, with an ordered widget list, one- or two-column width and optional previous-period comparison. The dashboard page applies one global calendar range to every widget. A global property or segment may narrow an unscoped saved report; a conflict with a saved report's scope fails that widget closed rather than silently changing it. Widgets and exports use `ReportDatasetRead` to run the corresponding report. Each widget links to its source page. Explorer widgets show the selected metric and its change. Other widgets group up to 100 values by stage, cohort or other report dimensions and can show the previous period separately. Deleted or inactive source reports render as unavailable, never as an unfiltered query. No telemetry is copied or materialized in dashboards.
 
 ### Interactive reporting timeout
 

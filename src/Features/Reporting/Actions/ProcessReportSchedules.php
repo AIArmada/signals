@@ -6,7 +6,6 @@ namespace AIArmada\Signals\Features\Reporting\Actions;
 
 use AIArmada\CommerceSupport\Support\OwnerContext;
 use AIArmada\Signals\Authorization\SignalPermission;
-use AIArmada\Signals\Features\Ingestion\Api\AnalyticsQuery;
 use AIArmada\Signals\Features\Ingestion\Api\TelemetryRead;
 use AIArmada\Signals\Features\Reporting\Api\ReportScheduleClock;
 use AIArmada\Signals\Features\Reporting\Models\SavedSignalReport;
@@ -52,12 +51,11 @@ final readonly class ProcessReportSchedules
                         }
 
                         $report = SavedSignalReport::query()->forOwner()->where('is_active', true)
-                            ->where('report_type', 'event_explorer')->where('tracked_property_id', $schedule->tracked_property_id)
+                            ->where('tracked_property_id', $schedule->tracked_property_id)
                             ->whereKey($schedule->saved_report_id)->firstOrFail();
                         $timezone = $this->telemetry->propertyTimezone($schedule->tracked_property_id);
                         $range = ReportScheduleClock::range($schedule->next_at, $timezone, $schedule->cadence);
-                        $query = AnalyticsQuery::fromSettings($range['from'], $range['until'], $schedule->tracked_property_id, $report->signal_segment_id, $report->normalizedSettings());
-                        $id = $this->exports->run($query, $schedule->format, $requester, $schedule->notification_channel, $schedule->notification_destination);
+                        $id = $this->exports->saved($report->id, $range['from'], $range['until'], $schedule->tracked_property_id, $report->signal_segment_id, $schedule->format, $requester, $schedule->notification_channel, $schedule->notification_destination);
                         $next = ReportScheduleClock::next($now, $timezone, $schedule->cadence);
                         $schedule->fill(['last_export_id' => $id, 'next_at' => $next, 'available_at' => $next, 'attempts' => 0, 'failure_code' => null])->save();
 

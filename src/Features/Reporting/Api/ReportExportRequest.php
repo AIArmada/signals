@@ -9,5 +9,7 @@ use Illuminate\Database\Eloquent\Model;
 
 interface ReportExportRequest
 {
+    public function saved(string $reportId, string $from, string $until, ?string $propertyId, ?string $segmentId, string $format, Model $requester, ?string $channel = null, ?string $destination = null): string;
+
     public function run(AnalyticsQuery $query, string $format, Model $requester, ?string $channel = null, ?string $destination = null): string;
 }

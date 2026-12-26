@@ -9,7 +9,7 @@ interface ReportConfiguration
     public function savedReport(string $type, ?string $id): ?SavedReportSnapshot;
 
     /** @return array<string, string> */
-    public function savedReportOptions(string $type): array;
+    public function savedReportOptions(?string $type = null, bool $requireProperty = false): array;
 
     public function segment(?string $id): ?SegmentDefinition;
 

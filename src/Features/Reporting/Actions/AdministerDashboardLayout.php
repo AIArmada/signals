@@ -42,7 +42,7 @@ final class AdministerDashboardLayout implements DashboardLayoutAdministration
             }
 
             $uniqueReportIds = array_values(array_unique($reportIds));
-            $foundReportIds = SavedSignalReport::query()->forOwner()->where('report_type', 'event_explorer')->where('is_active', true)
+            $foundReportIds = SavedSignalReport::query()->forOwner()->where('is_active', true)
                 ->whereKey($uniqueReportIds)->pluck('id')->all();
 
             if (count($foundReportIds) !== count($uniqueReportIds)) {

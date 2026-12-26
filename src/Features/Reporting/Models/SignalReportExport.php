@@ -16,7 +16,7 @@ use Illuminate\Database\Eloquent\Model;
  * @property string $requester_type
  * @property string $requester_id
  * @property string $tracked_property_id
- * @property array{from: string, until: string, segment_id: string|null, settings: array<string, mixed>} $query_specification
+ * @property array{report_name: string, report_type?: string, fingerprint: string|null, report_id: string|null, from: string, until: string, segment_id: string|null, settings: array<string, mixed>} $query_specification
  * @property string $format
  * @property string $status
  * @property int $attempts

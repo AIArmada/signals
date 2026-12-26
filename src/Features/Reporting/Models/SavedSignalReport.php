@@ -92,6 +92,28 @@ final class SavedSignalReport extends Model implements Auditable
         'is_active' => 'boolean',
     ];
 
+    public function definitionFingerprint(): string
+    {
+        return hash('sha256', json_encode([$this->report_type, $this->tracked_property_id, $this->signal_segment_id, $this->normalizedSettings()], JSON_THROW_ON_ERROR));
+    }
+
+    public function queryForPeriod(string $from, string $until, ?string $propertyId = null, ?string $segmentId = null): AnalyticsQuery
+    {
+        if (! $this->is_active || ! SavedSignalReportDefinition::isSupportedReportType($this->report_type)
+            || ($propertyId !== null && $this->tracked_property_id !== null && $propertyId !== $this->tracked_property_id)
+            || ($segmentId !== null && $this->signal_segment_id !== null && $segmentId !== $this->signal_segment_id)) {
+            throw new InvalidArgumentException('The selected filters conflict with the saved report.');
+        }
+
+        return AnalyticsQuery::fromSettings(
+            $from,
+            $until,
+            $this->tracked_property_id ?? $propertyId,
+            $this->signal_segment_id ?? $segmentId,
+            $this->report_type === 'event_explorer' ? $this->normalizedSettings() : []
+        );
+    }
+
     public static function ownerScopingEnabled(): bool
     {
         return static::resolveOwnerScopeConfig()->enabled;
